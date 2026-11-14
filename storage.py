@@ -6,13 +6,17 @@ and stored base64-encoded in accounts.json. Plain-text cookies never touch disk.
 import base64
 import json
 import os
+import sys
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import win32crypt
 
-DATA_FILE = Path(__file__).resolve().parent / "accounts.json"
+# When packaged as a PyInstaller .exe, __file__ points inside a temporary _MEI folder,
+# so store accounts.json next to the .exe instead.
+_APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+DATA_FILE = _APP_DIR / "accounts.json"
 MAX_RECENT_PLACES = 10
 
 # Extra secret mixed into DPAPI so other programs running as this user can't

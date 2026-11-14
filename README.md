@@ -17,6 +17,17 @@ python main.py
 
 Always use the venv's Python (`.venv\Scripts\python.exe main.py`) so the right packages are used.
 
+### Run or build the standalone `.exe`
+
+A packaged executable is built at `dist\RobloxMultiManager.exe` (or `RobloxMultiManager.exe` in the project root). It stores `accounts.json` in the same folder as the `.exe`.
+
+To rebuild it yourself:
+
+```powershell
+.venv\Scripts\pip.exe install pyinstaller
+.venv\Scripts\pyinstaller.exe --noconfirm --clean --onefile --windowed --name "RobloxMultiManager" --icon "assets\icon.ico" --add-data "assets;assets" --hidden-import "win32crypt" main.py
+```
+
 ## Usage
 
 1. **Close all Roblox windows** before starting the app. If clients are open, the app offers to close them, because it must create `ROBLOX_singletonMutex` *before* any client does.

@@ -76,6 +76,7 @@ class App:
         root.geometry("900x680")
         root.minsize(760, 560)
         self.font = theme.apply_theme(root)
+        theme.apply_window_icon(root)
         theme.dark_title_bar(root)
         self._build()
         self._refresh_tree()

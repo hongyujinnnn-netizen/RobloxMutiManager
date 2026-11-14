@@ -1,7 +1,11 @@
 """Roblox-app-like dark theme for ttk widgets."""
+from pathlib import Path
+import sys
 import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import ttk
+
+ASSETS_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "assets"
 
 BG = "#191B1D"         # window background
 SURFACE = "#232527"    # cards / panels
@@ -97,8 +101,26 @@ def dark_title_bar(win: tk.Misc) -> None:
         pass
 
 
-def draw_logo(parent: tk.Misc, size: int = 36) -> tk.Canvas:
-    """Tilted rounded-square mark in the spirit of the Roblox logo."""
+def apply_window_icon(win: tk.Misc) -> None:
+    ico = ASSETS_DIR / "icon.ico"
+    if ico.exists():
+        try:
+            win.iconbitmap(default=str(ico))
+        except Exception:
+            pass
+
+
+def draw_logo(parent: tk.Misc, size: int = 42) -> tk.Widget:
+    """Renders the custom app logo PNG in the header (with a vector fallback)."""
+    png = ASSETS_DIR / "header_logo.png"
+    if png.exists():
+        try:
+            img = tk.PhotoImage(file=str(png))
+            lbl = tk.Label(parent, image=img, bg=BG, borderwidth=0, highlightthickness=0)
+            lbl.image = img  # keep reference alive
+            return lbl
+        except Exception:
+            pass
     c = tk.Canvas(parent, width=size, height=size, bg=BG, highlightthickness=0)
     m, inner = size * 0.12, size * 0.36
     c.create_polygon(size * 0.30, m, size - m, size * 0.30, size * 0.70, size - m, m, size * 0.70,
