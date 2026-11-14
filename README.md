@@ -78,6 +78,7 @@ If the auth ticket step fails (`No rbx-authentication-ticket`), check the endpoi
 |---|---|
 | `main.py` | Entry point: startup checks, mutex, UI |
 | `ui.py` | tkinter window, threaded actions, log |
+| `theme.py` | Roblox-style dark theme (colours, ttk styles, dark title bar) |
 | `mutex.py` | Create/hold/release `ROBLOX_singletonMutex` |
 | `roblox_api.py` | CSRF token, auth ticket, user check |
 | `launcher.py` | Launch URL, start client, list/close clients |

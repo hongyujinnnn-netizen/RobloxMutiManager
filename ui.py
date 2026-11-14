@@ -8,10 +8,10 @@ import threading
 import time
 import tkinter as tk
 from tkinter import messagebox, ttk
-from tkinter.scrolledtext import ScrolledText
 
 import launcher
 import roblox_api
+import theme
 from storage import Account, Storage
 
 LAUNCH_DELAY = 10  # seconds between client starts
@@ -24,28 +24,30 @@ class AccountDialog(tk.Toplevel):
         self.title(title)
         self.resizable(False, False)
         self.transient(parent)
+        self.configure(bg=theme.SURFACE)
         self.result: tuple[str, str] | None = None
         self._editing = account is not None
 
-        frm = ttk.Frame(self, padding=12)
+        frm = ttk.Frame(self, padding=20, style="Card.TFrame")
         frm.pack(fill="both", expand=True)
-        ttk.Label(frm, text="Label:").grid(row=0, column=0, sticky="w")
+        ttk.Label(frm, text="Label", style="Card.TLabel").grid(row=0, column=0, sticky="w")
         self.label_var = tk.StringVar(value=account.label if account else "")
-        ttk.Entry(frm, textvariable=self.label_var, width=50).grid(row=0, column=1, pady=4)
+        ttk.Entry(frm, textvariable=self.label_var, width=50).grid(row=1, column=0, pady=(4, 12), sticky="we")
 
-        ttk.Label(frm, text=".ROBLOSECURITY:").grid(row=1, column=0, sticky="w")
+        ttk.Label(frm, text=".ROBLOSECURITY cookie", style="Card.TLabel").grid(row=2, column=0, sticky="w")
         self.cookie_var = tk.StringVar()
-        ttk.Entry(frm, textvariable=self.cookie_var, width=50, show="*").grid(row=1, column=1, pady=4)
+        ttk.Entry(frm, textvariable=self.cookie_var, width=50, show="*").grid(row=3, column=0, pady=(4, 0), sticky="we")
         if self._editing:
-            ttk.Label(frm, text="Leave cookie empty to keep the current one.", foreground="gray").grid(
-                row=2, column=1, sticky="w")
+            ttk.Label(frm, text="Leave cookie empty to keep the current one.", style="Dim.TLabel").grid(
+                row=4, column=0, sticky="w", pady=(4, 0))
 
-        btns = ttk.Frame(frm)
-        btns.grid(row=3, column=0, columnspan=2, pady=(10, 0), sticky="e")
-        ttk.Button(btns, text="Save", command=self._ok).pack(side="left", padx=4)
-        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="left")
+        btns = ttk.Frame(frm, style="Card.TFrame")
+        btns.grid(row=5, column=0, pady=(18, 0), sticky="e")
+        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="left", padx=(0, 8))
+        ttk.Button(btns, text="Save", style="Primary.TButton", command=self._ok).pack(side="left")
         self.bind("<Return>", lambda _e: self._ok())
         self.bind("<Escape>", lambda _e: self.destroy())
+        theme.dark_title_bar(self)
         self.grab_set()
         self.wait_window()
 
@@ -71,8 +73,10 @@ class App:
         self.busy = False
 
         root.title("Roblox Multi-Account Manager")
-        root.geometry("760x560")
-        root.minsize(640, 460)
+        root.geometry("900x680")
+        root.minsize(760, 560)
+        self.font = theme.apply_theme(root)
+        theme.dark_title_bar(root)
         self._build()
         self._refresh_tree()
         self.root.after(100, self._drain_queue)
@@ -80,39 +84,62 @@ class App:
 
     # ---------- layout ----------
     def _build(self):
-        main = ttk.Frame(self.root, padding=8)
+        main = ttk.Frame(self.root, padding=(24, 18))
         main.pack(fill="both", expand=True)
 
+        header = ttk.Frame(main)
+        header.pack(fill="x", pady=(0, 16))
+        theme.draw_logo(header).pack(side="left", padx=(0, 12))
+        titles = ttk.Frame(header)
+        titles.pack(side="left")
+        ttk.Label(titles, text="Multi-Account Manager", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(titles, text="Launch several Roblox accounts at once", style="Subtitle.TLabel").pack(anchor="w")
+
+        # Launch bar: Place ID + big green Play button, like a game page.
+        launch = ttk.Frame(main, style="Card.TFrame", padding=14)
+        launch.pack(fill="x", pady=(0, 16))
+        ttk.Label(launch, text="Place ID", style="Card.TLabel").pack(side="left")
+        self.place_var = tk.StringVar(value=self.storage.recent_places[0] if self.storage.recent_places else "")
+        self.place_box = ttk.Combobox(launch, textvariable=self.place_var, width=16,
+                                      values=self.storage.recent_places, font=(self.font, 11))
+        self.place_box.pack(side="left", padx=(10, 16))
+        self.btn_launch_all = ttk.Button(launch, text="▶  Launch all", style="Play.TButton", command=self.launch_all)
+        self.btn_launch_sel = ttk.Button(launch, text="Launch selected", style="Primary.TButton",
+                                         command=self.launch_selected)
+        self.btn_close = ttk.Button(launch, text="✕  Close all clients", style="Danger.TButton", command=self.close_all)
+        self.btn_launch_all.pack(side="left", padx=(0, 8))
+        self.btn_launch_sel.pack(side="left")
+        self.btn_close.pack(side="right")
+
+        acc_head = ttk.Frame(main)
+        acc_head.pack(fill="x", pady=(0, 8))
+        ttk.Label(acc_head, text="Accounts", style="Section.TLabel").pack(side="left")
+        for text, cmd, style in (("Validate", self.validate_selected, "TButton"),
+                                 ("Remove", self.remove_account, "TButton"),
+                                 ("Edit", self.edit_account, "TButton"),
+                                 ("+  Add account", self.add_account, "Primary.TButton")):
+            ttk.Button(acc_head, text=text, style=style, command=cmd).pack(side="right", padx=(8, 0))
+
         cols = ("label", "username", "cookie", "status")
-        self.tree = ttk.Treeview(main, columns=cols, show="headings", height=8, selectmode="extended")
-        for col, text, w in zip(cols, ("Label", "Username", "Cookie", "Status"), (180, 180, 140, 100)):
-            self.tree.heading(col, text=text)
+        self.tree = ttk.Treeview(main, columns=cols, show="headings", height=7, selectmode="extended")
+        for col, text, w in zip(cols, ("LABEL", "USERNAME", "COOKIE", "STATUS"), (200, 220, 160, 120)):
+            self.tree.heading(col, text=text, anchor="w")
             self.tree.column(col, width=w, anchor="w")
+        for status, color in theme.STATUS_COLORS.items():
+            self.tree.tag_configure(status, foreground=color)
         self.tree.pack(fill="x")
         self.tree.bind("<Double-1>", lambda _e: self.edit_account())
 
-        acc_btns = ttk.Frame(main)
-        acc_btns.pack(fill="x", pady=6)
-        for text, cmd in (("Add", self.add_account), ("Edit", self.edit_account),
-                          ("Remove", self.remove_account), ("Validate", self.validate_selected)):
-            ttk.Button(acc_btns, text=text, command=cmd).pack(side="left", padx=(0, 4))
-
-        launch = ttk.LabelFrame(main, text="Launch", padding=8)
-        launch.pack(fill="x", pady=4)
-        ttk.Label(launch, text="Place ID:").pack(side="left")
-        self.place_var = tk.StringVar(value=self.storage.recent_places[0] if self.storage.recent_places else "")
-        self.place_box = ttk.Combobox(launch, textvariable=self.place_var, width=16,
-                                      values=self.storage.recent_places)
-        self.place_box.pack(side="left", padx=(4, 12))
-        self.btn_launch_sel = ttk.Button(launch, text="Launch selected", command=self.launch_selected)
-        self.btn_launch_all = ttk.Button(launch, text="Launch all", command=self.launch_all)
-        self.btn_close = ttk.Button(launch, text="Close all Roblox clients", command=self.close_all)
-        for b in (self.btn_launch_sel, self.btn_launch_all, self.btn_close):
-            b.pack(side="left", padx=(0, 4))
-
-        ttk.Label(main, text="Log").pack(anchor="w", pady=(6, 0))
-        self.log_box = ScrolledText(main, height=12, state="disabled", font=("Consolas", 9))
-        self.log_box.pack(fill="both", expand=True)
+        ttk.Label(main, text="Activity", style="Section.TLabel").pack(anchor="w", pady=(16, 8))
+        log_frame = ttk.Frame(main, style="Card.TFrame")
+        log_frame.pack(fill="both", expand=True)
+        self.log_box = tk.Text(log_frame, height=10, state="disabled", font=("Consolas", 9),
+                               bg=theme.SURFACE, fg=theme.TEXT_DIM, insertbackground=theme.TEXT,
+                               relief="flat", borderwidth=0, padx=10, pady=8)
+        scroll = ttk.Scrollbar(log_frame, orient="vertical", command=self.log_box.yview)
+        self.log_box.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.log_box.pack(side="left", fill="both", expand=True)
 
     # ---------- thread-safe messaging ----------
     def post(self, kind: str, *args):
@@ -150,8 +177,9 @@ class App:
         selected = self.tree.selection()
         self.tree.delete(*self.tree.get_children())
         for a in self.storage.accounts:
-            self.tree.insert("", "end", iid=a.id, values=(
-                a.label, a.username or "-", a.masked_cookie, self.status.get(a.id, IDLE)))
+            status = self.status.get(a.id, IDLE)
+            self.tree.insert("", "end", iid=a.id, tags=(status,), values=(
+                a.label, a.username or "-", a.masked_cookie, f"●  {status}"))
         self.tree.selection_set([s for s in selected if self.tree.exists(s)])
 
     def _set_busy(self, busy: bool):
