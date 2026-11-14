@@ -44,7 +44,8 @@ def _check(resp: requests.Response) -> None:
 
 def _post(s: requests.Session, url: str, **kw) -> requests.Response:
     try:
-        return s.post(url, timeout=TIMEOUT, **kw)
+        # Roblox rejects body-less POSTs with 415, so always send an empty JSON object.
+        return s.post(url, json={}, timeout=TIMEOUT, **kw)
     except requests.RequestException as e:
         raise NetworkError(f"Network error: {e.__class__.__name__}") from None
 
