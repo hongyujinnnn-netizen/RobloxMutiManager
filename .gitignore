@@ -1,0 +1,10 @@
+# Secrets / local data (encrypted, but never commit)
+accounts.json
+accounts.tmp
+*.secret
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
