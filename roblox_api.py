@@ -137,11 +137,16 @@ def pick_server(
     exclude_ids: set[str] | None = None,
     min_free_slots: int = 1,
     cookie: str | None = None,
+    servers: list[dict] | None = None,
 ) -> dict | None:
-    """Picks a healthy, reachable server dict {'id', 'playing', 'maxPlayers'} matching `mode`."""
-    exclude = exclude_ids or set()
+    """Picks a healthy, reachable server dict {'id', 'playing', 'maxPlayers'} matching `mode`.
+
+    If `servers` is passed, reuses that pre-fetched list instead of calling `get_public_servers` again.
+    """
+    exclude = exclude_ids if exclude_ids is not None else set()
     sort_order = "Asc" if mode == "Lowest Players" else "Desc"
-    servers = get_public_servers(place_id, sort_order=sort_order, cookie=cookie)
+    if servers is None:
+        servers = get_public_servers(place_id, sort_order=sort_order, cookie=cookie)
     candidates = [
         s for s in servers
         if s["id"] not in exclude and (s.get("maxPlayers", 1) - s.get("playing", 0)) >= min_free_slots
@@ -167,4 +172,5 @@ def pick_server(
     for srv in pool[:8]:
         if is_server_joinable(place_id, srv["id"], cookie):
             return srv
+        exclude.add(srv["id"])
     return None

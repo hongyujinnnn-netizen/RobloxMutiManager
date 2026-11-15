@@ -10,12 +10,15 @@ import base64
 import json
 import os
 import sys
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import pywintypes
 import win32cred
 import win32crypt
+import win32timezone  # noqa: F401  # needed by CredRead (LastWritten) in PyInstaller builds
 
 # Legacy path (v1) next to the script/.exe, used only for one-time migration.
 _APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
@@ -30,7 +33,10 @@ MAX_RECENT_PLACES = 10
 _CRED_TARGET = "RobloxMultiManager::VaultKey"
 
 
-def _get_vault_entropy() -> bytes:
+_ERROR_NOT_FOUND = 1168
+
+
+def _load_vault_entropy() -> bytes:
     """Return a per-user random 32-byte key stored in Windows Credential Manager."""
     try:
         cred = win32cred.CredRead(_CRED_TARGET, win32cred.CRED_TYPE_GENERIC, 0)
@@ -39,8 +45,10 @@ def _get_vault_entropy() -> bytes:
         key = base64.b64decode(raw)
         if len(key) >= 16:
             return b"MutiRoblox::v2::" + key
-    except Exception:
-        pass
+        raise ValueError("Stored vault key is shorter than 16 bytes.")
+    except pywintypes.error as e:
+        if e.winerror != _ERROR_NOT_FOUND:
+            raise
 
     key = os.urandom(32)
     win32cred.CredWrite(
@@ -54,6 +62,17 @@ def _get_vault_entropy() -> bytes:
         0,
     )
     return b"MutiRoblox::v2::" + key
+
+
+_ENTROPY_CACHE: bytes | None = None
+
+
+def _get_vault_entropy() -> bytes:
+    """Read the vault key from Credential Manager once and cache it in memory."""
+    global _ENTROPY_CACHE
+    if _ENTROPY_CACHE is None:
+        _ENTROPY_CACHE = _load_vault_entropy()
+    return _ENTROPY_CACHE
 
 
 def encrypt(plain: str) -> str:
@@ -81,6 +100,7 @@ class Account:
     _enc_cookie: str = field(default="", repr=False)
     username: str = ""
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    _masked: str = field(default="", repr=False, compare=False)
 
     @classmethod
     def create(cls, label: str, cookie: str) -> "Account":
@@ -94,13 +114,16 @@ class Account:
 
     def set_cookie(self, cookie: str) -> None:
         self._enc_cookie = encrypt(cookie.strip())
+        self._masked = ""
 
     @property
     def masked_cookie(self) -> str:
-        try:
-            return mask(self.cookie)
-        except Exception:
-            return "<cannot decrypt>"
+        if not self._masked:
+            try:
+                self._masked = mask(self.cookie)
+            except Exception:
+                return "<cannot decrypt>"
+        return self._masked
 
 
 @dataclass
@@ -122,14 +145,26 @@ class Storage:
         self.recent_places: list[str] = []
         self.saved_servers: list[SavedServer] = []
         self.theme: str = "light"
+        self.vault_error: str | None = None
 
     def _load_vault(self) -> dict[str, str]:
         if not self.vault_path.exists():
             return {}
-        raw = self.vault_path.read_bytes()
-        _desc, plain = win32crypt.CryptUnprotectData(raw, _get_vault_entropy(), None, None, 0)
-        data = json.loads(plain.decode("utf-8"))
-        return data if isinstance(data, dict) else {}
+        try:
+            raw = self.vault_path.read_bytes()
+            _desc, plain = win32crypt.CryptUnprotectData(raw, _get_vault_entropy(), None, None, 0)
+            data = json.loads(plain.decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception as e:
+            # Keep account metadata, recent places, and saved servers intact if DPAPI decryption fails.
+            # Back up the unreadable vault so it is not silently overwritten on the next save.
+            self.vault_error = str(e)
+            try:
+                backup = self.vault_path.with_name(f"cookies.vault.bad-{int(time.time())}")
+                os.replace(self.vault_path, backup)
+            except OSError:
+                pass
+            return {}
 
     def _save_vault(self) -> None:
         payload = {a.id: a._enc_cookie for a in self.accounts if a._enc_cookie}
@@ -144,8 +179,10 @@ class Storage:
         tmp = self.vault_path.with_suffix(".tmp")
         tmp.write_bytes(blob)
         os.replace(tmp, self.vault_path)
+        self.vault_error = None
 
     def load(self) -> None:
+        self.vault_error = None
         migrated = False
         src = self.path
         if not src.exists() and self.path == DATA_FILE and _LEGACY_DATA_FILE.exists():

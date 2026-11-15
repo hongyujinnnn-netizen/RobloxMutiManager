@@ -31,6 +31,7 @@ ENV/
 build/
 dist/
 *.spec
+!RobloxMultiManager.spec
 *.exe
 RobloxMultiManager.exe
 

@@ -1,8 +1,6 @@
 """Builds roblox-player: launch URLs and manages RobloxPlayerBeta processes."""
-import csv
 import ctypes
 from ctypes import wintypes
-import io
 import os
 import random
 import re
@@ -21,6 +19,53 @@ _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 _ntdll = ctypes.WinDLL("ntdll")
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _ProcessCommandLineInformation = 60
+_TH32CS_SNAPPROCESS = 0x00000002
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * wintypes.MAX_PATH),
+    ]
+
+
+_kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+_kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+_kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+_kernel32.Process32FirstW.restype = wintypes.BOOL
+_kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+_kernel32.Process32NextW.restype = wintypes.BOOL
+_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+
+def _list_all_player_pids() -> set[int]:
+    """Lists all running RobloxPlayerBeta.exe PIDs via Win32 Toolhelp32 snapshot (no subprocess)."""
+    snap = _kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == _INVALID_HANDLE_VALUE:
+        return set()
+    pids: set[int] = set()
+    target = PLAYER_EXE.lower()
+    try:
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        if _kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+            while True:
+                if entry.szExeFile.lower() == target:
+                    pids.add(int(entry.th32ProcessID))
+                if not _kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                    break
+    finally:
+        _kernel32.CloseHandle(snap)
+    return pids
 
 
 class _UNICODE_STRING(ctypes.Structure):
@@ -139,30 +184,12 @@ def launch(ticket: str, place_id: str, job_id: str | None = None) -> None:
 
 
 def get_player_pids() -> set[int]:
-    out = subprocess.run(
-        ["tasklist", "/FI", f"IMAGENAME eq {PLAYER_EXE}", "/FO", "CSV", "/NH"],
-        capture_output=True, text=True, creationflags=_NO_WINDOW,
-    ).stdout
-    pids = set()
-    for row in csv.reader(io.StringIO(out)):
-        # When nothing matches, tasklist prints an "INFO: ..." line instead of CSV rows.
-        if len(row) >= 2 and row[0].lower() == PLAYER_EXE.lower():
-            pid = int(row[1])
-            if _is_game_process(pid):
-                pids.add(pid)
-    return pids
+    return {pid for pid in _list_all_player_pids() if _is_game_process(pid)}
 
 
 def is_pid_running(pid: int) -> bool:
     """Returns True if `pid` is currently a running RobloxPlayerBeta.exe process."""
-    out = subprocess.run(
-        ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-        capture_output=True, text=True, creationflags=_NO_WINDOW,
-    ).stdout
-    for row in csv.reader(io.StringIO(out)):
-        if len(row) >= 2 and row[0].lower() == PLAYER_EXE.lower() and int(row[1]) == pid:
-            return True
-    return False
+    return pid in _list_all_player_pids()
 
 
 def wait_for_new_pid(before: set[int], timeout: float = 25.0) -> int | None:
@@ -203,8 +230,29 @@ def close_client(pid: int) -> bool:
     return not is_pid_running(pid)
 
 
+def has_any_player_process() -> bool:
+    """Returns True if any RobloxPlayerBeta.exe process (including tray/crashhandler) is running."""
+    return bool(_list_all_player_pids())
+
+
 def close_all_clients() -> int:
     pids = get_player_pids()
-    if pids:
-        subprocess.run(["taskkill", "/IM", PLAYER_EXE, "/F"], capture_output=True, creationflags=_NO_WINDOW)
+    if pids or has_any_player_process():
+        subprocess.run(["taskkill", "/IM", PLAYER_EXE, "/T", "/F"], capture_output=True, creationflags=_NO_WINDOW)
     return len(pids)
+
+
+def close_all_clients_and_wait(timeout: float = 5.0) -> tuple[int, bool]:
+    """Force-closes all Roblox clients and polls until they exit or `timeout` elapses.
+
+    Returns (closed_game_client_count, all_closed).
+    """
+    closed = close_all_clients()
+    if not closed and not has_any_player_process():
+        return 0, True
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not has_any_player_process():
+            return closed, True
+        time.sleep(0.1)
+    return closed, not get_player_pids()

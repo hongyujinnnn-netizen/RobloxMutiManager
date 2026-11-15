@@ -23,6 +23,79 @@ MODE_SAME = "Same Server"
 SERVER_MODES = (MODE_AUTO, MODE_RANDOM, MODE_LOWEST, MODE_SAME)
 
 
+def _select_all(widget: tk.Widget) -> None:
+    """Select all text in an Entry or Combobox widget."""
+    widget.focus_set()
+    widget.select_range(0, "end")
+    widget.icursor("end")
+
+
+def _show_text_context_menu(event: tk.Event) -> str | None:
+    """Show a Cut / Copy / Paste / Select All context menu for editable text inputs."""
+    widget = event.widget
+    if str(widget.cget("state")) in ("disabled", "readonly"):
+        return None
+
+    widget.focus_set()
+
+    has_sel = bool(widget.selection_present())
+    has_text = bool(widget.get())
+    try:
+        has_clip = bool(widget.clipboard_get())
+    except tk.TclError:
+        has_clip = False
+
+    prev_menu = getattr(widget, "_text_ctx_menu", None)
+    if prev_menu is not None:
+        prev_menu.destroy()
+
+    menu = tk.Menu(
+        widget,
+        tearoff=0,
+        bg=theme.SURFACE_2,
+        fg=theme.TEXT,
+        activebackground=theme.BLUE,
+        activeforeground="#FFFFFF",
+        disabledforeground=theme.TEXT_DIM,
+        borderwidth=0,
+    )
+    widget._text_ctx_menu = menu  # keep reference so Tcl menu stays alive until dismissed
+
+    menu.add_command(
+        label="Cut",
+        state="normal" if has_sel else "disabled",
+        command=lambda: widget.event_generate("<<Cut>>"),
+    )
+    menu.add_command(
+        label="Copy",
+        state="normal" if has_sel else "disabled",
+        command=lambda: widget.event_generate("<<Copy>>"),
+    )
+    menu.add_command(
+        label="Paste",
+        state="normal" if has_clip else "disabled",
+        command=lambda: widget.event_generate("<<Paste>>"),
+    )
+    menu.add_separator()
+    menu.add_command(
+        label="Select All",
+        state="normal" if has_text else "disabled",
+        command=lambda: _select_all(widget),
+    )
+
+    try:
+        menu.tk_popup(event.x_root, event.y_root)
+    finally:
+        menu.grab_release()
+    return "break"
+
+
+def _bind_text_context_menus(root: tk.Tk) -> None:
+    """Attach right-click Cut/Copy/Paste/Select All menu to all text input widgets."""
+    for cls in ("Entry", "TEntry", "TCombobox"):
+        root.bind_class(cls, "<Button-3>", _show_text_context_menu, add="+")
+
+
 class AccountDialog(tk.Toplevel):
     def __init__(self, parent, title: str, account: Account | None = None):
         super().__init__(parent)
@@ -142,6 +215,7 @@ class App:
         root.minsize(820, 640)
         self.font = theme.apply_theme(root, self.storage.theme)
         theme.apply_window_icon(root)
+        _bind_text_context_menus(root)
         self._build()
         self._refresh_tree()
         self.root.after(100, self._drain_queue)
@@ -286,7 +360,7 @@ class App:
 
         self.ctx_menu = tk.Menu(
             self.root, tearoff=0, bg=theme.SURFACE_2, fg=theme.TEXT,
-            activebackground=theme.BLUE, activeforeground=theme.TEXT, borderwidth=0,
+            activebackground=theme.BLUE, activeforeground="#FFFFFF", borderwidth=0,
         )
         self.ctx_menu.add_command(label="▶  Launch", command=self.launch_selected)
         self.ctx_menu.add_command(label="⇄  Server Hop", command=self.hop_server)
@@ -393,7 +467,7 @@ class App:
         self.logo_widget.configure(bg=theme.BG)
         self.mutex_lbl.configure(bg=theme.SURFACE)
         self.running_lbl.configure(bg=theme.SURFACE)
-        self.ctx_menu.configure(bg=theme.SURFACE_2, fg=theme.TEXT)
+        self.ctx_menu.configure(bg=theme.SURFACE_2, fg=theme.TEXT, activeforeground="#FFFFFF")
         self.log_box.configure(bg=theme.SURFACE, fg=theme.TEXT_DIM, insertbackground=theme.TEXT)
         self.log_box.tag_configure("time", foreground=theme.TIME_TEXT)
         self.log_box.tag_configure("info", foreground=theme.TEXT_DIM)
@@ -492,6 +566,7 @@ class App:
             self.status.pop(a.id, None)
             self.pids.pop(a.id, None)
             self.job_ids.pop(a.id, None)
+            self.place_ids.pop(a.id, None)
         self.storage.save()
         self._refresh_tree()
         self.log(f"Removed: {names}")
@@ -677,6 +752,7 @@ class App:
 
         exclude_ids: set[str] = set(self.job_ids.values()) if action == "hop" else set()
         shared_job_id: str | None = None
+        batch_servers: list[dict] | None = None
 
         try:
             if action == "join_saved" and saved_server:
@@ -700,6 +776,11 @@ class App:
                              f"({srv.get('playing', 0)}/{srv.get('maxPlayers', '?')} players).")
                 else:
                     self.log("No public server found with enough free slots; falling back to default join.")
+            elif action != "rejoin" and effective_mode in (MODE_RANDOM, MODE_LOWEST):
+                sort_order = "Asc" if effective_mode == MODE_LOWEST else "Desc"
+                batch_servers = roblox_api.get_public_servers(
+                    place_id, sort_order=sort_order, cookie=self._safe_cookie(accs[0])
+                )
 
             for i, acc in enumerate(accs):
                 if i > 0:
@@ -720,7 +801,7 @@ class App:
                 elif effective_mode in (MODE_RANDOM, MODE_LOWEST):
                     srv = roblox_api.pick_server(
                         place_id, mode=effective_mode, exclude_ids=exclude_ids,
-                        min_free_slots=1, cookie=self._safe_cookie(acc),
+                        min_free_slots=1, cookie=self._safe_cookie(acc), servers=batch_servers,
                     )
                     if srv:
                         target_job_id = srv["id"]
@@ -795,7 +876,12 @@ class App:
         while True:
             time.sleep(3)
             try:
-                self.post("alive", launcher.get_player_pids())
+                alive = launcher.get_player_pids()
+                tracked = set(list(self.pids.values()))
+                for pid in tracked - alive:
+                    if launcher.is_pid_running(pid):
+                        alive.add(pid)
+                self.post("alive", alive)
             except Exception:
                 pass
 
@@ -804,7 +890,7 @@ class App:
         for acc_id, pid in list(self.pids.items()):
             if self.status.get(acc_id) == LAUNCHING:
                 continue
-            if pid not in alive and not launcher.is_pid_running(pid):
+            if pid not in alive:
                 del self.pids[acc_id]
                 self.job_ids.pop(acc_id, None)
                 self.place_ids.pop(acc_id, None)
