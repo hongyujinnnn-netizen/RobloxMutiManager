@@ -1,8 +1,12 @@
-"""Minimal Roblox web API calls: CSRF token, auth ticket, authenticated user."""
+"""Minimal Roblox web API calls: CSRF token, auth ticket, authenticated user, public servers."""
+import random
+import uuid
 import requests
 
 AUTH_TICKET_URL = "https://auth.roblox.com/v1/authentication-ticket"
 USER_URL = "https://users.roblox.com/v1/users/authenticated"
+SERVERS_URL = "https://games.roblox.com/v1/games/{place_id}/servers/Public"
+JOIN_INSTANCE_URL = "https://gamejoin.roblox.com/v1/join-game-instance"
 TIMEOUT = 15
 
 
@@ -82,3 +86,85 @@ def get_authenticated_user(cookie: str) -> dict:
     if resp.status_code != 200:
         raise RobloxApiError(f"User check failed (HTTP {resp.status_code}).")
     return resp.json()
+
+
+def get_public_servers(place_id: str, sort_order: str = "Desc", cookie: str | None = None) -> list[dict]:
+    """Fetches available non-full public servers for a place."""
+    s = _session(cookie) if cookie else requests.Session()
+    url = SERVERS_URL.format(place_id=place_id)
+    params = {"sortOrder": sort_order, "limit": 100, "excludeFullGames": "true"}
+    try:
+        resp = s.get(url, params=params, timeout=TIMEOUT)
+    except requests.RequestException as e:
+        raise NetworkError(f"Network error fetching servers: {e.__class__.__name__}") from None
+    if resp.status_code == 429:
+        raise RateLimitedError()
+    if resp.status_code != 200:
+        raise RobloxApiError(f"Could not fetch servers for place {place_id} (HTTP {resp.status_code}).")
+    raw = resp.json().get("data") or []
+    return [
+        srv for srv in raw
+        if srv.get("id") and srv.get("playing", 0) < srv.get("maxPlayers", 1)
+    ]
+
+
+def is_server_joinable(place_id: str, job_id: str, cookie: str | None) -> bool:
+    """Verifies via gamejoin API that the server instance is active (status 2) and has UDMUX endpoints
+    (servers without UdmuxEndpoints fail with Error Code 279 on modern Roblox clients).
+    """
+    if not cookie:
+        return True
+    s = _session(cookie)
+    s.headers["User-Agent"] = "Roblox/WinInet"
+    try:
+        resp = s.post(
+            JOIN_INSTANCE_URL,
+            json={"placeId": int(place_id), "gameId": job_id, "gameJoinAttemptId": str(uuid.uuid4())},
+            timeout=TIMEOUT,
+        )
+        if resp.status_code != 200:
+            return False
+        data = resp.json()
+        js = data.get("joinScript") or {}
+        return data.get("status") == 2 and bool(js.get("UdmuxEndpoints"))
+    except Exception:
+        return False
+
+
+def pick_server(
+    place_id: str,
+    mode: str = "Random Server",
+    exclude_ids: set[str] | None = None,
+    min_free_slots: int = 1,
+    cookie: str | None = None,
+) -> dict | None:
+    """Picks a healthy, reachable server dict {'id', 'playing', 'maxPlayers'} matching `mode`."""
+    exclude = exclude_ids or set()
+    sort_order = "Asc" if mode == "Lowest Players" else "Desc"
+    servers = get_public_servers(place_id, sort_order=sort_order, cookie=cookie)
+    candidates = [
+        s for s in servers
+        if s["id"] not in exclude and (s.get("maxPlayers", 1) - s.get("playing", 0)) >= min_free_slots
+    ]
+    if not candidates and exclude:
+        candidates = [
+            s for s in servers
+            if (s.get("maxPlayers", 1) - s.get("playing", 0)) >= min_free_slots
+        ]
+    if not candidates:
+        return None
+
+    # Prefer healthy servers (reasonable ping <= 350ms and fps >= 45) before high-latency ones
+    healthy = [s for s in candidates if s.get("ping", 100) <= 350 and s.get("fps", 60) >= 45]
+    pool = healthy if healthy else candidates
+
+    if mode == "Lowest Players":
+        pool.sort(key=lambda s: (s.get("playing", 0), s.get("ping", 999)))
+    else:
+        random.shuffle(pool)
+
+    # Probe up to 8 candidates to guarantee the picked server has active UdmuxEndpoints (avoids Error 279)
+    for srv in pool[:8]:
+        if is_server_joinable(place_id, srv["id"], cookie):
+            return srv
+    return None

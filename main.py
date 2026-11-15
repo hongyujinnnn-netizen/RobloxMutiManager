@@ -48,7 +48,7 @@ def main() -> int:
     except Exception as e:
         messagebox.showerror("Load error", f"Could not read accounts.json:\n{e}")
 
-    app = App(root, storage)
+    app = App(root, storage, mutex_ok=not mutex.already_existed)
     app.log("Holding ROBLOX_singletonMutex." if not mutex.already_existed
             else "WARNING: mutex was already held by another process.")
 

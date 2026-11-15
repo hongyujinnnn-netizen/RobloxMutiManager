@@ -1,11 +1,67 @@
 # Roblox Multi-Account Manager
 
-A small Windows desktop app (Python + tkinter) to store several Roblox accounts
-and launch 2–3 of them at the same time, each in its own Roblox client.
+A lightweight Windows desktop application built with Python and `tkinter` for securely managing multiple Roblox accounts, launching simultaneous game clients, server-hopping, and joining shared or saved server instances.
 
-## Setup
+![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?style=flat-square&logo=windows)
+![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)
+![UI](https://img.shields.io/badge/UI-Tkinter%20(Dark%20%2F%20Light)-232527?style=flat-square)
 
-Requirements: Windows 10/11, Python 3.10+, Roblox installed (open any game once from the website so the `roblox-player:` protocol is registered).
+---
+
+## Table of Contents
+
+- [Features](#features)
+- [How It Works](#how-it-works)
+- [Prerequisites](#prerequisites)
+- [Installation & Running](#installation--running)
+  - [Run from Source](#run-from-source)
+  - [Build Standalone Executable (`.exe`)](#build-standalone-executable-exe)
+- [Usage Guide](#usage-guide)
+  - [1. Startup & Mutex Acquisition](#1-startup--mutex-acquisition)
+  - [2. Adding & Managing Accounts](#2-adding--managing-accounts)
+  - [3. Launching & Server Modes](#3-launching--server-modes)
+  - [4. Server Hop, Rejoin & Saved Servers](#4-server-hop-rejoin--saved-servers)
+- [Security & Data Storage](#security--data-storage)
+- [Troubleshooting](#troubleshooting)
+  - [Common Issues](#common-issues)
+  - [When a Roblox Update Breaks Multi-Instance or Launching](#when-a-roblox-update-breaks-multi-instance-or-launching)
+- [Project Structure](#project-structure)
+
+---
+
+## Features
+
+- **True Multi-Instance Launching** — Acquires `ROBLOX_singletonMutex` before any client starts so multiple `RobloxPlayerBeta.exe` processes can run side by side.
+- **Smart Server Modes** — Join via **Auto (Default)**, **Random Server**, **Lowest Players**, or **Same Server** (places all launched accounts into one shared public server with enough free slots).
+- **Server Hop & Rejoin** — Hop running/selected accounts to a new non-full public server (avoiding their current `jobId`), or rejoin the exact server instance they were last in.
+- **Saved Servers** — Bookmark a `Place ID` + `Server Job ID` (auto-filled from an active account or entered manually) and join it later in one click.
+- **Server Joinability Verification** — Pre-checks candidate public servers via Roblox's `gamejoin` API (`UdmuxEndpoints` check) to avoid dead servers and Error Code `279`.
+- **Encrypted Credential Vault** — `.ROBLOSECURITY` cookies are encrypted with Windows DPAPI and a per-user random 32-byte key stored in Windows Credential Manager—never saved in plaintext or in `accounts.json`.
+- **Live Process Tracking** — Detects newly spawned `RobloxPlayerBeta.exe` PIDs, ignores background tray/crash-handler processes, monitors running clients, and provides a one-click **Close all** action.
+- **Modern UI** — Dark and Light themes (with Windows dark title bar support), account context menu (right-click), masked cookie display (`****abcd`), and a timestamped activity log.
+
+---
+
+## How It Works
+
+1. **Singleton Mutex (`mutex.py`)**: On startup, Roblox checks whether the named Windows mutex `ROBLOX_singletonMutex` already exists. By creating and holding this mutex first, every Roblox client launched afterward sees an existing owner and stays open instead of terminating older instances.
+2. **Authentication Ticket (`roblox_api.py`)**: For each account launch, the app fetches an `x-csrf-token` and requests a one-time `rbx-authentication-ticket` using the account's `.ROBLOSECURITY` cookie. The raw cookie is never passed on the command line or written to URLs.
+3. **Protocol Launch (`launcher.py`)**: Builds a `roblox-player:` URI (with either `RequestGame` or `RequestGameJob` when targeting a specific `jobId`) and launches it via `os.startfile`, spacing sequential launches ~10 seconds apart so each client initializes cleanly.
+4. **Process Correlation (`launcher.py`)**: Tracks `RobloxPlayerBeta.exe` PIDs before and after launch (filtering out `--launch-to-tray` and `--crashhandler` via `NtQueryInformationProcess`) and verifies the window appears.
+
+---
+
+## Prerequisites
+
+- **OS:** Windows 10 or Windows 11 (`win32` only; relies on Windows DPAPI, Credential Manager, Registry, and Win32 APIs).
+- **Python:** Python 3.10 or higher (if running from source).
+- **Roblox Client:** Installed and launched at least once from the Roblox website so the `roblox-player:` URL protocol is registered in the Windows Registry.
+
+---
+
+## Installation & Running
+
+### Run from Source
 
 ```powershell
 cd d:\App-EXE\Muti_Roblox
@@ -15,82 +71,122 @@ pip install -r requirements.txt
 python main.py
 ```
 
-Always use the venv's Python (`.venv\Scripts\python.exe main.py`) so the right packages are used.
+> **Tip:** Always run with the virtual environment's interpreter (`.venv\Scripts\python.exe main.py`) so `requests` and `pywin32` resolve correctly.
 
-### Run or build the standalone `.exe`
+### Build Standalone Executable (`.exe`)
 
-A packaged executable is built at `dist\RobloxMultiManager.exe` (or `RobloxMultiManager.exe` in the project root). It stores `accounts.json` in the same folder as the `.exe`.
-
-To rebuild it yourself:
+The repository includes [`RobloxMultiManager.spec`](RobloxMultiManager.spec), configured with the app icon, bundled `assets/`, and required `pywin32` hidden imports:
 
 ```powershell
 .venv\Scripts\pip.exe install pyinstaller
-.venv\Scripts\pyinstaller.exe --noconfirm --clean --onefile --windowed --name "RobloxMultiManager" --icon "assets\icon.ico" --add-data "assets;assets" --hidden-import "win32crypt" main.py
+.venv\Scripts\pyinstaller.exe --noconfirm --clean RobloxMultiManager.spec
 ```
 
-## Usage
+The compiled executable is output to `dist\RobloxMultiManager.exe`.
 
-1. **Close all Roblox windows** before starting the app. If clients are open, the app offers to close them, because it must create `ROBLOX_singletonMutex` *before* any client does.
-2. **Add** an account: a label plus the `.ROBLOSECURITY` cookie (browser DevTools → Application → Cookies → `https://www.roblox.com`). The app validates it right away and shows the username.
-3. Enter a **Place ID** (the number in `roblox.com/games/<placeId>/...`). Recent IDs are remembered in the dropdown.
-4. Click **Launch selected** or **Launch all**. Accounts start one by one, ~10 s apart.
-5. Status per account: `Idle` → `Launching` → `Running` (or `Error`, with the reason in the log).
-6. **Close all Roblox clients** force-closes every `RobloxPlayerBeta.exe`.
-7. Keep the app open while playing — closing it releases the mutex, and newly started clients will close the others.
+---
 
-## Security
+## Usage Guide
 
-- Cookies are encrypted with **Windows DPAPI** (`CryptProtectData`, plus an app-specific entropy value). `accounts.json` only holds the encrypted blobs.
-- Cookies are never logged and are shown masked (`****abcd`) in the UI.
-- `accounts.json` is in `.gitignore`. Never share it.
+### 1. Startup & Mutex Acquisition
 
-DPAPI limits to be aware of:
-- Tied to your **Windows user and PC**. Copying `accounts.json` to another PC/user, or reinstalling Windows, makes it unreadable — re-add the accounts.
-- Other programs running **as your user** could still decrypt it. It protects against file theft, not malware on your account.
-- A `.ROBLOSECURITY` cookie is full account access. Anyone who has it can log in as you. Log out of the browser session ("Log out of all other sessions") to invalidate a leaked cookie.
+- **Close all Roblox windows** before opening the app. If `RobloxPlayerBeta.exe` is already running, the app prompts to close existing clients so it can claim `ROBLOX_singletonMutex` first.
+- Check the status pill in the top-right corner:
+  - **`Mutex Active`** — Multi-instance is ready.
+  - **`Mutex Warning`** — Another process already holds the mutex; close all Roblox clients/managers and restart the app.
+- **Keep the app open while playing.** Closing it releases the mutex, which causes newly launched Roblox clients to close existing ones.
+
+### 2. Adding & Managing Accounts
+
+1. Click **`+ Add account`** and enter a display **Label** and your **`.ROBLOSECURITY`** cookie (found in browser DevTools → *Application* → *Cookies* → `https://www.roblox.com`).
+2. The app immediately validates the cookie against `users.roblox.com` and populates your Roblox username.
+3. Use the toolbar buttons or **right-click any row** in the Accounts table to:
+   - **Launch** / **Server Hop** / **Rejoin**
+   - **Save Current Server**
+   - **Validate** (re-check cookie validity)
+   - **Edit** (double-click a row; leave the cookie field blank to keep the existing cookie)
+   - **Remove**
+
+### 3. Launching & Server Modes
+
+Paste either a numeric **Place ID** (e.g., `2753915549`) or a full **`roblox.com/games/<placeId>/...` URL**. Recent places are saved automatically in the dropdown.
+
+Choose a **Server Mode** before clicking **`Launch all`** or **`Launch selected`**:
+
+| Mode | Behavior |
+|---|---|
+| **Auto (Default)** | Uses Roblox's default matchmaking (`RequestGame`). |
+| **Random Server** | Picks a random joinable, non-full public server for each account. |
+| **Lowest Players** | Picks from the least-populated joinable public servers (spreads accounts into quieter servers). |
+| **Same Server** | Finds one joinable public server with enough open slots for all accounts in the launch queue and places every account into that same `jobId`. |
+
+Account statuses transition through: `Idle` → `Launching` → `Running` (or `Error`, with details printed in the **Activity** log).
+
+### 4. Server Hop, Rejoin & Saved Servers
+
+- **Server Hop**: Moves selected (or running/all) accounts to a different joinable public server for the current Place ID, excluding each account's current `jobId`.
+- **Rejoin**: Relaunches selected (or running/all) accounts back into their last recorded `jobId`.
+- **Saved Servers**: Click **`Save Server`** to bookmark a server name, Place ID, and Job ID (auto-filled from a selected/running account when available). Select a bookmark from **SAVED SERVERS** and click **`Join Saved`** to send accounts straight to that instance.
+
+---
+
+## Security & Data Storage
+
+Sensitive credentials and non-sensitive configuration are strictly separated under `%LOCALAPPDATA%\RobloxMultiManager\`:
+
+| Artifact | Location | Contents & Protection |
+|---|---|---|
+| **Metadata** | `%LOCALAPPDATA%\RobloxMultiManager\accounts.json` | Labels, usernames, recent places, saved servers, and UI theme. Contains **zero** cookie data. |
+| **Cookie Vault** | `%LOCALAPPDATA%\RobloxMultiManager\cookies.vault` | Opaque binary vault encrypted with **Windows DPAPI** (`CryptProtectData`). |
+| **Vault Entropy Key** | Windows Credential Manager (`RobloxMultiManager::VaultKey`) | Per-user random 32-byte key generated on first run; never hardcoded in source or written to disk. |
+
+> **Legacy Migration:** If an older v1 `accounts.json` exists next to the script/executable, the app automatically migrates its DPAPI cookies into `cookies.vault` on startup.
+
+### Important Security Notes
+
+- **User & Machine Bound:** DPAPI encryption is tied to your Windows user account and machine. Moving `cookies.vault` to another PC or reinstalling Windows makes it unreadable—simply re-add your accounts.
+- **Same-User Threat Model:** DPAPI protects against offline file theft, not malicious software running under your own Windows user session.
+- **Cookie Sensitivity:** A `.ROBLOSECURITY` cookie grants full access to a Roblox account. Never share `cookies.vault` or paste cookies publicly. If a cookie is ever exposed, use **Log out of all other sessions** in Roblox Account Settings to invalidate it immediately.
+
+---
 
 ## Troubleshooting
 
-| Symptom | Likely cause / fix |
+### Common Issues
+
+| Symptom | Likely Cause & Fix |
 |---|---|
-| "Invalid or expired cookie (401)" | Cookie was logged out or rotated. Get a fresh one and **Edit** the account. |
-| "Rate limited (429)" | Too many requests. Wait a minute; avoid validating/launching repeatedly. |
-| "Network error" | No internet, firewall, or proxy blocking `*.roblox.com`. |
-| "Roblox is not installed" | Install Roblox, then launch any game from the website once. Check `HKEY_CLASSES_ROOT\roblox-player\shell\open\command` exists. |
-| "Mutex already held" warning at startup | A Roblox client (or another multi-instance tool) was running before the app. Close everything Roblox, then restart the app. |
-| Only one client stays open; launching a new one closes the previous | Mutex trick not working — see below. |
-| Status goes `Running` then `Idle` immediately | Roblox sometimes restarts itself during an update. Wait until the update finishes and launch again. |
-| Client opens but shows the home page / not logged in | Launch URL format changed — see below. |
+| `Invalid or expired cookie (401)` | Cookie was invalidated or rotated. Grab a fresh `.ROBLOSECURITY` cookie and **Edit** the account. |
+| `Rate limited by Roblox (429)` | Too many API requests in a short period. Wait a minute before validating or launching again. |
+| `Network error` | Internet disconnected, or a firewall/VPN/proxy is blocking `*.roblox.com`. |
+| `Roblox is not installed` | Install Roblox and launch any game once from the browser. Verify `HKEY_CLASSES_ROOT\roblox-player\shell\open\command` exists. |
+| `Mutex already held` warning at startup | A Roblox client or another multi-instance tool was already open. Close all Roblox processes and restart this app. |
+| Launching a second client closes the first | Another process held the mutex first, or Roblox changed its single-instance mechanism (see below). |
+| Status goes `Running` then `Idle` immediately | Roblox is applying an update and restarted itself. Wait for the update to complete and launch again. |
+| Client opens to home screen / not logged in | Auth ticket expired or the `roblox-player:` launch URL format changed (see below). |
 
-### When a Roblox update breaks multi-instance
+### When a Roblox Update Breaks Multi-Instance or Launching
 
-Roblox can change the single-instance check at any time.
+Roblox occasionally updates its client startup behavior:
 
-- **Mutex name changed:** edit `MUTEX_NAME` in [`mutex.py`](mutex.py). Find the current name with Sysinternals **Process Explorer**: select `RobloxPlayerBeta.exe` → View → Lower Pane → Handles, look for a `Mutant` handle containing `singleton`.
-- **Roblox now uses a different mechanism** (e.g. checks other handles/events): the mutex trick alone will no longer work; check community multi-instance projects for the current method.
+- **Mutex name changed:** Update `MUTEX_NAME` in [`mutex.py`](mutex.py). You can inspect the active `Mutant` handle on `RobloxPlayerBeta.exe` using Sysinternals **Process Explorer** (*View → Lower Pane → Handles*).
+- **Launch URL format changed:** Inspect `build_launch_url()` in [`launcher.py`](launcher.py) and compare it against a live `RobloxPlayerBeta.exe` command line (visible in Task Manager → *Details* → *Command line* column, or Process Explorer) when launching a game from the Roblox website.
+- **Auth ticket endpoint/headers changed:** Check `get_csrf_token()` and `get_auth_ticket()` in [`roblox_api.py`](roblox_api.py) if Roblox rejects ticket requests.
 
-### When the launch format changes
+---
 
-The URL is built in `build_launch_url()` in [`launcher.py`](launcher.py):
+## Project Structure
 
+```text
+Muti_Roblox/
+├── main.py                   # Entry point: platform/install checks, mutex acquisition, UI boot
+├── ui.py                     # Tkinter UI, worker thread queue, account/server dialogs, activity log
+├── theme.py                  # Dark & Light theme palettes, ttk styling, Windows dark title bar
+├── mutex.py                  # Win32 CreateMutexW / ReleaseMutex wrapper for ROBLOX_singletonMutex
+├── roblox_api.py             # Roblox web API client (CSRF, auth tickets, user info, public servers, gamejoin)
+├── launcher.py               # Place ID parser, roblox-player: URL builder, Win32 process & window tracking
+├── storage.py                # Split storage: accounts.json + DPAPI cookies.vault + Credential Manager key
+├── RobloxMultiManager.spec   # PyInstaller build specification
+├── requirements.txt          # Python dependencies (requests, pywin32)
+└── assets/                   # Application icons and logos (icon.ico, logo.png, header_logo.png)
 ```
-roblox-player:1+launchmode:play+gameinfo:<ticket>+launchtime:<ms>
-  +placelauncherurl:<url-encoded PlaceLauncher.ashx?request=RequestGame&placeId=...>
-  +browsertrackerid:<id>+robloxLocale:en_us+gameLocale:en_us+channel:
-```
-
-To see the current format, start a game from the website with Process Explorer (or Task Manager → Details → "Command line" column) open and compare the `RobloxPlayerBeta.exe` command line with the code. Update the keys / `PLACE_LAUNCHER` URL accordingly.
-
-If the auth ticket step fails (`No rbx-authentication-ticket`), check the endpoint/headers in [`roblox_api.py`](roblox_api.py) — Roblox may require new headers (e.g. `RBXAuthenticationNegotiation`).
-
-## Project structure
-
-| File | Purpose |
-|---|---|
-| `main.py` | Entry point: startup checks, mutex, UI |
-| `ui.py` | tkinter window, threaded actions, log |
-| `theme.py` | Roblox-style dark theme (colours, ttk styles, dark title bar) |
-| `mutex.py` | Create/hold/release `ROBLOX_singletonMutex` |
-| `roblox_api.py` | CSRF token, auth ticket, user check |
-| `launcher.py` | Launch URL, start client, list/close clients |
-| `storage.py` | DPAPI-encrypted `accounts.json` |
