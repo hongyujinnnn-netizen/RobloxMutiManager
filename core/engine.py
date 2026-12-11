@@ -1,0 +1,1394 @@
+"""Background Switch Hit + concurrent Auto Move (Off / Auto Monster / Random) + Visual Screen engine."""
+
+from __future__ import annotations
+
+import random
+import threading
+import time
+from dataclasses import dataclass
+from typing import Callable
+
+import mss
+import numpy as np
+from PIL import Image
+
+from core.capture import bgr_to_pil, capture_region_bgr, resolve_scan_rect
+from core.fishing import ClickFastDetector
+from core.hotbar import compute_scaled_hotbar, detect_hotbar_from_frame, get_slot_screen_point
+from core.input_controller import RobloxInputController, interruptible_sleep
+from core.matcher import VisualMatcher
+from core.models import (
+    HOTBAR_KEYS,
+    ActionType,
+    AppSettings,
+    FarmRule,
+    FishingConfig,
+    HitMode,
+    MatchResult,
+    MoveMode,
+    SwitchHitConfig,
+    SwitchMethod,
+    TaskMode,
+)
+from core.navigation import (
+    MonsterDetector,
+    ObstacleMap,
+    WallStuckHelper,
+    pick_patrol_step,
+    vector_to_wasd,
+)
+from core.window_manager import find_roblox_window, focus_window, is_roblox_focused
+
+
+@dataclass
+class EngineStatus:
+    running: bool
+    state_label: str
+    task_mode: TaskMode = TaskMode.SWITCH_HIT
+    active_slot: str = ""
+    total_swings: int = 0
+    total_loops: int = 0
+    hits_per_sec: float = 0.0
+    screen_triggers: int = 0
+    move_status: str = ""
+    fishing_loops: int = 0
+    fishing_catches: int = 0
+
+
+class FarmEngine:
+    """Runs Switch Hit hotbar cycling concurrently with optional Auto Monster / Random Move."""
+
+    def __init__(
+        self,
+        matcher: VisualMatcher | None = None,
+        controller: RobloxInputController | None = None,
+        on_log: Callable[[str], None] | None = None,
+        on_status: Callable[[EngineStatus], None] | None = None,
+    ) -> None:
+        self.matcher = matcher or VisualMatcher()
+        self.controller = controller or RobloxInputController()
+        self._on_log = on_log
+        self._on_status = on_status
+
+        self._lock = threading.Lock()
+        self._active_task = TaskMode.SWITCH_HIT
+        self._switch_hit = SwitchHitConfig()
+        self._fishing = FishingConfig()
+        self._screen_rule: FarmRule | None = None
+        self._settings = AppSettings()
+
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._move_thread: threading.Thread | None = None
+
+        self._active_slot = ""
+        self._move_status = ""
+        self._total_swings = 0
+        self._total_loops = 0
+        self._fishing_loops = 0
+        self._fishing_catches = 0
+        self._screen_triggers = 0
+        self._last_screen_scan = 0.0
+        self._last_screen_trigger = 0.0
+        self._last_anti_afk = 0.0
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive() and not self._stop_event.is_set()
+
+    def update_config(
+        self,
+        switch_hit: SwitchHitConfig,
+        screen_rule: FarmRule | None,
+        settings: AppSettings,
+        fishing: FishingConfig | None = None,
+        active_task: TaskMode | None = None,
+    ) -> None:
+        with self._lock:
+            self._switch_hit = SwitchHitConfig.from_dict(switch_hit.to_dict())
+            if fishing is not None:
+                self._fishing = FishingConfig.from_dict(fishing.to_dict())
+            if active_task is not None:
+                self._active_task = active_task
+            self._screen_rule = screen_rule
+            self._settings = settings
+
+    def reset_stats(self) -> None:
+        self._total_swings = 0
+        self._total_loops = 0
+        self._fishing_loops = 0
+        self._fishing_catches = 0
+        self._screen_triggers = 0
+        self._active_slot = ""
+
+    def _log(self, msg: str) -> None:
+        if self._on_log:
+            self._on_log(msg)
+
+    def _emit_status(self, running: bool, label: str, hps: float = 0.0) -> None:
+        if self._on_status:
+            self._on_status(
+                EngineStatus(
+                    running=running,
+                    state_label=label,
+                    task_mode=self._active_task,
+                    active_slot=self._active_slot if running else "",
+                    total_swings=self._total_swings,
+                    total_loops=self._total_loops,
+                    hits_per_sec=hps,
+                    screen_triggers=self._screen_triggers,
+                    move_status=self._move_status if running else "",
+                    fishing_loops=self._fishing_loops,
+                    fishing_catches=self._fishing_catches,
+                )
+            )
+
+    def start(
+        self,
+        switch_hit: SwitchHitConfig,
+        screen_rule: FarmRule | None,
+        settings: AppSettings,
+        fishing: FishingConfig | None = None,
+        active_task: TaskMode = TaskMode.SWITCH_HIT,
+    ) -> bool:
+        if self.is_running:
+            return False
+
+        fish_cfg = fishing if fishing is not None else FishingConfig()
+        self.update_config(switch_hit, screen_rule, settings, fishing=fish_cfg, active_task=active_task)
+
+        if active_task == TaskMode.SWITCH_HIT:
+            switch_ready = switch_hit.enabled and len(switch_hit.valid_slots()) > 0
+            screen_ready = bool(screen_rule and screen_rule.enabled and screen_rule.is_configured())
+            if not switch_ready and not screen_ready:
+                self._log(
+                    "Cannot start: select at least one Switch Hit slot (1–0) or enable a configured Auto Screen Trigger."
+                )
+                return False
+
+        if settings.auto_focus_roblox_on_start:
+            win = find_roblox_window()
+            if win:
+                focus_window(win.hwnd)
+                self._log("Focused Roblox Player window.")
+
+        self._stop_event.clear()
+        self._active_slot = ""
+        self._move_status = ""
+        self._last_screen_scan = 0.0
+        self._last_screen_trigger = 0.0
+        self._last_anti_afk = time.monotonic()
+
+        if active_task == TaskMode.FISHING:
+            self._thread = threading.Thread(target=self._run_fishing_loop, name="FishingWorker", daemon=True)
+            self._thread.start()
+            mb_txt = "Multi-Burst ON" if fish_cfg.keep_clicking_while_visible else "Single Burst"
+            self._log(
+                f"STARTED [FISHING]: Hold {fish_cfg.hold_seconds:.1f}s | Wait {fish_cfg.wait_timeout_seconds:.1f}s | "
+                f"{fish_cfg.click_count}x @ {fish_cfg.click_interval_ms}ms | Pos ({fish_cfg.cast_x}, {fish_cfg.cast_y}) | "
+                f"{mb_txt}. Press F8 for Emergency Stop."
+            )
+            self._emit_status(True, "Starting Fishing...", 0.0)
+            return True
+
+        self._thread = threading.Thread(target=self._run_loop, name="SwitchHitWorker", daemon=True)
+        self._thread.start()
+
+        wait_s = max(0.0, min(60.0, switch_hit.move_pause_ms / 1000.0))
+        cam_tag = ", Smart Cam" if switch_hit.smart_camera else ""
+        move_desc = {
+            MoveMode.OFF: "Off",
+            MoveMode.AUTO_MONSTER: (
+                f"Auto Monster ({switch_hit.move_step_ms}ms, wait {wait_s:.1f}s{cam_tag}, "
+                f"wall-back {switch_hit.wall_stuck_timeout_sec:.0f}s)"
+            ),
+            MoveMode.RANDOM: f"Random Move ({switch_hit.move_step_ms}ms, wait {wait_s:.1f}s)",
+        }.get(switch_hit.move_mode, "Off")
+
+        parts: list[str] = []
+        if switch_hit.enabled and switch_hit.valid_slots():
+            parts.append(f"Switch Hit [{switch_hit.loop_preview()}] | Move: {move_desc}")
+        if screen_rule and screen_rule.enabled and screen_rule.is_configured():
+            parts.append(f"Auto Screen [{screen_rule.name}]")
+        self._log(f"STARTED: {' + '.join(parts)}. Press F8 for Emergency Stop.")
+        self._emit_status(True, "Starting...", 0.0)
+        return True
+
+    def stop(self, emergency: bool = False) -> None:
+        was_running = self.is_running
+        self._stop_event.set()
+        self.controller.release_all((*HOTBAR_KEYS, "e", "w", "a", "s", "d", "left", "right", "i", "o", "space", "shift"))
+        for th in (self._move_thread, self._thread):
+            if th and th.is_alive() and th is not threading.current_thread():
+                th.join(timeout=1.5)
+        self._move_thread = None
+        self._thread = None
+        self._active_slot = ""
+        self._move_status = ""
+        if was_running or emergency:
+            prefix = "EMERGENCY STOP" if emergency else "STOPPED"
+            self._log(f"{prefix} — all keys released.")
+        self._emit_status(False, "Stopped", 0.0)
+
+    def test_single_rule(
+        self,
+        rule: FarmRule,
+        settings: AppSettings,
+    ) -> tuple[np.ndarray | None, MatchResult, str]:
+        """Take a one-shot screenshot and evaluate the visual trigger without sending inputs."""
+        scan_rect, target_desc = resolve_scan_rect(settings.scan_target)
+        if scan_rect is None:
+            return None, MatchResult(found=False, confidence=0.0, message=target_desc), target_desc
+
+        frame = capture_region_bgr(scan_rect)
+        if frame is None:
+            return None, MatchResult(found=False, confidence=0.0, message="Screen capture failed"), target_desc
+
+        result = self.matcher.match_rule(frame, (scan_rect.x, scan_rect.y), rule)
+        return frame, result, target_desc
+
+    def execute_switch_step(
+        self,
+        slot: str,
+        switch_hit: SwitchHitConfig,
+        center_point: tuple[int, int] | None = None,
+        hotbar_coords: tuple[int, int, int] | None = None,
+        detected_centers: list[tuple[int, int]] | None = None,
+    ) -> None:
+        """Equip one hotbar slot (keyboard scan code or hotbar click) and perform its hit action."""
+        if switch_hit.switch_method == SwitchMethod.CLICK_HOTBAR:
+            s1x, s0x, hby = hotbar_coords or (switch_hit.slot1_x, switch_hit.slot0_x, switch_hit.hotbar_y)
+            pt = get_slot_screen_point(slot, s1x, s0x, hby, detected_centers=detected_centers)
+            if pt is not None:
+                self.controller.click(pt[0], pt[1], button="left", clicks=1, stop_event=self._stop_event)
+            else:
+                self.controller.press_key(slot, tap_duration=0.035, stop_event=self._stop_event)
+        else:
+            self.controller.press_key(slot, tap_duration=0.035, stop_event=self._stop_event)
+
+        if self._stop_event.is_set():
+            return
+
+        if not interruptible_sleep(switch_hit.equip_delay_ms / 1000.0, self._stop_event):
+            return
+
+        hold_sec = switch_hit.click_hold_ms / 1000.0
+        if switch_hit.hit_mode == HitMode.CLICK_AT_CURSOR:
+            self.controller.click_in_place(
+                button="left",
+                clicks=switch_hit.clicks_per_slot,
+                hold_sec=hold_sec,
+                stop_event=self._stop_event,
+            )
+        elif switch_hit.hit_mode == HitMode.CLICK_WINDOW_CENTER:
+            if center_point is not None:
+                self.controller.click(
+                    center_point[0],
+                    center_point[1],
+                    button="left",
+                    clicks=switch_hit.clicks_per_slot,
+                    stop_event=self._stop_event,
+                )
+            else:
+                self.controller.click_in_place(
+                    button="left",
+                    clicks=switch_hit.clicks_per_slot,
+                    hold_sec=hold_sec,
+                    stop_event=self._stop_event,
+                )
+
+    def execute_rule_action(self, rule: FarmRule, result: MatchResult) -> None:
+        """Perform the configured keyboard/mouse action for a matched visual rule."""
+        target_pt: tuple[int, int] | None = None
+        if result.center:
+            target_pt = (
+                result.center[0] + int(rule.click_offset_x),
+                result.center[1] + int(rule.click_offset_y),
+            )
+
+        action = rule.action_type
+        if action == ActionType.LEFT_CLICK and target_pt:
+            self.controller.click(target_pt[0], target_pt[1], button="left", clicks=1, stop_event=self._stop_event)
+        elif action == ActionType.DOUBLE_CLICK and target_pt:
+            self.controller.click(target_pt[0], target_pt[1], button="left", clicks=2, stop_event=self._stop_event)
+        elif action == ActionType.RIGHT_CLICK and target_pt:
+            self.controller.click(target_pt[0], target_pt[1], button="right", clicks=1, stop_event=self._stop_event)
+        elif action == ActionType.PRESS_KEY:
+            self.controller.press_key(rule.action_key, stop_event=self._stop_event)
+        elif action == ActionType.HOLD_KEY:
+            self.controller.hold_key(rule.action_key, rule.hold_duration, stop_event=self._stop_event)
+        elif action == ActionType.CLICK_AND_KEY:
+            if target_pt:
+                self.controller.click(target_pt[0], target_pt[1], button="left", clicks=1, stop_event=self._stop_event)
+            if not self._stop_event.is_set():
+                interruptible_sleep(0.08, self._stop_event)
+                self.controller.press_key(rule.action_key, stop_event=self._stop_event)
+        elif action == ActionType.KEY_SEQUENCE:
+            warnings = self.controller.execute_sequence(
+                rule.key_sequence,
+                match_point=target_pt,
+                stop_event=self._stop_event,
+            )
+            for warn in warnings:
+                self._log(f"[{rule.name}] Sequence warning: {warn}")
+
+    # ------------------------------------------------------------------
+    # Auto Move Companion Loop (Auto Monster + Random Patrol)
+    # ------------------------------------------------------------------
+
+    def _capture_pil_frame(self, sct: mss.mss, settings: AppSettings) -> Image.Image | None:
+        scan_rect, _ = resolve_scan_rect(settings.scan_target)
+        if scan_rect is None:
+            return None
+        bgr = capture_region_bgr(scan_rect, sct=sct)
+        if bgr is None:
+            return None
+        return bgr_to_pil(bgr)
+
+    def _execute_wall_escape(
+        self,
+        sct: mss.mss,
+        settings: AppSettings,
+        wall_helper: WallStuckHelper,
+        reason: str,
+        pre_img: Image.Image,
+        omap: ObstacleMap | None,
+        use_smart_cam: bool,
+        scan_y_min: float | None,
+    ) -> tuple[bool, bool, float, float, tuple[float, float]]:
+        """Test camera movement first; if truly stuck execute S -> S+A -> S+D -> W avoiding portals."""
+        _, occ_open_dir = MonsterDetector.analyze_view_occlusion(pre_img)
+        check_dir = wall_helper.next_camera_check_direction(occ_open_dir)
+        self._move_status = f"Wall-check ({check_dir})"
+        self._log(f"[AUTO MOVE] Wall-stuck check ({reason}) — testing camera ({check_dir}) first...")
+
+        pre_cam_bytes = MonsterDetector._downsample_bytes(pre_img)
+        ok_rot = self.controller.rotate_camera(check_dir, duration_ms=420, stop_event=self._stop_event)
+        if self._stop_event.is_set():
+            return False, False, 0.0, 0.0, (0.0, 1.0)
+        if not interruptible_sleep(0.18, self._stop_event):
+            return False, False, 0.0, 0.0, (0.0, 1.0)
+
+        after_cam_img = self._capture_pil_frame(sct, settings)
+        if self._stop_event.is_set():
+            return False, False, 0.0, 0.0, (0.0, 1.0)
+
+        cam_delta = 0.0
+        still_occluded = False
+        if after_cam_img is not None:
+            after_cam_bytes = MonsterDetector._downsample_bytes(after_cam_img)
+            cam_delta = MonsterDetector.view_change_ratio_bytes(
+                pre_cam_bytes, after_cam_bytes, y_min_ratio=scan_y_min
+            )
+            still_occluded, _ = MonsterDetector.analyze_view_occlusion(after_cam_img)
+
+            if (
+                ok_rot
+                and cam_delta >= WallStuckHelper.CAMERA_CHECK_MOVED_THRESHOLD
+                and not still_occluded
+                and wall_helper.failed_walk_streak < 2
+            ):
+                self._log(
+                    f"[AUTO MOVE] Camera moved ({cam_delta * 100:.0f}%) — not stuck, scanning new view."
+                )
+                wall_helper.mark_camera_free(post_img=after_cam_img)
+                if not interruptible_sleep(0.18, self._stop_event):
+                    return False, False, 0.0, 0.0, (0.0, 1.0)
+                return True, False, 0.0, 0.0, (0.0, 1.0)
+
+            pre_img = after_cam_img
+            omap = ObstacleMap.build(after_cam_img)
+
+        if not ok_rot or cam_delta < WallStuckHelper.CAMERA_CHECK_MOVED_THRESHOLD:
+            confirm_detail = f"camera unchanged ({cam_delta * 100:.0f}%)"
+        elif still_occluded:
+            confirm_detail = "view still occluded after camera move"
+        else:
+            confirm_detail = f"movement blocked {wall_helper.failed_walk_streak}x"
+
+        plan = wall_helper.build_escape_plan()
+        cur_omap: ObstacleMap | None = omap
+        dx_total = 0.0
+        dy_total = 0.0
+        last_unit = (0.0, 1.0)
+        ref_bytes = MonsterDetector._downsample_bytes(pre_img)
+        post_img: Image.Image | None = None
+        any_moved = False
+        monster_spotted = False
+        logged_clear = False
+        tried_labels: list[str] = []
+
+        for keys, ux, uy, dur_ms in plan:
+            step_label = "+".join(keys)
+            if cur_omap is not None and cur_omap.moves_toward_portal(ux, uy):
+                self._log(f"[AUTO MOVE] Wall recovery: skipping {step_label} (portal in that direction).")
+                continue
+
+            self._move_status = f"Wall escape {step_label}"
+            if not tried_labels:
+                self._log(f"[AUTO MOVE] Wall-stuck confirmed ({confirm_detail}) — holding {step_label} ({dur_ms}ms).")
+            else:
+                self._log(f"[AUTO MOVE] Still stuck after {tried_labels[-1]} — trying {step_label} ({dur_ms}ms).")
+            tried_labels.append(step_label)
+
+            ok_m = self.controller.hold_movement_keys(keys, dur_ms, stop_event=self._stop_event)
+            if self._stop_event.is_set():
+                return False, True, dx_total, dy_total, last_unit
+            if ok_m:
+                dx_total += ux * dur_ms
+                dy_total += uy * dur_ms
+                last_unit = (ux, uy)
+            else:
+                break
+
+            if not interruptible_sleep(0.20, self._stop_event):
+                return False, True, dx_total, dy_total, last_unit
+
+            img_p1 = self._capture_pil_frame(sct, settings)
+            if self._stop_event.is_set():
+                return False, True, dx_total, dy_total, last_unit
+            if img_p1 is None:
+                any_moved = True
+                break
+
+            post_img = img_p1
+            cur_bytes = MonsterDetector._downsample_bytes(img_p1)
+            moved_r = MonsterDetector.view_change_ratio_bytes(ref_bytes, cur_bytes, y_min_ratio=scan_y_min)
+            if moved_r >= WallStuckHelper.ESCAPE_MOVED_THRESHOLD:
+                any_moved = True
+            ref_bytes = cur_bytes
+
+            if not interruptible_sleep(0.25, self._stop_event):
+                return False, True, dx_total, dy_total, last_unit
+
+            img_p2 = self._capture_pil_frame(sct, settings)
+            if self._stop_event.is_set():
+                return False, True, dx_total, dy_total, last_unit
+            if img_p2 is not None:
+                post_img = img_p2
+                cur_bytes2 = MonsterDetector._downsample_bytes(img_p2)
+                moved_r = max(
+                    moved_r,
+                    MonsterDetector.view_change_ratio_bytes(ref_bytes, cur_bytes2, y_min_ratio=scan_y_min),
+                )
+                ref_bytes = cur_bytes2
+                tgt_chk, cam_m_chk, _, _, omap_chk = MonsterDetector.scan_frame(
+                    img_p1, img_p2, y_min_ratio=scan_y_min
+                )
+                if cam_m_chk:
+                    if not interruptible_sleep(0.18, self._stop_event):
+                        return False, True, dx_total, dy_total, last_unit
+                    img_p3 = self._capture_pil_frame(sct, settings)
+                    if self._stop_event.is_set():
+                        return False, True, dx_total, dy_total, last_unit
+                    if img_p3 is not None:
+                        post_img = img_p3
+                        tgt_chk, _, _, _, omap_chk = MonsterDetector.scan_frame(
+                            img_p2, img_p3, y_min_ratio=scan_y_min
+                        )
+                cur_omap = omap_chk if omap_chk is not None else ObstacleMap.build(post_img)
+                occ_post, _ = MonsterDetector.analyze_view_occlusion(post_img)
+                if tgt_chk is not None and not occ_post:
+                    monster_spotted = True
+                    any_moved = True
+                    logged_clear = True
+                    self._log(
+                        f"[AUTO MOVE] Cleared wall via {step_label} ({moved_r * 100:.0f}% change, monster spotted)."
+                    )
+                    break
+            else:
+                cur_omap = ObstacleMap.build(post_img)
+
+        broke_free = monster_spotted or any_moved
+        if use_smart_cam and not self._stop_event.is_set():
+            self.controller.zoom_camera("out", duration_ms=260, stop_event=self._stop_event)
+            if self._stop_event.is_set():
+                return False, True, dx_total, dy_total, last_unit
+            need_rot = not broke_free
+            open_dir = "right"
+            if post_img is not None:
+                occ, open_dir = MonsterDetector.analyze_view_occlusion(post_img)
+                need_rot = need_rot or occ
+            if need_rot:
+                self.controller.rotate_camera(open_dir, duration_ms=440, stop_event=self._stop_event)
+                if self._stop_event.is_set():
+                    return False, True, dx_total, dy_total, last_unit
+                img_after = self._capture_pil_frame(sct, settings)
+                if img_after is not None:
+                    post_img = img_after
+
+        wall_helper.finish_escape(post_img=post_img)
+        if not logged_clear:
+            seq_label = " → ".join(tried_labels) if tried_labels else "S → S+A → S+D → W"
+            self._log(
+                f"[AUTO MOVE] Finished {seq_label} recovery ({'moved' if any_moved else 'resuming scan'})."
+            )
+        interruptible_sleep(0.22, self._stop_event)
+        return True, True, dx_total, dy_total, last_unit
+
+    def _run_movement_loop(self) -> None:
+        """Concurrent Auto Monster / Random Move worker using hardware WASD + PC Smart Camera."""
+        est_x = 0.0
+        est_y = 0.0
+        last_dir_idx: int | None = None
+        last_unit = (0.0, -1.0)
+        miss_scans = 0
+        stuck_count = 0
+        same_zone_chases = 0
+        pre_move_frame: Image.Image | None = None
+        pre_walk_frame: Image.Image | None = None
+        last_move_was_chase = False
+        move_count = 0
+        sweep_dir = "right"
+
+        with self._lock:
+            init_sh = self._switch_hit
+        wall_helper = WallStuckHelper(
+            timeout_sec=init_sh.wall_stuck_timeout_sec,
+            hold_ms=init_sh.wall_escape_hold_ms,
+        )
+
+        try:
+            with mss.mss() as sct:
+                while not self._stop_event.is_set():
+                    with self._lock:
+                        cfg = self._switch_hit
+                        settings = self._settings
+
+                    mode = cfg.move_mode
+                    if mode == MoveMode.OFF:
+                        self._move_status = ""
+                        interruptible_sleep(0.25, self._stop_event)
+                        continue
+
+                    if settings.only_when_roblox_focused and not is_roblox_focused():
+                        self.controller.release_movement_keys()
+                        self._move_status = "Paused (unfocused)"
+                        interruptible_sleep(0.2, self._stop_event)
+                        continue
+
+                    base_step = max(120, min(2000, int(cfg.move_step_ms)))
+                    pause_sec = max(0.0, min(60.0, cfg.move_pause_ms / 1000.0))
+                    use_smart_cam = (mode == MoveMode.AUTO_MONSTER) and bool(cfg.smart_camera)
+                    scan_y_min = MonsterDetector.Y_MIN_BIRDSEYE if use_smart_cam else None
+                    wall_helper.timeout_sec = max(1.0, float(cfg.wall_stuck_timeout_sec))
+                    wall_helper.hold_ms = max(600, min(5000, int(cfg.wall_escape_hold_ms)))
+
+                    # ==================== RANDOM MOVE MODE ====================
+                    if mode == MoveMode.RANDOM:
+                        blocked_dirs: set[int] = set()
+                        escape_step = None
+                        omap_r: ObstacleMap | None = None
+                        img_r = self._capture_pil_frame(sct, settings)
+                        if self._stop_event.is_set():
+                            break
+                        if img_r is not None:
+                            omap_r = ObstacleMap.build(img_r)
+                            blocked_dirs = omap_r.blocked_indices(0.30)
+                            if omap_r.too_close:
+                                e_idx, e_keys, eux, euy = omap_r.best_safe_direction()
+                                e_dur = (
+                                    max(550, int(base_step * 1.5))
+                                    if omap_r.portal_too_close
+                                    else max(400, int(base_step * 1.2))
+                                )
+                                escape_step = (e_idx, e_keys, eux, euy, e_dur, omap_r.danger_labels())
+
+                        if escape_step is not None:
+                            dir_idx, keys, ux, uy, dur_ms, d_lbl = escape_step
+                            self._move_status = f"Avoiding {d_lbl} ({'+'.join(keys)})"
+                            self._log(f"[RANDOM] Near {d_lbl} — steering clear {'+'.join(keys)} ({dur_ms}ms).")
+                        else:
+                            dir_idx, keys, ux, uy, dur_ms = pick_patrol_step(
+                                est_x, est_y, base_step, last_dir_idx, blocked_dirs=blocked_dirs
+                            )
+                            if omap_r is not None and omap_r.moves_toward_portal(ux, uy):
+                                dir_idx, keys, ux, uy = omap_r.best_safe_direction()
+                            self._move_status = f"Patrol {'+'.join(keys)}"
+
+                        last_dir_idx = dir_idx
+                        ok_m = self.controller.hold_movement_keys(keys, dur_ms, stop_event=self._stop_event)
+                        if self._stop_event.is_set():
+                            break
+                        if ok_m:
+                            est_x += ux * dur_ms
+                            est_y += uy * dur_ms
+                            move_count += 1
+                            if escape_step is None and (move_count == 1 or move_count % 20 == 0):
+                                self._log(f"[RANDOM] Patrol step #{move_count}: {'+'.join(keys)} ({dur_ms}ms)")
+
+                        wait_s = pause_sec if pause_sec > 0 else 0.05
+                        if not interruptible_sleep(wait_s, self._stop_event):
+                            break
+                        continue
+
+                    # ==================== AUTO MONSTER MODE ====================
+                    t0 = time.monotonic()
+                    img1 = self._capture_pil_frame(sct, settings)
+                    if self._stop_event.is_set():
+                        break
+                    if img1 is None:
+                        interruptible_sleep(0.5, self._stop_event)
+                        continue
+
+                    if pre_walk_frame is not None:
+                        walk_ratio = MonsterDetector.view_change_ratio(
+                            pre_walk_frame, img1, y_min_ratio=scan_y_min
+                        )
+                        wall_helper.record_walk_result(moved=(walk_ratio >= 0.045), now=t0)
+                        pre_walk_frame = None
+
+                    if pre_move_frame is not None and last_move_was_chase:
+                        moved_ratio = MonsterDetector.frame_change_ratio(pre_move_frame, img1)
+                        if moved_ratio < 0.045:
+                            stuck_count += 1
+                        else:
+                            stuck_count = 0
+                            wall_helper.mark_chase_succeeded(now=t0)
+                        pre_move_frame = None
+
+                    c1 = wall_helper.observe_frame(img1, now=t0, y_min_ratio=scan_y_min)
+
+                    if stuck_count >= 1:
+                        stuck_count = 0
+                        omap_s = ObstacleMap.build(img1)
+                        wall_reason = wall_helper.check_trigger(now=t0, current_view_change=c1)
+                        if wall_reason is not None:
+                            ok_esc, did_escape, edx, edy, e_unit = self._execute_wall_escape(
+                                sct=sct,
+                                settings=settings,
+                                wall_helper=wall_helper,
+                                reason=wall_reason,
+                                pre_img=img1,
+                                omap=omap_s,
+                                use_smart_cam=use_smart_cam,
+                                scan_y_min=scan_y_min,
+                            )
+                            if not ok_esc or self._stop_event.is_set():
+                                break
+                            if did_escape:
+                                est_x += edx
+                                est_y += edy
+                                last_unit = e_unit
+                            miss_scans = 0
+                            same_zone_chases = 0
+                            pre_move_frame = None
+                            pre_walk_frame = None
+                            last_move_was_chase = False
+                            continue
+
+                        if omap_s.max_score >= 0.20 or omap_s.portals:
+                            _, e_keys, eux, euy = omap_s.best_safe_direction()
+                        else:
+                            px, py = last_unit
+                            side = random.choice((-1.0, 1.0))
+                            e_keys, eux, euy = vector_to_wasd((-py * side) - 0.5 * px, (px * side) - 0.5 * py)
+                        if omap_s.moves_toward_portal(eux, euy):
+                            _, e_keys, eux, euy = omap_s.best_safe_direction()
+                        e_dur = max(350, min(700, int(base_step * 1.25)))
+                        self._move_status = f"Dodge {'+'.join(e_keys)}"
+                        self._log(
+                            f"[AUTO MONSTER] Blocked ({omap_s.danger_labels()}) — steering {'+'.join(e_keys)} ({e_dur}ms)."
+                        )
+                        ok_e = self.controller.hold_movement_keys(e_keys, e_dur, stop_event=self._stop_event)
+                        if self._stop_event.is_set():
+                            break
+                        if ok_e:
+                            est_x += eux * e_dur
+                            est_y += euy * e_dur
+                        if use_smart_cam:
+                            _, open_dir = MonsterDetector.analyze_view_occlusion(img1)
+                            self.controller.rotate_camera(open_dir, duration_ms=360, stop_event=self._stop_event)
+                            if self._stop_event.is_set():
+                                break
+                        elif ok_e:
+                            pre_walk_frame = img1
+                        if not interruptible_sleep(0.2, self._stop_event):
+                            break
+                        continue
+
+                    cap1_elapsed = time.monotonic() - t0
+                    if cap1_elapsed < 0.25:
+                        if not interruptible_sleep(0.25 - cap1_elapsed, self._stop_event):
+                            break
+
+                    img2 = self._capture_pil_frame(sct, settings)
+                    if self._stop_event.is_set():
+                        break
+                    if img2 is None:
+                        interruptible_sleep(0.4, self._stop_event)
+                        continue
+
+                    target, cam_moved, _, close_hazard, omap = MonsterDetector.scan_frame(
+                        img1, img2, y_min_ratio=scan_y_min
+                    )
+
+                    now_scan = time.monotonic()
+                    wall_helper.observe_camera_settled(not cam_moved, now=now_scan)
+                    if not cam_moved:
+                        wall_helper.observe_pair(img1, img2, now=now_scan, y_min_ratio=scan_y_min)
+                        occ_now, _ = MonsterDetector.analyze_view_occlusion(img2)
+                        wall_helper.observe_occlusion(occ_now, now=now_scan)
+
+                    wall_reason = wall_helper.check_trigger(
+                        now=now_scan,
+                        current_view_change=c1 if cam_moved else None,
+                    )
+                    if wall_reason is not None:
+                        ok_esc, did_escape, edx, edy, e_unit = self._execute_wall_escape(
+                            sct=sct,
+                            settings=settings,
+                            wall_helper=wall_helper,
+                            reason=wall_reason,
+                            pre_img=img2,
+                            omap=omap if omap is not None else ObstacleMap.build(img2),
+                            use_smart_cam=use_smart_cam,
+                            scan_y_min=scan_y_min,
+                        )
+                        if not ok_esc or self._stop_event.is_set():
+                            break
+                        if did_escape:
+                            est_x += edx
+                            est_y += edy
+                            last_unit = e_unit
+                        miss_scans = 0
+                        stuck_count = 0
+                        same_zone_chases = 0
+                        pre_move_frame = None
+                        pre_walk_frame = None
+                        last_move_was_chase = False
+                        continue
+
+                    if cam_moved:
+                        if not interruptible_sleep(0.2, self._stop_event):
+                            break
+                        continue
+
+                    # Proactive boundary / portal retreat
+                    if omap is not None and omap.too_close:
+                        target_is_clear = False
+                        if target is not None:
+                            t_sec = ObstacleMap.direction_index(target[0], target[1])
+                            target_is_clear = (
+                                omap.scores[t_sec] < ObstacleMap.BLOCK_THRESHOLD
+                                and not omap.moves_toward_portal(target[0], target[1])
+                            )
+                        if not target_is_clear:
+                            _, s_keys, sux, suy = omap.best_safe_direction()
+                            s_dur = (
+                                max(550, int(base_step * 1.5))
+                                if omap.portal_too_close
+                                else max(420, int(base_step * 1.25))
+                            )
+                            lbl = "portal" if omap.portal_too_close else omap.danger_labels()
+                            self._move_status = f"Avoiding {lbl}"
+                            self._log(f"[AUTO MONSTER] Avoiding {lbl} — moving {'+'.join(s_keys)} ({s_dur}ms).")
+                            ok_s = self.controller.hold_movement_keys(s_keys, s_dur, stop_event=self._stop_event)
+                            if self._stop_event.is_set():
+                                break
+                            if ok_s:
+                                est_x += sux * s_dur
+                                est_y += suy * s_dur
+                            did_rot = False
+                            if use_smart_cam and omap.portal_too_close and omap.portal is not None:
+                                rot_dir = "left" if omap.portal.ux >= 0 else "right"
+                                self.controller.rotate_camera(rot_dir, duration_ms=460, stop_event=self._stop_event)
+                                did_rot = True
+                            elif use_smart_cam and omap.scores[0] >= ObstacleMap.TOO_CLOSE_THRESHOLD:
+                                rot_dir = (
+                                    "left"
+                                    if omap.scores[1] + omap.scores[2] >= omap.scores[6] + omap.scores[7]
+                                    else "right"
+                                )
+                                self.controller.rotate_camera(rot_dir, duration_ms=400, stop_event=self._stop_event)
+                                did_rot = True
+                            last_move_was_chase = False
+                            pre_move_frame = None
+                            pre_walk_frame = img2 if (ok_s and not did_rot) else None
+                            miss_scans = 0
+                            if not interruptible_sleep(0.22, self._stop_event):
+                                break
+                            continue
+
+                    if target is not None:
+                        dx_n, dy_n, dist_n, _cnt, (tx, ty) = target
+                        keys, ux, uy = vector_to_wasd(dx_n, dy_n)
+                        if omap is not None and omap.moves_toward_portal(ux, uy):
+                            target = None
+
+                    if target is not None:
+                        miss_scans = 0
+                        dx_n, dy_n, dist_n, _cnt, (tx, ty) = target
+                        keys, ux, uy = vector_to_wasd(dx_n, dy_n)
+
+                        same_dir = (ux * last_unit[0] + uy * last_unit[1]) > 0.70
+                        if last_move_was_chase and same_dir and dist_n < 0.26:
+                            same_zone_chases += 1
+                        else:
+                            same_zone_chases = 0
+
+                        if same_zone_chases >= 3:
+                            same_zone_chases = 0
+                            last_move_was_chase = False
+                            pre_move_frame = None
+                            pre_walk_frame = None
+                            a_keys, aux, auy = vector_to_wasd(-ux - 0.45 * uy, -uy + 0.45 * ux)
+                            if omap is not None and omap.moves_toward_portal(aux, auy):
+                                _, a_keys, aux, auy = omap.best_safe_direction()
+                            a_dur = max(450, int(base_step * 1.3))
+                            self._move_status = f"Back away {'+'.join(a_keys)}"
+                            self._log(
+                                f"[AUTO MONSTER] Skipping stationary target — backing away {'+'.join(a_keys)} ({a_dur}ms)."
+                            )
+                            ok_a = self.controller.hold_movement_keys(a_keys, a_dur, stop_event=self._stop_event)
+                            if self._stop_event.is_set():
+                                break
+                            if ok_a:
+                                est_x += aux * a_dur
+                                est_y += auy * a_dur
+                            if use_smart_cam:
+                                self.controller.rotate_camera(sweep_dir, duration_ms=420, stop_event=self._stop_event)
+                            elif ok_a:
+                                pre_walk_frame = img2
+                            if not interruptible_sleep(0.25, self._stop_event):
+                                break
+                            continue
+
+                        dur_ms = int(round(dist_n * base_step * 2.6))
+                        dur_ms = max(140, min(int(base_step * 1.45), dur_ms))
+                        pre_move_frame = img2
+                        last_unit = (ux, uy)
+                        last_move_was_chase = True
+                        self._move_status = f"Chasing ({'+'.join(keys)})"
+                        ok_m = self.controller.hold_movement_keys(keys, dur_ms, stop_event=self._stop_event)
+                        if self._stop_event.is_set():
+                            break
+                        if ok_m:
+                            est_x += ux * dur_ms
+                            est_y += uy * dur_ms
+                            move_count += 1
+                            pre_walk_frame = img2
+                            if move_count == 1 or move_count % 10 == 0:
+                                self._log(
+                                    f"[AUTO MONSTER] Chasing monster at ({tx},{ty}) -> {'+'.join(keys)} ({dur_ms}ms)"
+                                )
+                            if use_smart_cam and move_count % 12 == 0:
+                                self.controller.zoom_camera("out", duration_ms=220, stop_event=self._stop_event)
+                                pre_walk_frame = None
+                        if not interruptible_sleep(max(0.18, pause_sec * 0.5), self._stop_event):
+                            break
+                    else:
+                        same_zone_chases = 0
+                        miss_scans += 1
+                        last_move_was_chase = False
+                        pre_move_frame = None
+
+                        if close_hazard is not None:
+                            hx, hy, h_reason = close_hazard
+                            away_keys, aux, auy = vector_to_wasd(-hx, -hy if (hx or hy) else 1.0)
+                            if omap is not None and omap.moves_toward_portal(aux, auy):
+                                _, away_keys, aux, auy = omap.best_safe_direction()
+                            a_dur = max(420, int(base_step * 1.25))
+                            self._move_status = f"Avoiding {h_reason}"
+                            self._log(
+                                f"[AUTO MONSTER] Avoiding {h_reason} — moving {'+'.join(away_keys)} ({a_dur}ms)."
+                            )
+                            ok_a = self.controller.hold_movement_keys(away_keys, a_dur, stop_event=self._stop_event)
+                            if self._stop_event.is_set():
+                                break
+                            if ok_a:
+                                est_x += aux * a_dur
+                                est_y += auy * a_dur
+                            if use_smart_cam:
+                                rot_dir = "left" if hx >= 0 else "right"
+                                self.controller.rotate_camera(rot_dir, duration_ms=380, stop_event=self._stop_event)
+                            miss_scans = 0
+                            if not interruptible_sleep(0.25, self._stop_event):
+                                break
+                            continue
+
+                        if use_smart_cam:
+                            blocked, open_dir = MonsterDetector.analyze_view_occlusion(img2)
+                            if blocked:
+                                sweep_dir = open_dir
+                                self._move_status = f"Smart Cam ({open_dir})"
+                                self._log(f"[AUTO MONSTER] View blocked — rotating {open_dir} + zoom out.")
+                                self.controller.rotate_camera(open_dir, duration_ms=400, stop_event=self._stop_event)
+                                if self._stop_event.is_set():
+                                    break
+                                self.controller.zoom_camera("out", duration_ms=220, stop_event=self._stop_event)
+                                if not interruptible_sleep(0.25, self._stop_event):
+                                    break
+                                continue
+                            if miss_scans == 1:
+                                sweep_dir = open_dir
+                                self._move_status = f"Scanning ({sweep_dir})"
+                                self.controller.rotate_camera(sweep_dir, duration_ms=360, stop_event=self._stop_event)
+                                if not interruptible_sleep(0.22, self._stop_event):
+                                    break
+                                continue
+                            if miss_scans == 2:
+                                self._move_status = f"Scanning ({sweep_dir})"
+                                self.controller.rotate_camera(sweep_dir, duration_ms=360, stop_event=self._stop_event)
+                                if self._stop_event.is_set():
+                                    break
+                                self.controller.zoom_camera("out", duration_ms=180, stop_event=self._stop_event)
+                                if not interruptible_sleep(0.22, self._stop_event):
+                                    break
+                                continue
+
+                        if miss_scans >= (3 if use_smart_cam else 2):
+                            miss_scans = 0
+                            roam_blocked = omap.blocked_indices(0.30) if omap is not None else set()
+                            dir_idx, keys, ux, uy, dur_ms = pick_patrol_step(
+                                est_x, est_y, base_step, last_dir_idx, blocked_dirs=roam_blocked
+                            )
+                            if omap is not None and omap.moves_toward_portal(ux, uy):
+                                dir_idx, keys, ux, uy = omap.best_safe_direction()
+                            last_dir_idx = dir_idx
+                            last_unit = (ux, uy)
+                            self._move_status = f"Roam {'+'.join(keys)}"
+                            ok_m = self.controller.hold_movement_keys(keys, dur_ms, stop_event=self._stop_event)
+                            if self._stop_event.is_set():
+                                break
+                            if ok_m:
+                                est_x += ux * dur_ms
+                                est_y += uy * dur_ms
+                                pre_walk_frame = img2
+
+                        if not interruptible_sleep(pause_sec, self._stop_event):
+                            break
+        except Exception as exc:
+            if not self._stop_event.is_set():
+                self._log(f"[AUTO MOVE] Error: {exc}")
+        finally:
+            self.controller.release_movement_keys()
+            self._move_status = ""
+
+    # ------------------------------------------------------------------
+    # Optional Auto Screen Match Trigger
+    # ------------------------------------------------------------------
+
+    def _maybe_run_screen_match(
+        self,
+        sct: mss.mss,
+        rule: FarmRule | None,
+        settings: AppSettings,
+    ) -> bool:
+        if not rule or not rule.enabled or not rule.is_configured():
+            return False
+
+        now = time.monotonic()
+        if now - self._last_screen_scan < max(0.04, settings.scan_interval_ms / 1000.0):
+            return False
+        self._last_screen_scan = now
+
+        if now - self._last_screen_trigger < max(0.05, rule.cooldown_sec):
+            return False
+
+        scan_rect, _ = resolve_scan_rect(settings.scan_target)
+        if scan_rect is None:
+            return False
+
+        frame = capture_region_bgr(scan_rect, sct=sct)
+        if frame is None:
+            return False
+
+        res = self.matcher.match_rule(frame, (scan_rect.x, scan_rect.y), rule)
+        rule.last_confidence = res.confidence
+        if not res.found:
+            return False
+
+        self._last_screen_trigger = time.monotonic()
+        rule.trigger_count += 1
+        self._screen_triggers += 1
+        pt_txt = f" at {res.center}" if res.center else ""
+        self._log(f"SCREEN MATCH [{rule.name}] ({res.confidence * 100:.1f}%){pt_txt} -> {rule.action_summary()}")
+        self.execute_rule_action(rule, res)
+        return True
+
+    # ------------------------------------------------------------------
+    # Fishing Worker Loop (Hold Cast -> Detect 'Click Fast!' -> Burst -> Cooldown)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def resolve_fishing_point(
+        cfg: FishingConfig,
+        settings: AppSettings,
+    ) -> tuple[int, int]:
+        """Map Fishing tap coordinates onto the active Roblox window or screen."""
+        scan_rect, _ = resolve_scan_rect(settings.scan_target)
+        if scan_rect is None:
+            return int(cfg.cast_x), int(cfg.cast_y)
+        px = scan_rect.x + min(max(0, int(cfg.cast_x)), max(0, scan_rect.width - 1))
+        py = scan_rect.y + min(max(0, int(cfg.cast_y)), max(0, scan_rect.height - 1))
+        return px, py
+
+    def _run_fishing_loop(self) -> None:
+        """Runs the Hold Cast -> Wait for 'Click Fast!' -> Rapid Burst -> Cooldown loop."""
+        last_wait_log = 0.0
+        try:
+            with mss.mss() as sct:
+                while not self._stop_event.is_set():
+                    with self._lock:
+                        cfg = self._fishing
+                        screen_rule = self._screen_rule
+                        settings = self._settings
+
+                    if settings.only_when_roblox_focused and not is_roblox_focused():
+                        now_m = time.monotonic()
+                        if now_m - last_wait_log > 6.0:
+                            self._log("[FISHING] Paused: waiting for Roblox Player window to be focused...")
+                            last_wait_log = now_m
+                        self._emit_status(True, "Waiting for Roblox focus", 0.0)
+                        interruptible_sleep(0.25, self._stop_event)
+                        continue
+
+                    self._maybe_run_screen_match(sct, screen_rule, settings)
+                    if self._stop_event.is_set():
+                        break
+
+                    self._fishing_loops += 1
+                    loop_num = self._fishing_loops
+                    tx, ty = self.resolve_fishing_point(cfg, settings)
+                    hold_ms = int(round(cfg.hold_seconds * 1000))
+
+                    # ==================== STEP 1: HOLD TO CAST ====================
+                    self._emit_status(True, f"HOLDING CAST ({cfg.hold_seconds:.1f}s)", 0.0)
+                    self._log(
+                        f"[FISHING][Loop #{loop_num}] Step 1: Holding cast at ({tx}, {ty}) for {cfg.hold_seconds:.1f}s..."
+                    )
+
+                    hold_done = threading.Event()
+                    hold_ok = [False]
+
+                    def _do_hold(px: int = tx, py: int = ty, dms: int = hold_ms) -> None:
+                        try:
+                            hold_ok[0] = self.controller.hold_mouse(
+                                px, py, dms, button="left", stop_event=self._stop_event
+                            )
+                        finally:
+                            hold_done.set()
+
+                    hold_th = threading.Thread(target=_do_hold, name="FishingHold", daemon=True)
+                    hold_th.start()
+                    hold_t0 = time.monotonic()
+                    while not hold_done.is_set():
+                        if self._stop_event.is_set():
+                            break
+                        rem = max(0.0, cfg.hold_seconds - (time.monotonic() - hold_t0))
+                        self._emit_status(True, f"HOLDING CAST ({rem:.1f}s left)", 0.0)
+                        interruptible_sleep(0.18, self._stop_event)
+
+                    hold_th.join(timeout=1.0)
+                    if self._stop_event.is_set() or not hold_ok[0]:
+                        break
+
+                    # ==================== STEP 2: DETECT 'CLICK FAST!' BAR ====================
+                    self._emit_status(True, "WAITING FOR 'CLICK FAST!'", 0.0)
+                    self._log(
+                        f"[FISHING][Loop #{loop_num}] Step 2: Scanning for 'Click Fast!' bar (max {cfg.wait_timeout_seconds:.1f}s)..."
+                    )
+
+                    wait_start = time.monotonic()
+                    last_emit = wait_start - 1.0
+                    detected_click_fast = False
+
+                    while (time.monotonic() - wait_start) < cfg.wait_timeout_seconds:
+                        if self._stop_event.is_set():
+                            break
+                        if settings.only_when_roblox_focused and not is_roblox_focused():
+                            self._emit_status(True, "Waiting for Roblox focus", 0.0)
+                            interruptible_sleep(0.2, self._stop_event)
+                            continue
+
+                        now = time.monotonic()
+                        if (now - last_emit) >= 0.25:
+                            el = now - wait_start
+                            self._emit_status(
+                                True,
+                                f"WAITING FOR 'CLICK FAST!' ({el:.1f}s / {cfg.wait_timeout_seconds:.0f}s)",
+                                0.0,
+                            )
+                            last_emit = now
+
+                        img = self._capture_pil_frame(sct, settings)
+                        if img is not None:
+                            is_cf, metrics, _ = ClickFastDetector.detect(img, annotate=False)
+                            if is_cf:
+                                detected_click_fast = True
+                                self._log(f"[FISHING][Loop #{loop_num}] 'Click Fast!' DETECTED! {metrics}")
+                                break
+                        else:
+                            if not interruptible_sleep(0.15, self._stop_event):
+                                break
+                            continue
+
+                        if not interruptible_sleep(0.025, self._stop_event):
+                            break
+
+                    if self._stop_event.is_set():
+                        break
+
+                    # ==================== STEP 3: RAPID CLICK BURST ====================
+                    if detected_click_fast:
+                        burst_num = 0
+                        click_succeeded = False
+                        while not self._stop_event.is_set():
+                            burst_num += 1
+                            self._emit_status(
+                                True,
+                                f"CLICKING FAST! ({cfg.click_count}x Burst #{burst_num})",
+                                0.0,
+                            )
+                            self._log(
+                                f"[FISHING][Loop #{loop_num}] Step 3: Sending {cfg.click_count}x burst #{burst_num} @ {cfg.click_interval_ms}ms..."
+                            )
+                            tx, ty = self.resolve_fishing_point(cfg, settings)
+                            ok_click = self.controller.fast_click(
+                                tx,
+                                ty,
+                                count=cfg.click_count,
+                                interval_ms=cfg.click_interval_ms,
+                                stop_event=self._stop_event,
+                            )
+                            if not ok_click:
+                                break
+                            click_succeeded = True
+
+                            if not cfg.keep_clicking_while_visible or burst_num >= 4:
+                                break
+
+                            img_chk = self._capture_pil_frame(sct, settings)
+                            if img_chk is not None:
+                                still_cf, _, _ = ClickFastDetector.detect(img_chk, annotate=False)
+                                if not still_cf:
+                                    break
+                            else:
+                                break
+
+                        if click_succeeded and not self._stop_event.is_set():
+                            self._fishing_catches += 1
+                            self._log(
+                                f"[FISHING][Loop #{loop_num}] Completed reel burst! Catches: {self._fishing_catches}"
+                            )
+                    else:
+                        self._log(
+                            f"[FISHING][Loop #{loop_num}] No 'Click Fast!' within {cfg.wait_timeout_seconds:.1f}s. Recasting..."
+                        )
+
+                    if self._stop_event.is_set():
+                        break
+
+                    # ==================== STEP 4: LOOP COOLDOWN ====================
+                    if cfg.cooldown_seconds > 0:
+                        self._emit_status(True, f"COOLDOWN ({cfg.cooldown_seconds:.1f}s)", 0.0)
+                        if not interruptible_sleep(cfg.cooldown_seconds, self._stop_event):
+                            break
+
+                    if (
+                        not self._stop_event.is_set()
+                        and settings.anti_afk_enabled
+                        and (time.monotonic() - self._last_anti_afk) >= settings.anti_afk_interval_sec
+                    ):
+                        self._last_anti_afk = time.monotonic()
+                        if not settings.only_when_roblox_focused or is_roblox_focused():
+                            self.controller.press_key(settings.anti_afk_key, stop_event=self._stop_event)
+                            self._log(f"[FISHING] Anti-AFK heartbeat: pressed [{settings.anti_afk_key.upper()}]")
+        except Exception as exc:
+            self._log(f"[FISHING] Error: {exc}")
+        finally:
+            self.controller.release_all()
+            self._emit_status(False, "Stopped", 0.0)
+
+    # ------------------------------------------------------------------
+    # Primary Switch Hit Worker Loop
+    # ------------------------------------------------------------------
+
+    def _run_loop(self) -> None:
+        slot_index = 0
+        swings_in_window = 0
+        hps_timer = time.perf_counter()
+        current_hps = 0.0
+        last_status_emit = 0.0
+        last_wait_log = 0.0
+        camera_setup_done = False
+
+        try:
+            with mss.mss() as sct:
+                # Start companion movement thread if Auto Monster or Random is selected
+                with self._lock:
+                    init_sh = self._switch_hit
+                    init_settings = self._settings
+
+                # One-time Smart Camera overview setup (wait until Roblox focused if focus-guard is ON)
+                if (
+                    init_sh.move_mode == MoveMode.AUTO_MONSTER
+                    and init_sh.smart_camera
+                    and not self._stop_event.is_set()
+                ):
+                    if not init_settings.only_when_roblox_focused or is_roblox_focused():
+                        scan_rect, _ = resolve_scan_rect(init_settings.scan_target)
+                        self._emit_status(True, "Setting Smart Camera...", 0.0)
+                        self.controller.set_camera_overview(
+                            center_xy=scan_rect.center if scan_rect else None,
+                            stop_event=self._stop_event,
+                        )
+                        camera_setup_done = True
+                        self._log("[SMART CAM] Set bird's-eye overview camera.")
+
+                if init_sh.move_mode in (MoveMode.AUTO_MONSTER, MoveMode.RANDOM) and not self._stop_event.is_set():
+                    self._move_thread = threading.Thread(
+                        target=self._run_movement_loop, name="AutoMoveWorker", daemon=True
+                    )
+                    self._move_thread.start()
+
+                while not self._stop_event.is_set():
+                    with self._lock:
+                        switch_hit = self._switch_hit
+                        screen_rule = self._screen_rule
+                        settings = self._settings
+
+                    # Dynamically spawn movement thread if user switches mode from Off -> Auto Monster/Random live
+                    if (
+                        switch_hit.move_mode in (MoveMode.AUTO_MONSTER, MoveMode.RANDOM)
+                        and (self._move_thread is None or not self._move_thread.is_alive())
+                    ):
+                        self._move_thread = threading.Thread(
+                            target=self._run_movement_loop, name="AutoMoveWorker", daemon=True
+                        )
+                        self._move_thread.start()
+
+                    if settings.only_when_roblox_focused and not is_roblox_focused():
+                        now_m = time.monotonic()
+                        if now_m - last_wait_log > 6.0:
+                            self._log("Paused: waiting for Roblox Player window to be focused...")
+                            last_wait_log = now_m
+                        if now_m - last_status_emit > 0.35:
+                            self._active_slot = ""
+                            self._emit_status(True, "Waiting for Roblox focus", 0.0)
+                            last_status_emit = now_m
+                        interruptible_sleep(0.2, self._stop_event)
+                        continue
+
+                    # Complete deferred Smart Camera setup once Roblox gets focused
+                    if (
+                        not camera_setup_done
+                        and switch_hit.move_mode == MoveMode.AUTO_MONSTER
+                        and switch_hit.smart_camera
+                    ):
+                        scan_rect, _ = resolve_scan_rect(settings.scan_target)
+                        self.controller.set_camera_overview(
+                            center_xy=scan_rect.center if scan_rect else None,
+                            stop_event=self._stop_event,
+                        )
+                        camera_setup_done = True
+                        self._log("[SMART CAM] Set bird's-eye overview camera.")
+
+                    # Optional visual Auto Screen trigger check
+                    self._maybe_run_screen_match(sct, screen_rule, settings)
+                    if self._stop_event.is_set():
+                        break
+
+                    active_slots = switch_hit.valid_slots() if switch_hit.enabled else []
+                    mode_suffix = (
+                        " · HUNT"
+                        if switch_hit.move_mode == MoveMode.AUTO_MONSTER
+                        else (" · ROAM" if switch_hit.move_mode == MoveMode.RANDOM else "")
+                    )
+
+                    if active_slots:
+                        if slot_index >= len(active_slots):
+                            slot_index = 0
+
+                        slot = active_slots[slot_index]
+                        self._active_slot = slot
+                        self._emit_status(True, f"Slot {slot}{mode_suffix}", current_hps)
+
+                        center_pt = None
+                        hotbar_coords: tuple[int, int, int] | None = None
+                        detected_centers: list[tuple[int, int]] | None = None
+                        need_rect = (
+                            switch_hit.hit_mode == HitMode.CLICK_WINDOW_CENTER
+                            or (
+                                switch_hit.switch_method == SwitchMethod.CLICK_HOTBAR
+                                and switch_hit.auto_detect_hotbar
+                            )
+                        )
+                        if need_rect:
+                            scan_rect, _ = resolve_scan_rect(settings.scan_target)
+                            if scan_rect is not None:
+                                center_pt = scan_rect.center
+                                if (
+                                    switch_hit.switch_method == SwitchMethod.CLICK_HOTBAR
+                                    and switch_hit.auto_detect_hotbar
+                                ):
+                                    frame = capture_region_bgr(scan_rect, sct=sct)
+                                    geom = detect_hotbar_from_frame(frame, (scan_rect.x, scan_rect.y))
+                                    if geom is None:
+                                        geom = compute_scaled_hotbar(scan_rect)
+                                    hotbar_coords = (geom.slot1_x, geom.slot0_x, geom.hotbar_y)
+                                    detected_centers = geom.centers
+
+                        self.execute_switch_step(
+                            slot,
+                            switch_hit,
+                            center_point=center_pt,
+                            hotbar_coords=hotbar_coords,
+                            detected_centers=detected_centers,
+                        )
+                        if self._stop_event.is_set():
+                            break
+
+                        self._total_swings += 1
+                        swings_in_window += 1
+                        slot_index += 1
+                        completed_loop = False
+                        if slot_index >= len(active_slots):
+                            slot_index = 0
+                            self._total_loops += 1
+                            completed_loop = True
+
+                        elapsed_hps = time.perf_counter() - hps_timer
+                        if elapsed_hps >= 1.0:
+                            current_hps = swings_in_window / elapsed_hps
+                            swings_in_window = 0
+                            hps_timer = time.perf_counter()
+
+                        if time.monotonic() - last_status_emit >= 0.15 or completed_loop:
+                            self._emit_status(True, f"Slot {slot}{mode_suffix}", current_hps)
+                            last_status_emit = time.monotonic()
+
+                        if not interruptible_sleep(switch_hit.switch_delay_ms / 1000.0, self._stop_event):
+                            break
+
+                        if completed_loop and switch_hit.loop_pause_ms > 0:
+                            if not interruptible_sleep(switch_hit.loop_pause_ms / 1000.0, self._stop_event):
+                                break
+                    else:
+                        self._active_slot = ""
+                        if time.monotonic() - last_status_emit >= 0.35:
+                            self._emit_status(True, f"Scanning Screen{mode_suffix}", 0.0)
+                            last_status_emit = time.monotonic()
+                        interruptible_sleep(max(0.03, settings.scan_interval_ms / 1000.0), self._stop_event)
+
+                    if (
+                        not self._stop_event.is_set()
+                        and settings.anti_afk_enabled
+                        and (time.monotonic() - self._last_anti_afk) >= settings.anti_afk_interval_sec
+                    ):
+                        self._last_anti_afk = time.monotonic()
+                        if not settings.only_when_roblox_focused or is_roblox_focused():
+                            self.controller.press_key(settings.anti_afk_key, stop_event=self._stop_event)
+                            self._log(f"Anti-AFK heartbeat: pressed [{settings.anti_afk_key.upper()}]")
+        except Exception as exc:
+            self._log(f"Engine error: {exc}")
+        finally:
+            self._stop_event.set()
+            if self._move_thread and self._move_thread.is_alive():
+                self._move_thread.join(timeout=1.5)
+            self._move_thread = None
+            self.controller.release_all((*HOTBAR_KEYS, "w", "a", "s", "d", "left", "right", "i", "o"))
+            self._active_slot = ""
+            self._move_status = ""
+            self._emit_status(False, "Stopped", 0.0)

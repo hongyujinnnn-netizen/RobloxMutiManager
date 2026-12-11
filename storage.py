@@ -99,6 +99,7 @@ class Account:
     label: str
     _enc_cookie: str = field(default="", repr=False)
     username: str = ""
+    user_id: int | None = None
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     _masked: str = field(default="", repr=False, compare=False)
 
@@ -122,7 +123,7 @@ class Account:
             try:
                 self._masked = mask(self.cookie)
             except Exception:
-                return "<cannot decrypt>"
+                self._masked = "<cannot decrypt>"
         return self._masked
 
 
@@ -137,6 +138,13 @@ class SavedServer:
         return f"{self.name}  (Place {self.place_id} · {self.job_id[:8]}…)"
 
 
+@dataclass
+class SavedGame:
+    name: str
+    place_id: str
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+
 class Storage:
     def __init__(self, path: Path = DATA_FILE):
         self.path = path
@@ -144,15 +152,35 @@ class Storage:
         self.accounts: list[Account] = []
         self.recent_places: list[str] = []
         self.saved_servers: list[SavedServer] = []
+        self.saved_games: list[SavedGame] = []
+        self.active_place_id: str = ""
         self.theme: str = "light"
+        # Event countdown timer (e.g. Steal An Egg 5-minute event cycle).
+        self.event_anchor: float = 0.0  # epoch time at which a cycle ended
+        self.event_period: int = 300  # seconds
         self.vault_error: str | None = None
+        self._vault_locked: bool = False
+        self.read_only: bool = False
+        self.load_warnings: list[str] = []
 
     def _load_vault(self) -> dict[str, str]:
         if not self.vault_path.exists():
             return {}
         try:
+            entropy = _get_vault_entropy()
+        except Exception as e:
+            # Credential Manager lookup failed; do not move/rename the vault file.
+            self.vault_error = f"Credential Manager key unavailable: {e}"
+            self._vault_locked = True
+            return {}
+        try:
             raw = self.vault_path.read_bytes()
-            _desc, plain = win32crypt.CryptUnprotectData(raw, _get_vault_entropy(), None, None, 0)
+        except OSError as e:
+            self.vault_error = f"Could not read cookies.vault: {e}"
+            self._vault_locked = True
+            return {}
+        try:
+            _desc, plain = win32crypt.CryptUnprotectData(raw, entropy, None, None, 0)
             data = json.loads(plain.decode("utf-8"))
             return data if isinstance(data, dict) else {}
         except Exception as e:
@@ -163,10 +191,10 @@ class Storage:
                 backup = self.vault_path.with_name(f"cookies.vault.bad-{int(time.time())}")
                 os.replace(self.vault_path, backup)
             except OSError:
-                pass
+                self._vault_locked = True
             return {}
 
-    def _save_vault(self) -> None:
+    def _prepare_vault_tmp(self) -> Path:
         payload = {a.id: a._enc_cookie for a in self.accounts if a._enc_cookie}
         blob = win32crypt.CryptProtectData(
             json.dumps(payload).encode("utf-8"),
@@ -178,11 +206,13 @@ class Storage:
         )
         tmp = self.vault_path.with_suffix(".tmp")
         tmp.write_bytes(blob)
-        os.replace(tmp, self.vault_path)
-        self.vault_error = None
+        return tmp
 
     def load(self) -> None:
         self.vault_error = None
+        self._vault_locked = False
+        self.read_only = False
+        self.load_warnings = []
         migrated = False
         src = self.path
         if not src.exists() and self.path == DATA_FILE and _LEGACY_DATA_FILE.exists():
@@ -193,51 +223,116 @@ class Storage:
             return
 
         data = json.loads(src.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("accounts.json root must be a JSON object.")
         vault = self._load_vault()
 
-        self.accounts = []
+        accounts: list[Account] = []
+        load_warnings: list[str] = []
         for a in data.get("accounts", []):
+            if not isinstance(a, dict):
+                continue
+            label = str(a.get("label") or "").strip() or "Unnamed"
             acc_id = a.get("id") or uuid.uuid4().hex
             enc_cookie = vault.get(acc_id, "")
             if not enc_cookie and a.get("enc_cookie"):
                 # Migrate legacy DPAPI cookie from accounts.json into the new vault.
-                plain = _decrypt_legacy(a["enc_cookie"])
-                enc_cookie = encrypt(plain)
-                migrated = True
-            self.accounts.append(
+                try:
+                    plain = _decrypt_legacy(a["enc_cookie"])
+                    enc_cookie = encrypt(plain)
+                    migrated = True
+                except Exception as e:
+                    load_warnings.append(f"Could not migrate cookie for '{label}': {e}")
+                    enc_cookie = ""
+            raw_uid = a.get("user_id")
+            try:
+                user_id = int(raw_uid) if raw_uid is not None else None
+            except (TypeError, ValueError):
+                user_id = None
+            accounts.append(
                 Account(
-                    label=a["label"],
+                    label=label,
                     _enc_cookie=enc_cookie,
-                    username=a.get("username", ""),
+                    username=str(a.get("username", "")),
+                    user_id=user_id,
                     id=acc_id,
                 )
             )
 
-        self.recent_places = data.get("recent_places", [])
-        self.saved_servers = [
+        raw_recent = data.get("recent_places", [])
+        recent_places = [str(p) for p in raw_recent if p] if isinstance(raw_recent, list) else []
+
+        raw_saved = data.get("saved_servers", [])
+        saved_servers = [
             SavedServer(
-                name=s["name"],
+                name=str(s["name"]),
                 place_id=str(s["place_id"]),
-                job_id=s["job_id"],
+                job_id=str(s["job_id"]),
                 id=s.get("id") or uuid.uuid4().hex,
             )
-            for s in data.get("saved_servers", [])
-            if s.get("name") and s.get("place_id") and s.get("job_id")
+            for s in (raw_saved if isinstance(raw_saved, list) else [])
+            if isinstance(s, dict) and s.get("name") and s.get("place_id") and s.get("job_id")
         ]
+
+        raw_games = data.get("saved_games", [])
+        saved_games = [
+            SavedGame(
+                name=str(g["name"]),
+                place_id=str(g["place_id"]),
+                id=g.get("id") or uuid.uuid4().hex,
+            )
+            for g in (raw_games if isinstance(raw_games, list) else [])
+            if isinstance(g, dict) and g.get("place_id")
+        ]
+        # Seed from recent_places if user has no saved_games yet
+        if not saved_games and recent_places:
+            saved_games = [SavedGame(name=f"Place {pid}", place_id=pid) for pid in recent_places[:5]]
+
+        active_place_id = str(data.get("active_place_id") or "")
+        if not active_place_id:
+            if saved_games:
+                active_place_id = saved_games[0].place_id
+            elif recent_places:
+                active_place_id = recent_places[0]
+
         t = data.get("theme", "light")
-        self.theme = t if t in ("dark", "light") else "light"
+        theme_val = t if t in ("dark", "light") else "light"
+
+        try:
+            event_anchor = float(data.get("event_anchor", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            event_anchor = 0.0
+        try:
+            event_period = int(data.get("event_period", 300) or 300)
+        except (TypeError, ValueError):
+            event_period = 300
+        if event_period < 10:
+            event_period = 300
+
+        # Assign atomically after all parsing succeeds.
+        self.accounts = accounts
+        self.recent_places = recent_places
+        self.saved_servers = saved_servers
+        self.saved_games = saved_games
+        self.active_place_id = active_place_id
+        self.theme = theme_val
+        self.event_anchor = event_anchor
+        self.event_period = event_period
+        self.load_warnings = load_warnings
 
         if migrated:
             self.save()
-            if src == _LEGACY_DATA_FILE:
+            if src == _LEGACY_DATA_FILE and not self.vault_error and not self._vault_locked:
                 _LEGACY_DATA_FILE.unlink(missing_ok=True)
 
     def save(self) -> None:
+        if self.read_only:
+            raise PermissionError("Storage is read-only due to a previous accounts.json load error.")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         data = {
             "version": 2,
             "accounts": [
-                {"id": a.id, "label": a.label, "username": a.username}
+                {"id": a.id, "label": a.label, "username": a.username, "user_id": a.user_id}
                 for a in self.accounts
             ],
             "recent_places": self.recent_places,
@@ -245,12 +340,25 @@ class Storage:
                 {"id": s.id, "name": s.name, "place_id": s.place_id, "job_id": s.job_id}
                 for s in self.saved_servers
             ],
+            "saved_games": [
+                {"id": g.id, "name": g.name, "place_id": g.place_id}
+                for g in self.saved_games
+            ],
+            "active_place_id": self.active_place_id,
             "theme": self.theme,
+            "event_anchor": self.event_anchor,
+            "event_period": self.event_period,
         }
+        # Prepare vault temp file first so a vault encryption error never leaves accounts.json out of sync.
+        vault_tmp: Path | None = None
+        if not self._vault_locked:
+            vault_tmp = self._prepare_vault_tmp()
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
         os.replace(tmp, self.path)  # atomic, so a crash can't corrupt the file
-        self._save_vault()
+        if vault_tmp is not None:
+            os.replace(vault_tmp, self.vault_path)
+            self.vault_error = None
 
     def add_recent_place(self, place_id: str) -> None:
         if place_id in self.recent_places:

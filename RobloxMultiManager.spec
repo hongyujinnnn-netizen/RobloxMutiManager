@@ -1,12 +1,21 @@
 # -*- mode: python ; coding: utf-8 -*-
+from PyInstaller.utils.hooks import collect_data_files
 
+datas = [('assets', 'assets')] + collect_data_files('customtkinter')
 
 a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[('assets', 'assets')],
-    hiddenimports=['win32timezone'],
+    datas=datas,
+    hiddenimports=[
+        'win32timezone',
+        'PIL._tkinter_finder',
+        'pynput.keyboard._win32',
+        'pynput.mouse._win32',
+        'cv2',
+        'mss.windows',
+    ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

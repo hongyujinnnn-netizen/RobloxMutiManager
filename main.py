@@ -1,10 +1,13 @@
 """Entry point: clear running Roblox clients, acquire the singleton mutex, then run the UI."""
 import atexit
 import ctypes
+import os
 import sys
 import time
 import tkinter as tk
 from tkinter import messagebox
+
+import customtkinter as ctk
 
 import launcher
 from mutex import SingletonMutex
@@ -16,7 +19,8 @@ from ui import App
 def _enable_dpi_awareness() -> None:
     """Enable per-monitor DPI awareness on Windows so fonts and icons render crisply."""
     try:
-        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        if not ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            raise OSError("SetProcessDpiAwarenessContext returned FALSE")
     except Exception:
         try:
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
@@ -36,15 +40,14 @@ def _acquire_mutex_with_retry(timeout: float = 1.5) -> SingletonMutex:
         time.sleep(0.1)
 
 
-def _center_and_fade_in(root: tk.Tk) -> None:
+def _center_and_fade_in(root: ctk.CTk) -> None:
     """Size for DPI, center on screen, and smoothly fade in to avoid startup flicker."""
     root.update_idletasks()
     sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-    req_w, req_h = root.winfo_reqwidth(), root.winfo_reqheight()
-    w = min(sw - 40, max(960, req_w + 20))
-    h = min(sh - 60, max(760, req_h + 20))
-    min_w = min(w, max(820, req_w))
-    min_h = min(h, max(640, req_h))
+    w = min(sw - 60, 1140)
+    h = min(sh - 80, 740)
+    min_w = min(w, 940)
+    min_h = min(h, 640)
     x = max(0, (sw - w) // 2)
     y = max(0, (sh - h) // 2)
     root.minsize(min_w, min_h)
@@ -52,19 +55,25 @@ def _center_and_fade_in(root: tk.Tk) -> None:
 
     try:
         root.attributes("-alpha", 0.0)
-        root.deiconify()
-        root.update_idletasks()
-        theme.dark_title_bar(root, dark=(theme.BG == theme.THEMES["dark"]["BG"]))
 
-        def _step(alpha: float) -> None:
+        def _show_and_fade() -> None:
             if not root.winfo_exists():
                 return
-            nxt = min(1.0, alpha + 0.14)
-            root.attributes("-alpha", nxt)
-            if nxt < 1.0:
-                root.after(14, _step, nxt)
+            root.deiconify()
+            root.lift()
+            theme.dark_title_bar(root, dark=(theme.CURRENT_MODE == "dark"))
 
-        root.after(10, _step, 0.0)
+            def _step(alpha: float) -> None:
+                if not root.winfo_exists():
+                    return
+                nxt = min(1.0, alpha + 0.16)
+                root.attributes("-alpha", nxt)
+                if nxt < 1.0:
+                    root.after(14, _step, nxt)
+
+            root.after(10, _step, 0.0)
+
+        root.after(10, _show_and_fade)
     except tk.TclError:
         root.deiconify()
 
@@ -76,8 +85,8 @@ def main() -> int:
 
     _enable_dpi_awareness()
 
-    root = tk.Tk()
-    root.withdraw()
+    ctk.set_default_color_theme("blue")
+    root = ctk.CTk()
 
     if not launcher.is_roblox_installed():
         messagebox.showwarning("Roblox not installed",
@@ -85,14 +94,22 @@ def main() -> int:
                                "Install Roblox, otherwise launching will fail.")
 
     # Confirm with the user before closing any running Roblox clients so we can take ownership of the mutex cleanly.
-    if launcher.has_any_player_process():
-        running = len(launcher.get_player_pids())
-        if not messagebox.askyesno(
-            "Roblox is running",
-            f"{running} Roblox client(s) are currently running.\n\n"
-            "They must be closed so multi-instance can work.\n"
-            "Close them now?",
-        ):
+    all_pids = launcher.get_all_player_pids()
+    if all_pids:
+        game_count = len(launcher.get_player_pids())
+        if game_count:
+            prompt = (
+                f"{game_count} Roblox client(s) are currently running.\n\n"
+                "They must be closed so multi-instance can work.\n"
+                "Close them now?"
+            )
+        else:
+            prompt = (
+                f"{len(all_pids)} Roblox background process(es) are currently running.\n\n"
+                "They must be closed so multi-instance can work.\n"
+                "Close them now?"
+            )
+        if not messagebox.askyesno("Roblox is running", prompt):
             root.destroy()
             return 0
     closed_count, all_closed = launcher.close_all_clients_and_wait(timeout=5.0)
@@ -122,7 +139,22 @@ def main() -> int:
     try:
         storage.load()
     except Exception as e:
-        messagebox.showerror("Load error", f"Could not read accounts.json:\n{e}")
+        backup = storage.path.with_name(f"accounts.json.bad-{int(time.time())}")
+        try:
+            if storage.path.exists():
+                os.replace(storage.path, backup)
+            messagebox.showerror(
+                "Load error",
+                f"Could not read accounts.json:\n{e}\n\n"
+                f"The unreadable file was backed up to:\n{backup}",
+            )
+        except OSError:
+            storage.read_only = True
+            messagebox.showerror(
+                "Load error",
+                f"Could not read accounts.json:\n{e}\n\n"
+                "Could not back up the file, so saving is disabled to prevent data loss.",
+            )
 
     if storage.vault_error:
         messagebox.showwarning(
@@ -133,21 +165,43 @@ def main() -> int:
             "Please edit each account to re-enter its .ROBLOSECURITY cookie.",
         )
 
-    app = App(root, storage, mutex_ok=not mutex.already_existed)
+    app = App(root, storage)
+    for warn in storage.load_warnings:
+        app.log(f"WARNING: {warn}")
     if storage.vault_error:
         app.log(f"WARNING: cookies.vault could not be decrypted ({storage.vault_error}). Re-enter cookies via Edit.")
+    if storage.read_only:
+        app.log("WARNING: Storage is read-only because accounts.json could not be loaded or backed up.")
     if closed_count:
         app.log(f"Closed {closed_count} running Roblox client(s) before startup.")
-    app.log("Holding ROBLOX_singletonMutex." if not mutex.already_existed
-            else "WARNING: mutex was already held by another process.")
+    app.log("Holding ROBLOX_singletonMutex.")
+
+    closed = False
 
     def on_close():
-        mutex.release()
-        root.destroy()
+        nonlocal closed
+        if closed:
+            return
+        closed = True
+        try:
+            app.farm.shutdown()
+        except Exception:
+            pass
+        try:
+            mutex.release()
+        except Exception:
+            pass
+        try:
+            root.destroy()
+        except Exception:
+            pass
 
     root.protocol("WM_DELETE_WINDOW", on_close)
     _center_and_fade_in(root)
-    root.mainloop()
+    try:
+        root.mainloop()
+    except KeyboardInterrupt:
+        on_close()
     return 0
 
 

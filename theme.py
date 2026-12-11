@@ -1,156 +1,113 @@
-"""Roblox-app-like dark theme for ttk widgets."""
+"""Modern CustomTkinter design tokens, Windows dark title bar, and Pillow image helpers."""
+import hashlib
+import io
+import math
 from pathlib import Path
 import sys
 import tkinter as tk
 from tkinter import font as tkfont
-from tkinter import ttk
+
+import customtkinter as ctk
+from PIL import Image, ImageDraw, ImageFont
 
 ASSETS_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "assets"
 
-THEMES = {
-    "dark": {
-        "BG": "#191B1D",
-        "SURFACE": "#232527",
-        "SURFACE_2": "#2D3033",
-        "BORDER": "#393B3D",
-        "TEXT": "#FFFFFF",
-        "TEXT_DIM": "#BDBEBE",
-        "TIME_TEXT": "#76787B",
-    },
-    "light": {
-        "BG": "#F2F4F7",
-        "SURFACE": "#FFFFFF",
-        "SURFACE_2": "#E6E9EE",
-        "BORDER": "#D0D5DD",
-        "TEXT": "#111827",
-        "TEXT_DIM": "#4B5563",
-        "TIME_TEXT": "#6B7280",
-    },
-}
+# (light_hex, dark_hex) semantic tokens matching the redesign mockup
+BG = ("#F5F6F8", "#0F1115")
+SIDE = ("#FFFFFF", "#14171C")
+CARD = ("#FFFFFF", "#1A1D23")
+CARD_2 = ("#F0F2F5", "#22262E")
+HOVER = ("#E9EDF2", "#262B35")
+BORDER = ("#E3E6EB", "#2A2F38")
+TEXT = ("#111827", "#E8EAED")
+TEXT_DIM = ("#6B7280", "#9AA0A8")
+TIME_TEXT = ("#6B7280", "#767D88")
 
-BG = THEMES["light"]["BG"]
-SURFACE = THEMES["light"]["SURFACE"]
-SURFACE_2 = THEMES["light"]["SURFACE_2"]
-BORDER = THEMES["light"]["BORDER"]
-TEXT = THEMES["light"]["TEXT"]
-TEXT_DIM = THEMES["light"]["TEXT_DIM"]
-TIME_TEXT = THEMES["light"]["TIME_TEXT"]
-BLUE = "#335FFF"
-BLUE_HOVER = "#4A72FF"
-GREEN = "#00B06F"
-GREEN_HOVER = "#00C77D"
-RED = "#E2231A"
-RED_HOVER = "#F0453D"
-YELLOW = "#F5B400"
-PURPLE = "#6C5CE7"
-PURPLE_HOVER = "#7E70F0"
+BLUE = "#3B82F6"
+BLUE_HOVER = "#2563EB"
+GREEN = "#22C55E"
+GREEN_HOVER = "#16A34A"
+AMBER = "#F59E0B"
+AMBER_HOVER = "#D97706"
+RED = "#EF4444"
+RED_HOVER = "#DC2626"
+PURPLE = "#8B5CF6"
+PURPLE_HOVER = "#7C3AED"
+CYAN = "#0EA5E9"
+CYAN_HOVER = "#0284C7"
+TEAL = "#10B981"
 
-STATUS_COLORS = {"Idle": TEXT_DIM, "Launching": YELLOW, "Running": GREEN, "Error": RED}
+# Adaptive semantic icon & action foreground/background tokens (light_hex, dark_hex)
+BLUE_FG = ("#2563EB", "#60A5FA")
+CHIP_BLUE_BG = ("#DBEAFE", "#152642")
+CYAN_FG = ("#0284C7", "#38BDF8")
+CHIP_CYAN_BG = ("#E0F2FE", "#11283B")
+PURPLE_FG = ("#7C3AED", "#A78BFA")
+CHIP_PURPLE_BG = ("#EDE9FE", "#231B38")
+TEAL_FG = ("#059669", "#34D399")
+CHIP_TEAL_BG = ("#D1FAE5", "#112A24")
 
+# Tinted status chip backgrounds (light_hex, dark_hex)
+CHIP_RUN_BG = ("#DCFCE7", "#142B1E")
+CHIP_RUN_FG = ("#15803D", "#4ADE80")
+CHIP_LCH_BG = ("#FEF3C7", "#2D2312")
+CHIP_LCH_FG = ("#B45309", "#FBBF24")
+CHIP_ERR_BG = ("#FEE2E2", "#2F171A")
+CHIP_ERR_FG = ("#B91C1C", "#F87171")
+CHIP_IDL_BG = ("#F0F2F5", "#22262E")
+CHIP_IDL_FG = ("#4B5563", "#9AA0A8")
 
-def _family(root: tk.Misc) -> str:
-    available = set(tkfont.families(root))
-    return next((f for f in ("Builder Sans", "Gotham", "Segoe UI") if f in available), "TkDefaultFont")
+AVATAR_PALETTE = (
+    "#3B82F6",
+    "#8B5CF6",
+    "#EC4899",
+    "#F59E0B",
+    "#14B8A6",
+    "#6366F1",
+    "#0EA5E9",
+    "#10B981",
+)
 
-
-def apply_theme(root: tk.Tk, mode: str = "light") -> str:
-    global BG, SURFACE, SURFACE_2, BORDER, TEXT, TEXT_DIM, TIME_TEXT
-    pal = THEMES.get(mode, THEMES["light"])
-    BG = pal["BG"]
-    SURFACE = pal["SURFACE"]
-    SURFACE_2 = pal["SURFACE_2"]
-    BORDER = pal["BORDER"]
-    TEXT = pal["TEXT"]
-    TEXT_DIM = pal["TEXT_DIM"]
-    TIME_TEXT = pal["TIME_TEXT"]
-    STATUS_COLORS["Idle"] = TEXT_DIM
-
-    fam = _family(root)
-    root.configure(bg=BG)
-    # Combobox dropdown lists are plain Tk listboxes, styled via the option database.
-    root.option_add("*TCombobox*Listbox.background", SURFACE_2)
-    root.option_add("*TCombobox*Listbox.foreground", TEXT)
-    root.option_add("*TCombobox*Listbox.selectBackground", BLUE)
-    root.option_add("*TCombobox*Listbox.font", (fam, 10))
-
-    s = ttk.Style(root)
-    s.theme_use("clam")  # clam honours custom colours; the native Windows theme doesn't
-    s.configure(".", background=BG, foreground=TEXT, font=(fam, 10), bordercolor=BORDER,
-                focuscolor=BLUE, troughcolor=SURFACE, lightcolor=SURFACE, darkcolor=SURFACE)
-
-    s.configure("TFrame", background=BG)
-    s.configure("Card.TFrame", background=SURFACE)
-    s.configure("CardBorder.TFrame", background=BORDER)
-    s.configure("Pill.TFrame", background=SURFACE)
-    s.configure("TLabel", background=BG, foreground=TEXT)
-    s.configure("Card.TLabel", background=SURFACE, foreground=TEXT)
-    s.configure("Dim.TLabel", background=SURFACE, foreground=TEXT_DIM, font=(fam, 9))
-    s.configure("Micro.TLabel", background=SURFACE, foreground=TEXT_DIM, font=(fam, 8, "bold"))
-    s.configure("Pill.TLabel", background=SURFACE, foreground=TEXT_DIM, font=(fam, 9, "bold"))
-    s.configure("Title.TLabel", background=BG, foreground=TEXT, font=(fam, 18, "bold"))
-    s.configure("Subtitle.TLabel", background=BG, foreground=TEXT_DIM, font=(fam, 10))
-    s.configure("Section.TLabel", background=BG, foreground=TEXT, font=(fam, 12, "bold"))
-    s.configure("Count.TLabel", background=BG, foreground=TEXT_DIM, font=(fam, 10))
-
-    def button(name, bg, hover, fg="#FFFFFF", bold=True, pad=(14, 7), size=10):
-        s.configure(name, background=bg, foreground=fg, borderwidth=0, padding=pad,
-                    font=(fam, size, "bold" if bold else "normal"), lightcolor=bg, darkcolor=bg)
-        s.map(name, background=[("disabled", BORDER), ("pressed", bg), ("active", hover)],
-              foreground=[("disabled", TEXT_DIM)],
-              lightcolor=[("active", hover)], darkcolor=[("active", hover)])
-
-    button("TButton", SURFACE_2, BORDER, fg=TEXT, bold=False)
-    button("Small.TButton", SURFACE_2, BORDER, fg=TEXT, bold=False, pad=(10, 4), size=9)
-    button("Play.TButton", GREEN, GREEN_HOVER)
-    button("Primary.TButton", BLUE, BLUE_HOVER)
-    button("Hop.TButton", PURPLE, PURPLE_HOVER)
-    button("Danger.TButton", RED, RED_HOVER)
-
-    s.configure("TEntry", fieldbackground=SURFACE_2, foreground=TEXT, insertcolor=TEXT,
-                bordercolor=BORDER, padding=6)
-    s.map("TEntry", bordercolor=[("focus", BLUE)])
-    s.configure("TCombobox", fieldbackground=SURFACE_2, background=SURFACE_2, foreground=TEXT,
-                arrowcolor=TEXT, bordercolor=BORDER, padding=6, insertcolor=TEXT)
-    s.map("TCombobox", fieldbackground=[("readonly", SURFACE_2)], bordercolor=[("focus", BLUE)],
-          selectbackground=[("focus", SURFACE_2)], selectforeground=[("focus", TEXT)])
-
-    s.configure("Card.TCheckbutton", background=SURFACE, foreground=TEXT, indicatorbackground=SURFACE_2,
-                indicatorforeground=GREEN, font=(fam, 10))
-    s.map("Card.TCheckbutton", background=[("active", SURFACE)], foreground=[("active", TEXT)],
-          indicatorbackground=[("selected", BLUE), ("active", SURFACE_2)])
-
-    s.configure("Treeview", background=SURFACE, fieldbackground=SURFACE, foreground=TEXT,
-                rowheight=34, borderwidth=0, font=(fam, 10))
-    s.map("Treeview", background=[("selected", BLUE)], foreground=[("selected", "#FFFFFF")])
-    s.configure("Treeview.Heading", background=SURFACE_2, foreground=TEXT_DIM, borderwidth=0,
-                font=(fam, 9, "bold"), padding=(10, 8))
-    s.map("Treeview.Heading", background=[("active", SURFACE_2)])
-    s.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])  # drop the default border
-
-    s.configure("Vertical.TScrollbar", background=BORDER, troughcolor=SURFACE, borderwidth=0,
-                bordercolor=SURFACE, lightcolor=BORDER, darkcolor=BORDER, arrowcolor=TEXT_DIM,
-                gripcount=0, arrowsize=12)
-    s.map("Vertical.TScrollbar", background=[("active", TEXT_DIM)])
-    dark_title_bar(root, dark=(mode == "dark"))
-    return fam
+CURRENT_MODE = "dark"
 
 
-def make_card(parent: tk.Misc, padding: int | tuple[int, int] = 14) -> tuple[ttk.Frame, ttk.Frame]:
-    """Creates a 1px bordered card: returns (outer_border_frame, inner_card_frame)."""
-    outer = ttk.Frame(parent, style="CardBorder.TFrame", padding=1)
-    inner = ttk.Frame(outer, style="Card.TFrame", padding=padding)
-    inner.pack(fill="both", expand=True)
-    return outer, inner
+def resolve(token: tuple[str, str] | str, mode: str | None = None) -> str:
+    """Resolve a (light, dark) color tuple to a single hex string for plain tk widgets."""
+    if isinstance(token, str):
+        return token
+    m = mode or CURRENT_MODE
+    return token[1] if m == "dark" else token[0]
+
+
+def pick_font_family(root: tk.Misc) -> str:
+    """Select Segoe UI Variable on Win11, falling back to Segoe UI / TkDefaultFont."""
+    try:
+        available = set(tkfont.families(root))
+    except Exception:
+        return "Segoe UI"
+    for name in ("Segoe UI Variable", "Segoe UI Variable Text", "Segoe UI", "Builder Sans"):
+        if name in available:
+            return name
+    return "Segoe UI"
+
+
+def apply_theme(root: tk.Misc, mode: str = "dark") -> str:
+    """Apply CustomTkinter appearance mode and Windows DWM dark title bar."""
+    global CURRENT_MODE
+    CURRENT_MODE = "dark" if mode == "dark" else "light"
+    ctk.set_appearance_mode(CURRENT_MODE)
+    dark_title_bar(root, dark=(CURRENT_MODE == "dark"))
+    return pick_font_family(root)
 
 
 def dark_title_bar(win: tk.Misc, dark: bool = True) -> None:
-    """Ask Windows 10/11 to draw this window's title bar in dark or light mode (ignored on older builds)."""
+    """Ask Windows 10/11 to draw this window's title bar in dark or light mode."""
     try:
         import ctypes
         win.update_idletasks()
         hwnd = int(win.wm_frame(), 16)
         value = ctypes.c_int(1 if dark else 0)
-        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (20 on new builds, 19 on early Win10)
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE
             if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(value), 4) == 0:
                 break
     except Exception:
@@ -166,20 +123,367 @@ def apply_window_icon(win: tk.Misc) -> None:
             pass
 
 
-def draw_logo(parent: tk.Misc, size: int = 42) -> tk.Widget:
-    """Renders the custom app logo PNG in the header (with a vector fallback)."""
-    png = ASSETS_DIR / "header_logo.png"
-    if png.exists():
+def avatar_color(seed: str) -> str:
+    digest = hashlib.md5(seed.encode("utf-8", errors="ignore")).digest()
+    return AVATAR_PALETTE[digest[0] % len(AVATAR_PALETTE)]
+
+
+def _load_pil_font(px: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for fname in ("seguisb.ttf", "segoeuib.ttf", "arialbd.ttf", "segoeui.ttf"):
         try:
-            img = tk.PhotoImage(file=str(png))
-            lbl = tk.Label(parent, image=img, bg=BG, borderwidth=0, highlightthickness=0)
-            lbl.image = img  # keep reference alive
-            return lbl
+            return ImageFont.truetype(fname, px)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+def _circle_mask(size: int) -> Image.Image:
+    mask = Image.new("L", (size, size), 0)
+    draw = ImageDraw.Draw(mask)
+    draw.ellipse((0, 0, size - 1, size - 1), fill=255)
+    return mask
+
+
+def _rounded_mask(size: int, radius: int) -> Image.Image:
+    mask = Image.new("L", (size, size), 0)
+    draw = ImageDraw.Draw(mask)
+    draw.rounded_rectangle((0, 0, size - 1, size - 1), radius=radius, fill=255)
+    return mask
+
+
+def make_avatar_image(
+    png_bytes: bytes | None,
+    initial: str,
+    color_hex: str,
+    size: int = 36,
+) -> ctk.CTkImage:
+    """Build a crisp circular CTkImage from Roblox headshot bytes or a colored-initial fallback."""
+    scale = 2
+    s = size * scale
+    if png_bytes:
+        try:
+            src = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
+            src = src.resize((s, s), Image.Resampling.LANCZOS)
+            bg = Image.new("RGBA", (s, s), color_hex)
+            bg.alpha_composite(src)
+            out = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+            out.paste(bg, (0, 0), _circle_mask(s))
+            img = out.resize((size, size), Image.Resampling.LANCZOS)
+            return ctk.CTkImage(light_image=img, dark_image=img, size=(size, size))
         except Exception:
             pass
-    c = tk.Canvas(parent, width=size, height=size, bg=BG, highlightthickness=0)
-    m, inner = size * 0.12, size * 0.36
-    c.create_polygon(size * 0.30, m, size - m, size * 0.30, size * 0.70, size - m, m, size * 0.70,
-                     fill=TEXT, outline="")
-    c.create_rectangle(inner + 2, inner + 2, size - inner - 2, size - inner - 2, fill=BG, outline="")
-    return c
+
+    canvas = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    draw.ellipse((0, 0, s - 1, s - 1), fill=color_hex)
+    ch = (initial.strip()[:1] or "?").upper()
+    font = _load_pil_font(int(s * 0.44))
+    bbox = draw.textbbox((0, 0), ch, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    draw.text(((s - tw) / 2 - bbox[0], (s - th) / 2 - bbox[1]), ch, fill="#FFFFFF", font=font)
+    img = canvas.resize((size, size), Image.Resampling.LANCZOS)
+    return ctk.CTkImage(light_image=img, dark_image=img, size=(size, size))
+
+
+def make_game_icon(png_bytes: bytes | None, size: int = 48) -> ctk.CTkImage:
+    """Build a rounded-square game icon CTkImage (with a crisp geometric fallback)."""
+    scale = 2
+    s = size * scale
+    rad = int(10 * scale)
+    if png_bytes:
+        try:
+            src = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
+            src = src.resize((s, s), Image.Resampling.LANCZOS)
+            out = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+            out.paste(src, (0, 0), _rounded_mask(s, rad))
+            img = out.resize((size, size), Image.Resampling.LANCZOS)
+            return ctk.CTkImage(light_image=img, dark_image=img, size=(size, size))
+        except Exception:
+            pass
+
+    canvas = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    draw.rounded_rectangle((0, 0, s - 1, s - 1), radius=rad, fill="#2563EB")
+    # Stylized diamond emblem
+    cx, cy = s // 2, s // 2
+    r_out, r_in = int(s * 0.30), int(s * 0.13)
+    draw.polygon(
+        [(cx, cy - r_out), (cx + r_out, cy), (cx, cy + r_out), (cx - r_out, cy)],
+        fill="#FFFFFF",
+    )
+    draw.polygon(
+        [(cx, cy - r_in), (cx + r_in, cy), (cx, cy + r_in), (cx - r_in, cy)],
+        fill="#2563EB",
+    )
+    img = canvas.resize((size, size), Image.Resampling.LANCZOS)
+    return ctk.CTkImage(light_image=img, dark_image=img, size=(size, size))
+
+
+def make_brand_logo(size: int = 34) -> ctk.CTkImage:
+    """Load the custom app logo PNG as a CTkImage, or draw a sleek rounded badge."""
+    for name in ("header_logo.png", "logo.png"):
+        p = ASSETS_DIR / name
+        if p.exists():
+            try:
+                img = Image.open(p).convert("RGBA")
+                return ctk.CTkImage(light_image=img, dark_image=img, size=(size, size))
+            except Exception:
+                pass
+    return make_game_icon(None, size=size)
+
+
+_ICON_CACHE: dict[tuple[str, str, str, int], ctk.CTkImage] = {}
+
+
+def _draw_round_polyline(
+    draw: ImageDraw.ImageDraw,
+    pts: list[tuple[float, float]],
+    color: str,
+    width: int,
+) -> None:
+    """Draw a polyline with smooth rounded line-caps and rounded joins."""
+    if len(pts) >= 2:
+        draw.line(pts, fill=color, width=width, joint="curve")
+    r = width / 2.0
+    for x, y in pts:
+        draw.ellipse((x - r, y - r, x + r, y + r), fill=color)
+
+
+def _arc_points(
+    cx: float,
+    cy: float,
+    radius: float,
+    start_deg: float,
+    end_deg: float,
+    steps: int = 44,
+) -> list[tuple[float, float]]:
+    pts: list[tuple[float, float]] = []
+    for i in range(steps + 1):
+        deg = start_deg + (end_deg - start_deg) * (i / steps)
+        rad = math.radians(deg)
+        pts.append((cx + radius * math.cos(rad), cy + radius * math.sin(rad)))
+    return pts
+
+
+def _render_vector_icon(name: str, color: str, size: int) -> Image.Image:
+    """Render a 4x supersampled Lucide-style vector icon to a crisp RGBA PIL image."""
+    scale = 4
+    s = size * scale
+    w = max(2, int(round(s * 0.115)))
+    canvas = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+
+    def p(nx: float, ny: float) -> tuple[float, float]:
+        return (nx * s, ny * s)
+
+    def poly(norm_pts: list[tuple[float, float]], stroke: int = w) -> None:
+        _draw_round_polyline(draw, [p(x, y) for x, y in norm_pts], color, stroke)
+
+    if name == "blank":
+        pass
+
+    elif name == "dot":
+        r = s * 0.20
+        cx, cy = s * 0.50, s * 0.50
+        draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=color)
+
+    elif name in ("rejoin", "refresh"):
+        # Circular clockwise refresh arrow (Lucide rotate-cw style)
+        arc = _arc_points(s * 0.50, s * 0.50, s * 0.32, 32, 336, steps=48)
+        _draw_round_polyline(draw, arc, color, w)
+        # Arrowhead anchored at the top-right end of the arc (336 deg -> ~(0.79, 0.37))
+        poly([(0.80, 0.15), (0.80, 0.37), (0.58, 0.37)], stroke=w)
+
+    elif name in ("hop", "swap"):
+        # Dual opposite server-hop arrows with crisp chevrons
+        poly([(0.16, 0.33), (0.80, 0.33)], stroke=w)
+        poly([(0.63, 0.16), (0.81, 0.33), (0.63, 0.50)], stroke=w)
+        poly([(0.84, 0.67), (0.20, 0.67)], stroke=w)
+        poly([(0.37, 0.50), (0.19, 0.67), (0.37, 0.84)], stroke=w)
+
+    elif name in ("play", "launch"):
+        # Rounded filled play triangle
+        tri = [p(0.27, 0.21), p(0.79, 0.50), p(0.27, 0.79), p(0.27, 0.21)]
+        draw.polygon(tri[:3], fill=color)
+        _draw_round_polyline(draw, tri, color, max(2, int(w * 0.85)))
+
+    elif name in ("plus", "add"):
+        poly([(0.22, 0.50), (0.78, 0.50)], stroke=w)
+        poly([(0.50, 0.22), (0.50, 0.78)], stroke=w)
+
+    elif name in ("edit", "pen"):
+        # Modern angled pen / pencil
+        poly(
+            [
+                (0.66, 0.16),
+                (0.84, 0.34),
+                (0.38, 0.80),
+                (0.16, 0.84),
+                (0.20, 0.62),
+                (0.66, 0.16),
+            ],
+            stroke=max(2, int(w * 0.92)),
+        )
+        poly([(0.54, 0.28), (0.72, 0.46)], stroke=max(2, int(w * 0.88)))
+
+    elif name == "close":
+        poly([(0.25, 0.25), (0.75, 0.75)], stroke=w)
+        poly([(0.75, 0.25), (0.25, 0.75)], stroke=w)
+
+    elif name == "trash":
+        sw = max(2, int(w * 0.90))
+        poly([(0.18, 0.27), (0.82, 0.27)], stroke=sw)
+        poly([(0.37, 0.27), (0.39, 0.16), (0.61, 0.16), (0.63, 0.27)], stroke=sw)
+        poly([(0.26, 0.27), (0.30, 0.83), (0.70, 0.83), (0.74, 0.27)], stroke=sw)
+        poly([(0.43, 0.43), (0.44, 0.68)], stroke=sw)
+        poly([(0.57, 0.43), (0.56, 0.68)], stroke=sw)
+
+    elif name == "more":
+        r = s * 0.085
+        for nx in (0.23, 0.50, 0.77):
+            cx, cy = nx * s, 0.50 * s
+            draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=color)
+
+    elif name == "chevron_down":
+        poly([(0.25, 0.38), (0.50, 0.63), (0.75, 0.38)], stroke=w)
+
+    elif name == "chevron_up":
+        poly([(0.25, 0.62), (0.50, 0.37), (0.75, 0.62)], stroke=w)
+
+    elif name == "star":
+        cx, cy = s * 0.50, s * 0.52
+        r_out, r_in = s * 0.35, s * 0.16
+        pts: list[tuple[float, float]] = []
+        for i in range(10):
+            ang = math.radians(-90 + i * 36)
+            r = r_out if i % 2 == 0 else r_in
+            pts.append((cx + r * math.cos(ang), cy + r * math.sin(ang)))
+        pts.append(pts[0])
+        draw.polygon(pts[:-1], fill=color)
+        _draw_round_polyline(draw, pts, color, max(2, int(w * 0.65)))
+
+    elif name == "check":
+        poly([(0.20, 0.52), (0.41, 0.73), (0.80, 0.27)], stroke=w)
+
+    elif name == "shield_check":
+        arc = _arc_points(s * 0.50, s * 0.50, s * 0.37, 0, 360, steps=56)
+        _draw_round_polyline(draw, arc, color, max(2, int(w * 0.88)))
+        poly([(0.34, 0.51), (0.45, 0.63), (0.67, 0.38)], stroke=max(2, int(w * 0.90)))
+
+    elif name == "clock":
+        arc = _arc_points(s * 0.50, s * 0.55, s * 0.31, 0, 360, steps=56)
+        _draw_round_polyline(draw, arc, color, max(2, int(w * 0.90)))
+        poly([(0.40, 0.13), (0.60, 0.13)], stroke=max(2, int(w * 0.90)))
+        poly([(0.50, 0.13), (0.50, 0.24)], stroke=max(2, int(w * 0.90)))
+        poly([(0.50, 0.40), (0.50, 0.55), (0.62, 0.63)], stroke=max(2, int(w * 0.90)))
+
+    elif name in ("settings", "nav_settings"):
+        sw = max(2, int(w * 0.88))
+        poly([(0.16, 0.33), (0.84, 0.33)], stroke=sw)
+        poly([(0.16, 0.67), (0.84, 0.67)], stroke=sw)
+        r = s * 0.115
+        for nx, ny in ((0.62, 0.33), (0.38, 0.67)):
+            cx, cy = nx * s, ny * s
+            draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=color)
+
+    elif name == "nav_accounts":
+        sw = max(2, int(w * 0.90))
+        head = _arc_points(s * 0.50, s * 0.32, s * 0.16, 0, 360, steps=40)
+        _draw_round_polyline(draw, head, color, sw)
+        shoulders = _arc_points(s * 0.50, s * 0.84, s * 0.28, 195, 345, steps=32)
+        _draw_round_polyline(draw, shoulders, color, sw)
+
+    elif name == "nav_farm":
+        sw = max(2, int(w * 0.90))
+        poly([(0.50, 0.86), (0.50, 0.45)], stroke=sw)
+        r_leaf = s * 0.32
+        r_top = _arc_points(s * 0.82, s * 0.52, r_leaf, 180, 270, steps=24)
+        r_bot = _arc_points(s * 0.50, s * 0.20, r_leaf, 0, 90, steps=24)
+        _draw_round_polyline(draw, r_top, color, sw)
+        _draw_round_polyline(draw, r_bot, color, sw)
+        l_top = _arc_points(s * 0.18, s * 0.52, r_leaf, 270, 360, steps=24)
+        l_bot = _arc_points(s * 0.50, s * 0.20, r_leaf, 90, 180, steps=24)
+        _draw_round_polyline(draw, l_top, color, sw)
+        _draw_round_polyline(draw, l_bot, color, sw)
+
+    elif name == "nav_friends":
+        sw = max(2, int(w * 0.88))
+        # Primary user on the left
+        head1 = _arc_points(s * 0.38, s * 0.33, s * 0.14, 0, 360, steps=36)
+        _draw_round_polyline(draw, head1, color, sw)
+        sh1 = _arc_points(s * 0.38, s * 0.84, s * 0.25, 200, 340, steps=28)
+        _draw_round_polyline(draw, sh1, color, sw)
+        # Secondary friend on the right
+        head2 = _arc_points(s * 0.67, s * 0.36, s * 0.11, -70, 95, steps=24)
+        _draw_round_polyline(draw, head2, color, sw)
+        sh2 = _arc_points(s * 0.68, s * 0.83, s * 0.21, 255, 338, steps=20)
+        _draw_round_polyline(draw, sh2, color, sw)
+
+    elif name == "nav_saved":
+        sw = max(2, int(w * 0.90))
+        poly(
+            [
+                (0.26, 0.17),
+                (0.74, 0.17),
+                (0.74, 0.84),
+                (0.50, 0.66),
+                (0.26, 0.84),
+                (0.26, 0.17),
+            ],
+            stroke=sw,
+        )
+
+    elif name == "nav_activity":
+        sw = max(2, int(w * 0.90))
+        poly(
+            [
+                (0.12, 0.50),
+                (0.30, 0.50),
+                (0.41, 0.21),
+                (0.59, 0.79),
+                (0.70, 0.50),
+                (0.88, 0.50),
+            ],
+            stroke=sw,
+        )
+
+    elif name in ("toast_ok", "toast_warn", "toast_err", "toast_info"):
+        sw = max(2, int(w * 0.88))
+        ring = _arc_points(s * 0.50, s * 0.50, s * 0.37, 0, 360, steps=56)
+        _draw_round_polyline(draw, ring, color, sw)
+        if name == "toast_ok":
+            poly([(0.34, 0.51), (0.45, 0.63), (0.67, 0.38)], stroke=sw)
+        elif name == "toast_err":
+            poly([(0.37, 0.37), (0.63, 0.63)], stroke=sw)
+            poly([(0.63, 0.37), (0.37, 0.63)], stroke=sw)
+        elif name == "toast_warn":
+            poly([(0.50, 0.32), (0.50, 0.53)], stroke=sw)
+            r = sw * 0.62
+            draw.ellipse((s * 0.50 - r, s * 0.68 - r, s * 0.50 + r, s * 0.68 + r), fill=color)
+        else:
+            poly([(0.50, 0.46), (0.50, 0.68)], stroke=sw)
+            r = sw * 0.62
+            draw.ellipse((s * 0.50 - r, s * 0.32 - r, s * 0.50 + r, s * 0.32 + r), fill=color)
+
+    return canvas.resize((size, size), Image.Resampling.LANCZOS)
+
+
+def make_icon(
+    name: str,
+    color: tuple[str, str] | str,
+    size: int = 16,
+) -> ctk.CTkImage:
+    """Return a cached light/dark-aware CTkImage vector icon."""
+    if isinstance(color, tuple):
+        light_hex, dark_hex = color
+    else:
+        light_hex = dark_hex = color
+    key = (name, light_hex, dark_hex, size)
+    cached = _ICON_CACHE.get(key)
+    if cached is not None:
+        return cached
+    light_img = _render_vector_icon(name, light_hex, size)
+    dark_img = light_img if dark_hex == light_hex else _render_vector_icon(name, dark_hex, size)
+    ctk_img = ctk.CTkImage(light_image=light_img, dark_image=dark_img, size=(size, size))
+    _ICON_CACHE[key] = ctk_img
+    return ctk_img

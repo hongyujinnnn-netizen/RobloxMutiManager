@@ -44,7 +44,27 @@ _kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSEN
 _kernel32.Process32FirstW.restype = wintypes.BOOL
 _kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
 _kernel32.Process32NextW.restype = wintypes.BOOL
+_kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_kernel32.OpenProcess.restype = wintypes.HANDLE
 _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+_ntdll.NtQueryInformationProcess.argtypes = [
+    wintypes.HANDLE,
+    ctypes.c_int,
+    ctypes.c_void_p,
+    wintypes.ULONG,
+    ctypes.POINTER(wintypes.ULONG),
+]
+_ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+
+_user32 = ctypes.WinDLL("user32", use_last_error=False)
+_WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+_user32.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
+_user32.EnumWindows.restype = wintypes.BOOL
+_user32.IsWindowVisible.argtypes = [wintypes.HWND]
+_user32.IsWindowVisible.restype = wintypes.BOOL
+_user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+_user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 
 
 def _list_all_player_pids() -> set[int]:
@@ -82,14 +102,20 @@ def _get_process_cmdline(pid: int) -> str:
     if not h:
         return ""
     try:
-        buf = ctypes.create_string_buffer(8192)
+        size = 8192
         ret = wintypes.ULONG()
-        status = _ntdll.NtQueryInformationProcess(
-            h, _ProcessCommandLineInformation, buf, len(buf), ctypes.byref(ret)
-        )
-        if status != 0:
+        for _ in range(3):
+            buf = ctypes.create_string_buffer(size)
+            status = _ntdll.NtQueryInformationProcess(
+                h, _ProcessCommandLineInformation, buf, size, ctypes.byref(ret)
+            ) & 0xFFFFFFFF
+            if status == 0:
+                return _UNICODE_STRING.from_buffer(buf).Buffer or ""
+            if status in (0xC0000004, 0x80000005, 0xC0000023):  # length mismatch / overflow / buffer too small
+                size = max(ret.value, size * 2)
+                continue
             return ""
-        return _UNICODE_STRING.from_buffer(buf).Buffer or ""
+        return ""
     except Exception:
         return ""
     finally:
@@ -108,21 +134,20 @@ def _is_game_process(pid: int) -> bool:
 
 def _pid_has_window(pid: int) -> bool:
     """Returns True if `pid` owns at least one visible top-level window."""
-    user32 = ctypes.WinDLL("user32", use_last_error=False)
     found = False
 
-    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    @_WNDENUMPROC
     def _cb(hwnd, _lparam):
         nonlocal found
-        if user32.IsWindowVisible(hwnd):
+        if _user32.IsWindowVisible(hwnd):
             owner = wintypes.DWORD()
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
             if owner.value == pid:
                 found = True
                 return False
         return True
 
-    user32.EnumWindows(_cb, 0)
+    _user32.EnumWindows(_cb, 0)
     return found
 
 
@@ -148,9 +173,21 @@ def is_roblox_installed() -> bool:
         return False
 
 
-def build_launch_url(ticket: str, place_id: str, job_id: str | None = None, locale: str = "en_us") -> str:
+def build_launch_url(
+    ticket: str,
+    place_id: str = "",
+    job_id: str | None = None,
+    follow_user_id: int | None = None,
+    locale: str = "en_us",
+) -> str:
     tracker = str(random.randint(100_000_000_000, 999_999_999_999))
-    if job_id:
+    if follow_user_id is not None:
+        launcher_url = (
+            f"{PLACE_LAUNCHER}?request=RequestFollowUser&browserTrackerId={tracker}"
+            f"&userId={int(follow_user_id)}&isPlayTogetherGame=false"
+            f"&joinAttemptId={uuid.uuid4()}&joinAttemptOrigin=JoinUser"
+        )
+    elif job_id:
         launcher_url = (
             f"{PLACE_LAUNCHER}?request=RequestGameJob&browserTrackerId={tracker}"
             f"&placeId={place_id}&gameId={job_id}&isPlayTogetherGame=false"
@@ -177,10 +214,15 @@ def build_launch_url(ticket: str, place_id: str, job_id: str | None = None, loca
     return "+".join(parts)
 
 
-def launch(ticket: str, place_id: str, job_id: str | None = None) -> None:
+def launch(
+    ticket: str,
+    place_id: str = "",
+    job_id: str | None = None,
+    follow_user_id: int | None = None,
+) -> None:
     if not is_roblox_installed():
         raise RobloxNotInstalledError()
-    os.startfile(build_launch_url(ticket, place_id, job_id=job_id))
+    os.startfile(build_launch_url(ticket, place_id, job_id=job_id, follow_user_id=follow_user_id))
 
 
 def get_player_pids() -> set[int]:
@@ -230,6 +272,11 @@ def close_client(pid: int) -> bool:
     return not is_pid_running(pid)
 
 
+def get_all_player_pids() -> set[int]:
+    """Returns all running RobloxPlayerBeta.exe PIDs (including tray/crashhandler)."""
+    return _list_all_player_pids()
+
+
 def has_any_player_process() -> bool:
     """Returns True if any RobloxPlayerBeta.exe process (including tray/crashhandler) is running."""
     return bool(_list_all_player_pids())
@@ -255,4 +302,4 @@ def close_all_clients_and_wait(timeout: float = 5.0) -> tuple[int, bool]:
         if not has_any_player_process():
             return closed, True
         time.sleep(0.1)
-    return closed, not get_player_pids()
+    return closed, not has_any_player_process()
