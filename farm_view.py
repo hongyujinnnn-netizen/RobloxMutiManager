@@ -891,6 +891,157 @@ class FarmView(ctk.CTkFrame):
             font=(self.font, 12),
         )
 
+        # No-go landmark avoidance (only visible for Auto Monster)
+        self._sh_avoid_lm_var = tk.BooleanVar(value=True)
+        self._sh_avoid_lm_cb = ctk.CTkCheckBox(
+            self._sh_move_opts_frame,
+            text="Avoid stairs / braziers / portals",
+            variable=self._sh_avoid_lm_var,
+            command=self._sh_on_avoid_landmarks_changed,
+            checkbox_width=18,
+            checkbox_height=18,
+            corner_radius=4,
+            fg_color=theme.BLUE,
+            hover_color=theme.BLUE_HOVER,
+            text_color=theme.TEXT,
+            font=(self.font, 12),
+        )
+
+        self._sh_lm_dist_row = ctk.CTkFrame(self._sh_move_opts_frame, fg_color="transparent")
+        ctk.CTkLabel(
+            self._sh_lm_dist_row,
+            text="Landmark distance",
+            font=(self.font, 11),
+            text_color=theme.TEXT_DIM,
+        ).pack(side="left", padx=(0, 8))
+        self._sh_lm_dist_var = tk.StringVar(value="40")
+        self._sh_lm_dist_entry = self._sh_make_entry(
+            self._sh_lm_dist_row, self._sh_lm_dist_var, width=70
+        )
+        self._sh_lm_dist_entry.pack(side="left")
+        self._sh_bind_int_entry(
+            self._sh_lm_dist_entry,
+            self._sh_lm_dist_var,
+            "landmark_safe_distance",
+            min_val=15,
+            max_val=70,
+        )
+
+        # Smart Hunt controls (only visible for Auto Monster)
+        self._sh_hunt_mode_labels = {"engage": "Engage", "legacy": "Legacy"}
+        self._sh_hunt_mode_by_label = {"Engage": "engage", "Legacy": "legacy"}
+        self._sh_hunt_mode_row = ctk.CTkFrame(self._sh_move_opts_frame, fg_color="transparent")
+        ctk.CTkLabel(
+            self._sh_hunt_mode_row,
+            text="Hunt mode",
+            font=(self.font, 11),
+            text_color=theme.TEXT_DIM,
+        ).pack(side="left", padx=(0, 8))
+        self._sh_hunt_mode_var = tk.StringVar(value="Engage")
+        self._sh_hunt_mode_menu = ctk.CTkOptionMenu(
+            self._sh_hunt_mode_row,
+            values=["Engage", "Legacy"],
+            variable=self._sh_hunt_mode_var,
+            command=self._sh_on_hunt_mode_changed,
+            width=120,
+            height=28,
+            corner_radius=8,
+            fg_color=theme.CARD_2,
+            button_color=theme.HOVER,
+            button_hover_color=theme.BORDER,
+            dropdown_fg_color=theme.CARD,
+            dropdown_hover_color=theme.HOVER,
+            dropdown_text_color=theme.TEXT,
+            text_color=theme.TEXT,
+            font=(self.font, 12),
+        )
+        self._sh_hunt_mode_menu.pack(side="left")
+
+        self._sh_aim_cursor_var = tk.BooleanVar(value=True)
+        self._sh_aim_cursor_cb = ctk.CTkCheckBox(
+            self._sh_move_opts_frame,
+            text="Aim cursor at monster",
+            variable=self._sh_aim_cursor_var,
+            command=self._sh_on_aim_cursor_changed,
+            checkbox_width=18,
+            checkbox_height=18,
+            corner_radius=4,
+            fg_color=theme.BLUE,
+            hover_color=theme.BLUE_HOVER,
+            text_color=theme.TEXT,
+            font=(self.font, 12),
+        )
+
+        self._sh_hunt_grid = ctk.CTkFrame(self._sh_move_opts_frame, fg_color="transparent")
+        self._sh_hunt_grid.grid_columnconfigure(0, weight=1)
+        self._sh_hunt_grid.grid_columnconfigure(1, weight=1)
+        self._sh_hunt_grid.grid_columnconfigure(2, weight=1)
+
+        eng_col = ctk.CTkFrame(self._sh_hunt_grid, fg_color="transparent")
+        eng_col.grid(row=0, column=0, sticky="w", padx=(0, 8))
+        ctk.CTkLabel(
+            eng_col,
+            text="Engage distance",
+            font=(self.font, 11),
+            text_color=theme.TEXT_DIM,
+        ).pack(anchor="w", pady=(0, 4))
+        self._sh_engage_rad_var = tk.StringVar(value="0.11")
+        self._sh_engage_rad_entry = self._sh_make_entry(
+            eng_col, self._sh_engage_rad_var, width=72
+        )
+        self._sh_engage_rad_entry.pack(anchor="w")
+        self._sh_bind_float_entry(
+            self._sh_engage_rad_entry,
+            self._sh_engage_rad_var,
+            "engage_radius",
+            min_val=0.05,
+            max_val=0.25,
+            decimals=2,
+        )
+
+        maxf_col = ctk.CTkFrame(self._sh_hunt_grid, fg_color="transparent")
+        maxf_col.grid(row=0, column=1, sticky="w", padx=(0, 8))
+        ctk.CTkLabel(
+            maxf_col,
+            text="Max fight time (s)",
+            font=(self.font, 11),
+            text_color=theme.TEXT_DIM,
+        ).pack(anchor="w", pady=(0, 4))
+        self._sh_engage_max_var = tk.StringVar(value="10.0")
+        self._sh_engage_max_entry = self._sh_make_entry(
+            maxf_col, self._sh_engage_max_var, width=72
+        )
+        self._sh_engage_max_entry.pack(anchor="w")
+        self._sh_bind_float_entry(
+            self._sh_engage_max_entry,
+            self._sh_engage_max_var,
+            "engage_max_sec",
+            min_val=3.0,
+            max_val=30.0,
+            decimals=1,
+        )
+
+        loot_col = ctk.CTkFrame(self._sh_hunt_grid, fg_color="transparent")
+        loot_col.grid(row=0, column=2, sticky="w")
+        ctk.CTkLabel(
+            loot_col,
+            text="Loot pause (ms)",
+            font=(self.font, 11),
+            text_color=theme.TEXT_DIM,
+        ).pack(anchor="w", pady=(0, 4))
+        self._sh_loot_pause_var = tk.StringVar(value="350")
+        self._sh_loot_pause_entry = self._sh_make_entry(
+            loot_col, self._sh_loot_pause_var, width=72
+        )
+        self._sh_loot_pause_entry.pack(anchor="w")
+        self._sh_bind_int_entry(
+            self._sh_loot_pause_entry,
+            self._sh_loot_pause_var,
+            "loot_pause_ms",
+            min_val=0,
+            max_val=2000,
+        )
+
         # Card 6: Shared collapsible Safety & Anti-AFK card
         self._sh_safety_card = self._build_safety_card(self.switch_hit_panel)
 
@@ -1164,10 +1315,40 @@ class FarmView(ctk.CTkFrame):
             if mode == self._MoveMode.AUTO_MONSTER:
                 if not self._sh_smart_cam_cb.winfo_manager():
                     self._sh_smart_cam_cb.pack(anchor="w", pady=(8, 0))
+                if not self._sh_avoid_lm_cb.winfo_manager():
+                    self._sh_avoid_lm_cb.pack(anchor="w", pady=(6, 0))
+                if not self._sh_lm_dist_row.winfo_manager():
+                    self._sh_lm_dist_row.pack(anchor="w", pady=(6, 0))
+                if not self._sh_hunt_mode_row.winfo_manager():
+                    self._sh_hunt_mode_row.pack(anchor="w", pady=(8, 0))
+                if not self._sh_aim_cursor_cb.winfo_manager():
+                    self._sh_aim_cursor_cb.pack(anchor="w", pady=(6, 0))
+                if not self._sh_hunt_grid.winfo_manager():
+                    self._sh_hunt_grid.pack(fill="x", pady=(6, 0))
+                lm_state = "normal" if cfg.avoid_landmarks else "disabled"
+                lm_col = theme.TEXT if cfg.avoid_landmarks else theme.TEXT_DIM
+                self._sh_lm_dist_entry.configure(state=lm_state, text_color=lm_col)
+                is_engage = getattr(cfg, "hunt_mode", "engage") != "legacy"
+                h_state = "normal" if is_engage else "disabled"
+                h_col = theme.TEXT if is_engage else theme.TEXT_DIM
+                self._sh_aim_cursor_cb.configure(state=h_state)
+                self._sh_engage_rad_entry.configure(state=h_state, text_color=h_col)
+                self._sh_engage_max_entry.configure(state=h_state, text_color=h_col)
+                self._sh_loot_pause_entry.configure(state=h_state, text_color=h_col)
             else:
                 self._sh_smart_cam_cb.pack_forget()
+                self._sh_avoid_lm_cb.pack_forget()
+                self._sh_lm_dist_row.pack_forget()
+                self._sh_hunt_mode_row.pack_forget()
+                self._sh_aim_cursor_cb.pack_forget()
+                self._sh_hunt_grid.pack_forget()
         else:
             self._sh_smart_cam_cb.pack_forget()
+            self._sh_avoid_lm_cb.pack_forget()
+            self._sh_lm_dist_row.pack_forget()
+            self._sh_hunt_mode_row.pack_forget()
+            self._sh_aim_cursor_cb.pack_forget()
+            self._sh_hunt_grid.pack_forget()
             self._sh_move_opts_frame.pack_forget()
 
     def _sh_on_move_mode_changed(self, label: str) -> None:
@@ -1184,6 +1365,27 @@ class FarmView(ctk.CTkFrame):
         if self._sh_syncing or not self.controller.available:
             return
         self.controller.switch_hit.smart_camera = bool(self._sh_smart_cam_var.get())
+        self._sh_notify_change()
+
+    def _sh_on_avoid_landmarks_changed(self) -> None:
+        if self._sh_syncing or not self.controller.available:
+            return
+        self.controller.switch_hit.avoid_landmarks = bool(self._sh_avoid_lm_var.get())
+        self._sh_sync_move_visibility()
+        self._sh_notify_change()
+
+    def _sh_on_hunt_mode_changed(self, label: str) -> None:
+        if self._sh_syncing or not self.controller.available:
+            return
+        mode = self._sh_hunt_mode_by_label.get(label, "engage")
+        self.controller.switch_hit.hunt_mode = mode
+        self._sh_sync_move_visibility()
+        self._sh_notify_change()
+
+    def _sh_on_aim_cursor_changed(self) -> None:
+        if self._sh_syncing or not self.controller.available:
+            return
+        self.controller.switch_hit.aim_cursor_at_target = bool(self._sh_aim_cursor_var.get())
         self._sh_notify_change()
 
     def _sh_populate(self) -> None:
@@ -1238,6 +1440,15 @@ class FarmView(ctk.CTkFrame):
             self._sh_wall_stuck_var.set(f"{float(cfg.wall_stuck_timeout_sec):.1f}")
             self._sh_wall_escape_var.set(str(int(cfg.wall_escape_hold_ms)))
             self._sh_smart_cam_var.set(bool(cfg.smart_camera))
+            self._sh_avoid_lm_var.set(bool(cfg.avoid_landmarks))
+            self._sh_lm_dist_var.set(str(int(cfg.landmark_safe_distance)))
+            self._sh_hunt_mode_var.set(
+                self._sh_hunt_mode_labels.get(getattr(cfg, "hunt_mode", "engage"), "Engage")
+            )
+            self._sh_aim_cursor_var.set(bool(getattr(cfg, "aim_cursor_at_target", True)))
+            self._sh_engage_rad_var.set(f"{float(getattr(cfg, 'engage_radius', 0.11)):.2f}")
+            self._sh_engage_max_var.set(f"{float(getattr(cfg, 'engage_max_sec', 10.0)):.1f}")
+            self._sh_loot_pause_var.set(str(int(getattr(cfg, "loot_pause_ms", 350))))
             self._sh_sync_move_visibility()
         finally:
             self._sh_syncing = False
@@ -2360,6 +2571,9 @@ class FarmView(ctk.CTkFrame):
         self._st_hps_lbl = self._st_make_stat_row(
             self._st_sh_group, "Hits / sec", "0.0"
         )
+        self._st_kills_lbl = self._st_make_stat_row(
+            self._st_sh_group, "Kills", "0"
+        )
 
         move_row = ctk.CTkFrame(self._st_sh_group, fg_color="transparent")
         move_row.pack(fill="x", pady=(1, 0))
@@ -2542,6 +2756,7 @@ class FarmView(ctk.CTkFrame):
         self._st_swings_lbl.configure(text="0")
         self._st_loops_lbl.configure(text="0")
         self._st_hps_lbl.configure(text="0.0")
+        self._st_kills_lbl.configure(text="0")
         self._st_casts_lbl.configure(text="0")
         self._st_catches_lbl.configure(text="0")
         if not self._running:
@@ -2983,12 +3198,18 @@ class FarmView(ctk.CTkFrame):
         total_swings = int(getattr(st, "total_swings", 0) or 0)
         total_loops = int(getattr(st, "total_loops", 0) or 0)
         hits_per_sec = float(getattr(st, "hits_per_sec", 0.0) or 0.0)
+        kills = int(getattr(st, "kills", 0) or 0)
+        avg_ttk = float(getattr(st, "avg_ttk", 0.0) or 0.0)
         move_status = str(getattr(st, "move_status", "") or "").strip() if running else ""
 
         self._st_set_active_slot(active_slot)
         self._st_swings_lbl.configure(text=f"{total_swings:,}")
         self._st_loops_lbl.configure(text=f"{total_loops:,}")
         self._st_hps_lbl.configure(text=f"{hits_per_sec:.1f}")
+        if kills > 0 and avg_ttk > 0.0:
+            self._st_kills_lbl.configure(text=f"{kills:,}  ({avg_ttk:.1f}s)")
+        else:
+            self._st_kills_lbl.configure(text=f"{kills:,}")
         self._st_set_move_status(move_status)
 
         # Fishing stats

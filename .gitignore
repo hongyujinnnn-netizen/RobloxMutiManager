@@ -43,3 +43,7 @@ RobloxMultiManager.exe
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# Generated test outputs
+tests/out/
+

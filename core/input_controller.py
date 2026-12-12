@@ -346,6 +346,10 @@ class RobloxInputController:
                 _send_input(rup)
         return True
 
+    def move_cursor(self, x: int, y: int) -> None:
+        """Move cursor to absolute screen pixel (x, y) without clicking (for aim-at-target)."""
+        user32.SetCursorPos(int(x), int(y))
+
     def move_mouse(self, x: int, y: int, roblox_wiggle: bool = True) -> None:
         """Move cursor to absolute physical screen pixel (x, y) with optional Roblox hover wiggle."""
         user32.SetCursorPos(int(x), int(y))

@@ -140,6 +140,14 @@ class SwitchHitConfig:
     smart_camera: bool = True
     wall_stuck_timeout_sec: float = 5.0
     wall_escape_hold_ms: int = 1000
+    avoid_landmarks: bool = True
+    landmark_safe_distance: int = 40
+    # Smart Hunt ("Approach -> Engage -> Kill -> Next") settings
+    engage_radius: float = 0.11
+    engage_max_sec: float = 10.0
+    loot_pause_ms: int = 350
+    aim_cursor_at_target: bool = True
+    hunt_mode: str = "engage"
 
     def valid_slots(self) -> list[str]:
         return [s for s in self.slots if s in HOTBAR_KEYS]
@@ -184,6 +192,13 @@ class SwitchHitConfig:
             "smart_camera": bool(self.smart_camera),
             "wall_stuck_timeout_sec": round(max(1.0, min(30.0, float(self.wall_stuck_timeout_sec))), 1),
             "wall_escape_hold_ms": max(600, min(5000, int(self.wall_escape_hold_ms))),
+            "avoid_landmarks": bool(self.avoid_landmarks),
+            "landmark_safe_distance": max(15, min(70, int(self.landmark_safe_distance))),
+            "engage_radius": round(max(0.05, min(0.25, float(self.engage_radius))), 3),
+            "engage_max_sec": round(max(3.0, min(30.0, float(self.engage_max_sec))), 1),
+            "loot_pause_ms": max(0, min(2000, int(self.loot_pause_ms))),
+            "aim_cursor_at_target": bool(self.aim_cursor_at_target),
+            "hunt_mode": self.hunt_mode if self.hunt_mode in ("engage", "legacy") else "engage",
         }
 
     @classmethod
@@ -217,6 +232,17 @@ class SwitchHitConfig:
             smart_camera=bool(data.get("smart_camera", True)),
             wall_stuck_timeout_sec=max(1.0, min(30.0, float(data.get("wall_stuck_timeout_sec", 5.0)))),
             wall_escape_hold_ms=max(600, min(5000, int(data.get("wall_escape_hold_ms", 1000)))),
+            avoid_landmarks=bool(data.get("avoid_landmarks", True)),
+            landmark_safe_distance=max(15, min(70, int(data.get("landmark_safe_distance", 40)))),
+            engage_radius=round(max(0.05, min(0.25, float(data.get("engage_radius", 0.11)))), 3),
+            engage_max_sec=round(max(3.0, min(30.0, float(data.get("engage_max_sec", 10.0)))), 1),
+            loot_pause_ms=max(0, min(2000, int(data.get("loot_pause_ms", 350)))),
+            aim_cursor_at_target=bool(data.get("aim_cursor_at_target", True)),
+            hunt_mode=(
+                str(data.get("hunt_mode", "engage")).strip().lower()
+                if str(data.get("hunt_mode", "engage")).strip().lower() in ("engage", "legacy")
+                else "engage"
+            ),
         )
 
 

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import random
+import re
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable
 
 import mss
@@ -30,10 +33,15 @@ from core.models import (
     SwitchMethod,
     TaskMode,
 )
+from core.hunt import HuntStateMachine, plan_search_miss_actions
 from core.navigation import (
+    LANDMARK_RETREAT_DIST,
+    MonsterAppearanceDetector,
     MonsterDetector,
+    NoGoMemory,
     ObstacleMap,
     WallStuckHelper,
+    choose_safe_direction,
     pick_patrol_step,
     vector_to_wasd,
 )
@@ -53,6 +61,8 @@ class EngineStatus:
     move_status: str = ""
     fishing_loops: int = 0
     fishing_catches: int = 0
+    kills: int = 0
+    avg_ttk: float = 0.0
 
 
 class FarmEngine:
@@ -91,6 +101,12 @@ class FarmEngine:
         self._last_screen_scan = 0.0
         self._last_screen_trigger = 0.0
         self._last_anti_afk = 0.0
+        self._nogo_mem = NoGoMemory()
+        self._last_nogo_log = 0.0
+        self._last_nogo_debug_save = 0.0
+        self._hunt = HuntStateMachine()
+        self._last_hunt_debug_save = 0.0
+        self._last_approach_log = 0.0
 
     @property
     def is_running(self) -> bool:
@@ -120,6 +136,7 @@ class FarmEngine:
         self._fishing_catches = 0
         self._screen_triggers = 0
         self._active_slot = ""
+        self._hunt.reset_stats()
 
     def _log(self, msg: str) -> None:
         if self._on_log:
@@ -140,6 +157,8 @@ class FarmEngine:
                     move_status=self._move_status if running else "",
                     fishing_loops=self._fishing_loops,
                     fishing_catches=self._fishing_catches,
+                    kills=self._hunt.kills,
+                    avg_ttk=self._hunt.avg_ttk,
                 )
             )
 
@@ -178,6 +197,18 @@ class FarmEngine:
         self._last_screen_scan = 0.0
         self._last_screen_trigger = 0.0
         self._last_anti_afk = time.monotonic()
+        self._nogo_mem.clear()
+        self._last_nogo_log = 0.0
+        self._last_nogo_debug_save = 0.0
+        self._last_hunt_debug_save = 0.0
+        self._last_approach_log = 0.0
+        # Reset transient hunt tracker/state for new session while preserving session kill stats
+        self._hunt.tracker.reset()
+        self._hunt.confirmer.reset_target()
+        self._hunt.state = "SEARCH"
+        self._hunt.state_entered_t = time.monotonic()
+        self._hunt.miss_scans = 0
+        self._hunt.last_status_text = "Searching"
 
         if active_task == TaskMode.FISHING:
             self._thread = threading.Thread(target=self._run_fishing_loop, name="FishingWorker", daemon=True)
@@ -196,13 +227,15 @@ class FarmEngine:
 
         wait_s = max(0.0, min(60.0, switch_hit.move_pause_ms / 1000.0))
         cam_tag = ", Smart Cam" if switch_hit.smart_camera else ""
+        nogo_tag = ", no-go on" if switch_hit.avoid_landmarks else ""
+        hunt_tag = f", {switch_hit.hunt_mode}" if switch_hit.move_mode == MoveMode.AUTO_MONSTER else ""
         move_desc = {
             MoveMode.OFF: "Off",
             MoveMode.AUTO_MONSTER: (
                 f"Auto Monster ({switch_hit.move_step_ms}ms, wait {wait_s:.1f}s{cam_tag}, "
-                f"wall-back {switch_hit.wall_stuck_timeout_sec:.0f}s)"
+                f"wall-back {switch_hit.wall_stuck_timeout_sec:.0f}s{nogo_tag}{hunt_tag})"
             ),
-            MoveMode.RANDOM: f"Random Move ({switch_hit.move_step_ms}ms, wait {wait_s:.1f}s)",
+            MoveMode.RANDOM: f"Random Move ({switch_hit.move_step_ms}ms, wait {wait_s:.1f}s{nogo_tag})",
         }.get(switch_hit.move_mode, "Off")
 
         parts: list[str] = []
@@ -337,13 +370,119 @@ class FarmEngine:
     # ------------------------------------------------------------------
 
     def _capture_pil_frame(self, sct: mss.mss, settings: AppSettings) -> Image.Image | None:
+        img, _ = self._capture_pil_with_rect(sct, settings)
+        return img
+
+    def _capture_pil_with_rect(self, sct: mss.mss, settings: AppSettings):
         scan_rect, _ = resolve_scan_rect(settings.scan_target)
         if scan_rect is None:
-            return None
+            return None, None
         bgr = capture_region_bgr(scan_rect, sct=sct)
         if bgr is None:
-            return None
-        return bgr_to_pil(bgr)
+            return None, scan_rect
+        return bgr_to_pil(bgr), scan_rect
+
+    def _rotate_cam(self, direction: str, duration_ms: int) -> bool:
+        ok = self.controller.rotate_camera(direction, duration_ms=duration_ms, stop_event=self._stop_event)
+        if ok:
+            self._nogo_mem.on_camera_rotate(direction, duration_ms)
+            self._hunt.notify_camera_rotate(direction, duration_ms)
+        return ok
+
+    def _maybe_save_hunt_debug(self, frame: Image.Image | None) -> None:
+        if os.environ.get("RMM_HUNT_DEBUG") != "1" or frame is None:
+            return
+        now = time.monotonic()
+        if (now - self._last_hunt_debug_save) < 0.5:
+            return
+        self._last_hunt_debug_save = now
+        try:
+            debug_dir = Path("data") / "debug"
+            debug_dir.mkdir(parents=True, exist_ok=True)
+            safe_state = re.sub(r"[^a-zA-Z0-9_-]+", "_", self._hunt.state.strip().lower()) or "state"
+            ts = f"{time.time():.2f}".replace(".", "_")
+            out_path = debug_dir / f"hunt_{ts}_{safe_state}.png"
+            overlay = self._hunt.render_debug(frame)
+            overlay.save(out_path)
+            existing = sorted(debug_dir.glob("hunt_*.png"), key=lambda p: p.stat().st_mtime)
+            for old in existing[:-100]:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+    def _maybe_save_nogo_debug(
+        self,
+        frame: Image.Image | None,
+        omap: ObstacleMap | None,
+        chosen_dir: tuple[float, float],
+        kind: str,
+    ) -> None:
+        if os.environ.get("RMM_NOGO_DEBUG") != "1" or frame is None or omap is None:
+            return
+        now = time.monotonic()
+        if (now - self._last_nogo_debug_save) < 3.0:
+            return
+        self._last_nogo_debug_save = now
+        try:
+            debug_dir = Path("data") / "debug"
+            debug_dir.mkdir(parents=True, exist_ok=True)
+            safe_kind = re.sub(r"[^a-zA-Z0-9_-]+", "_", kind.strip().lower()) or "landmark"
+            ts = time.strftime("%Y%m%d_%H%M%S")
+            out_path = debug_dir / f"nogo_{ts}_{safe_kind}.png"
+            overlay = omap.render_debug(frame, chosen_dir=chosen_dir)
+            overlay.save(out_path)
+            # Keep only the latest 50 debug dumps
+            existing = sorted(debug_dir.glob("nogo_*.png"), key=lambda p: p.stat().st_mtime)
+            for old in existing[:-50]:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+    def _safe_move(
+        self,
+        keys: tuple[str, ...],
+        ux: float,
+        uy: float,
+        dur_ms: int,
+        omap: ObstacleMap | None,
+        tag: str = "AUTO MONSTER",
+        *,
+        avoid_landmarks: bool = True,
+        safe_distance: float = 40.0,
+        frame: Image.Image | None = None,
+    ) -> tuple[bool, tuple[str, ...], float, float, int]:
+        """Central movement approach guard for Auto Monster & Random Move."""
+        extra_blocked = (
+            self._nogo_mem.blocked_dirs(safe_distance=safe_distance)
+            if avoid_landmarks
+            else frozenset()
+        )
+        safe_keys, sux, suy, reason = choose_safe_direction(omap, ux, uy, extra_blocked=extra_blocked)
+        if reason is not None:
+            now = time.monotonic()
+            if (now - self._last_nogo_log) >= 2.0:
+                self._last_nogo_log = now
+                self._log(f"[{tag}] No-go {reason}: {'+'.join(keys)} → {'+'.join(safe_keys)}")
+            self._maybe_save_nogo_debug(frame, omap, (sux, suy), reason)
+
+        # Shorten duration when sliding tangentially close to an active landmark
+        eff_dur = dur_ms
+        if avoid_landmarks and omap is not None and omap.landmarks:
+            for lm in omap.landmarks:
+                if lm.dist_edge < LANDMARK_RETREAT_DIST and abs(sux * lm.ux + suy * lm.uy) < 0.30:
+                    eff_dur = max(120, int(round(dur_ms * 0.60)))
+                    break
+
+        ok = self.controller.hold_movement_keys(safe_keys, eff_dur, stop_event=self._stop_event)
+        if ok and avoid_landmarks:
+            self._nogo_mem.on_move(sux, suy, eff_dur)
+        return ok, safe_keys, sux, suy, eff_dur
 
     def _execute_wall_escape(
         self,
@@ -355,15 +494,17 @@ class FarmEngine:
         omap: ObstacleMap | None,
         use_smart_cam: bool,
         scan_y_min: float | None,
+        avoid_landmarks: bool = True,
+        landmark_safe_distance: float = 40.0,
     ) -> tuple[bool, bool, float, float, tuple[float, float]]:
-        """Test camera movement first; if truly stuck execute S -> S+A -> S+D -> W avoiding portals."""
+        """Test camera movement first; if truly stuck execute S -> S+A -> S+D -> W avoiding portals/landmarks."""
         _, occ_open_dir = MonsterDetector.analyze_view_occlusion(pre_img)
         check_dir = wall_helper.next_camera_check_direction(occ_open_dir)
         self._move_status = f"Wall-check ({check_dir})"
         self._log(f"[AUTO MOVE] Wall-stuck check ({reason}) — testing camera ({check_dir}) first...")
 
         pre_cam_bytes = MonsterDetector._downsample_bytes(pre_img)
-        ok_rot = self.controller.rotate_camera(check_dir, duration_ms=420, stop_event=self._stop_event)
+        ok_rot = self._rotate_cam(check_dir, duration_ms=420)
         if self._stop_event.is_set():
             return False, False, 0.0, 0.0, (0.0, 1.0)
         if not interruptible_sleep(0.18, self._stop_event):
@@ -397,7 +538,13 @@ class FarmEngine:
                 return True, False, 0.0, 0.0, (0.0, 1.0)
 
             pre_img = after_cam_img
-            omap = ObstacleMap.build(after_cam_img)
+            omap = ObstacleMap.build(
+                after_cam_img,
+                avoid_landmarks=avoid_landmarks,
+                landmark_safe_distance=landmark_safe_distance,
+            )
+            if avoid_landmarks:
+                self._nogo_mem.update(omap.landmarks)
 
         if not ok_rot or cam_delta < WallStuckHelper.CAMERA_CHECK_MOVED_THRESHOLD:
             confirm_detail = f"camera unchanged ({cam_delta * 100:.0f}%)"
@@ -420,8 +567,16 @@ class FarmEngine:
 
         for keys, ux, uy, dur_ms in plan:
             step_label = "+".join(keys)
-            if cur_omap is not None and cur_omap.moves_toward_portal(ux, uy):
-                self._log(f"[AUTO MOVE] Wall recovery: skipping {step_label} (portal in that direction).")
+            extra_blk = (
+                self._nogo_mem.blocked_dirs(safe_distance=landmark_safe_distance)
+                if avoid_landmarks
+                else frozenset()
+            )
+            _, _, _, guard_reason = choose_safe_direction(cur_omap, ux, uy, extra_blocked=extra_blk)
+            if guard_reason is not None:
+                self._log(
+                    f"[AUTO MOVE] Wall recovery: skipping {step_label} ({guard_reason} in that direction)."
+                )
                 continue
 
             self._move_status = f"Wall escape {step_label}"
@@ -431,13 +586,23 @@ class FarmEngine:
                 self._log(f"[AUTO MOVE] Still stuck after {tried_labels[-1]} — trying {step_label} ({dur_ms}ms).")
             tried_labels.append(step_label)
 
-            ok_m = self.controller.hold_movement_keys(keys, dur_ms, stop_event=self._stop_event)
+            ok_m, _, m_ux, m_uy, m_dur = self._safe_move(
+                keys,
+                ux,
+                uy,
+                dur_ms,
+                cur_omap,
+                tag="AUTO MOVE",
+                avoid_landmarks=avoid_landmarks,
+                safe_distance=landmark_safe_distance,
+                frame=post_img or pre_img,
+            )
             if self._stop_event.is_set():
                 return False, True, dx_total, dy_total, last_unit
             if ok_m:
-                dx_total += ux * dur_ms
-                dy_total += uy * dur_ms
-                last_unit = (ux, uy)
+                dx_total += m_ux * m_dur
+                dy_total += m_uy * m_dur
+                last_unit = (m_ux, m_uy)
             else:
                 break
 
@@ -473,7 +638,11 @@ class FarmEngine:
                 )
                 ref_bytes = cur_bytes2
                 tgt_chk, cam_m_chk, _, _, omap_chk = MonsterDetector.scan_frame(
-                    img_p1, img_p2, y_min_ratio=scan_y_min
+                    img_p1,
+                    img_p2,
+                    y_min_ratio=scan_y_min,
+                    avoid_landmarks=avoid_landmarks,
+                    landmark_safe_distance=landmark_safe_distance,
                 )
                 if cam_m_chk:
                     if not interruptible_sleep(0.18, self._stop_event):
@@ -484,9 +653,23 @@ class FarmEngine:
                     if img_p3 is not None:
                         post_img = img_p3
                         tgt_chk, _, _, _, omap_chk = MonsterDetector.scan_frame(
-                            img_p2, img_p3, y_min_ratio=scan_y_min
+                            img_p2,
+                            img_p3,
+                            y_min_ratio=scan_y_min,
+                            avoid_landmarks=avoid_landmarks,
+                            landmark_safe_distance=landmark_safe_distance,
                         )
-                cur_omap = omap_chk if omap_chk is not None else ObstacleMap.build(post_img)
+                cur_omap = (
+                    omap_chk
+                    if omap_chk is not None
+                    else ObstacleMap.build(
+                        post_img,
+                        avoid_landmarks=avoid_landmarks,
+                        landmark_safe_distance=landmark_safe_distance,
+                    )
+                )
+                if avoid_landmarks:
+                    self._nogo_mem.update(cur_omap.landmarks)
                 occ_post, _ = MonsterDetector.analyze_view_occlusion(post_img)
                 if tgt_chk is not None and not occ_post:
                     monster_spotted = True
@@ -497,7 +680,13 @@ class FarmEngine:
                     )
                     break
             else:
-                cur_omap = ObstacleMap.build(post_img)
+                cur_omap = ObstacleMap.build(
+                    post_img,
+                    avoid_landmarks=avoid_landmarks,
+                    landmark_safe_distance=landmark_safe_distance,
+                )
+                if avoid_landmarks:
+                    self._nogo_mem.update(cur_omap.landmarks)
 
         broke_free = monster_spotted or any_moved
         if use_smart_cam and not self._stop_event.is_set():
@@ -510,7 +699,7 @@ class FarmEngine:
                 occ, open_dir = MonsterDetector.analyze_view_occlusion(post_img)
                 need_rot = need_rot or occ
             if need_rot:
-                self.controller.rotate_camera(open_dir, duration_ms=440, stop_event=self._stop_event)
+                self._rotate_cam(open_dir, duration_ms=440)
                 if self._stop_event.is_set():
                     return False, True, dx_total, dy_total, last_unit
                 img_after = self._capture_pil_frame(sct, settings)
@@ -534,9 +723,10 @@ class FarmEngine:
         last_unit = (0.0, -1.0)
         miss_scans = 0
         stuck_count = 0
-        same_zone_chases = 0
         pre_move_frame: Image.Image | None = None
         pre_walk_frame: Image.Image | None = None
+        prev_hunt_frame: Image.Image | None = None
+        last_hunt_moved_or_rot = False
         last_move_was_chase = False
         move_count = 0
         sweep_dir = "right"
@@ -570,6 +760,10 @@ class FarmEngine:
                     base_step = max(120, min(2000, int(cfg.move_step_ms)))
                     pause_sec = max(0.0, min(60.0, cfg.move_pause_ms / 1000.0))
                     use_smart_cam = (mode == MoveMode.AUTO_MONSTER) and bool(cfg.smart_camera)
+                    avoid_lm = bool(cfg.avoid_landmarks)
+                    lm_dist = float(max(15, min(70, int(cfg.landmark_safe_distance))))
+                    if not avoid_lm:
+                        self._nogo_mem.clear()
                     scan_y_min = MonsterDetector.Y_MIN_BIRDSEYE if use_smart_cam else None
                     wall_helper.timeout_sec = max(1.0, float(cfg.wall_stuck_timeout_sec))
                     wall_helper.hold_ms = max(600, min(5000, int(cfg.wall_escape_hold_ms)))
@@ -583,13 +777,21 @@ class FarmEngine:
                         if self._stop_event.is_set():
                             break
                         if img_r is not None:
-                            omap_r = ObstacleMap.build(img_r)
+                            omap_r = ObstacleMap.build(
+                                img_r,
+                                avoid_landmarks=avoid_lm,
+                                landmark_safe_distance=lm_dist,
+                            )
+                            if avoid_lm:
+                                self._nogo_mem.update(omap_r.landmarks)
                             blocked_dirs = omap_r.blocked_indices(0.30)
+                            if avoid_lm:
+                                blocked_dirs |= self._nogo_mem.blocked_dirs(safe_distance=lm_dist)
                             if omap_r.too_close:
                                 e_idx, e_keys, eux, euy = omap_r.best_safe_direction()
                                 e_dur = (
                                     max(550, int(base_step * 1.5))
-                                    if omap_r.portal_too_close
+                                    if (omap_r.portal_too_close or omap_r.landmark_too_close)
                                     else max(400, int(base_step * 1.2))
                                 )
                                 escape_step = (e_idx, e_keys, eux, euy, e_dur, omap_r.danger_labels())
@@ -606,8 +808,18 @@ class FarmEngine:
                                 dir_idx, keys, ux, uy = omap_r.best_safe_direction()
                             self._move_status = f"Patrol {'+'.join(keys)}"
 
-                        last_dir_idx = dir_idx
-                        ok_m = self.controller.hold_movement_keys(keys, dur_ms, stop_event=self._stop_event)
+                        ok_m, keys, ux, uy, dur_ms = self._safe_move(
+                            keys,
+                            ux,
+                            uy,
+                            dur_ms,
+                            omap_r,
+                            tag="RANDOM",
+                            avoid_landmarks=avoid_lm,
+                            safe_distance=lm_dist,
+                            frame=img_r,
+                        )
+                        last_dir_idx = ObstacleMap.direction_index(ux, uy)
                         if self._stop_event.is_set():
                             break
                         if ok_m:
@@ -623,6 +835,277 @@ class FarmEngine:
                         continue
 
                     # ==================== AUTO MONSTER MODE ====================
+                    if cfg.hunt_mode != "legacy":
+                        # Smart Hunt ("Approach -> Engage -> Kill -> Next") state machine
+                        self._hunt.update_params(
+                            engage_radius=cfg.engage_radius,
+                            engage_max_sec=cfg.engage_max_sec,
+                            loot_pause_ms=cfg.loot_pause_ms,
+                            base_step_ms=base_step,
+                            smart_camera=use_smart_cam,
+                            aim_cursor_at_target=cfg.aim_cursor_at_target,
+                            click_at_cursor=(cfg.hit_mode == HitMode.CLICK_AT_CURSOR),
+                        )
+
+                        t0 = time.monotonic()
+                        img, scan_rect = self._capture_pil_with_rect(sct, settings)
+                        if self._stop_event.is_set():
+                            break
+                        if img is None:
+                            interruptible_sleep(0.4, self._stop_event)
+                            continue
+
+                        in_combat_hold = self._hunt.state in ("ENGAGE", "CONFIRM_KILL", "LOOT_PAUSE")
+
+                        # 1. Wall-stuck safety (only active outside stationary ENGAGE/CONFIRM/LOOT)
+                        if in_combat_hold:
+                            wall_helper.mark_camera_free(post_img=img, now=t0)
+                            pre_walk_frame = None
+                        else:
+                            if pre_walk_frame is not None:
+                                walk_ratio = MonsterDetector.view_change_ratio(
+                                    pre_walk_frame, img, y_min_ratio=scan_y_min
+                                )
+                                wall_helper.record_walk_result(moved=(walk_ratio >= 0.045), now=t0)
+                                pre_walk_frame = None
+                            c1 = wall_helper.observe_frame(img, now=t0, y_min_ratio=scan_y_min)
+                            occ_now, _ = MonsterDetector.analyze_view_occlusion(img)
+                            wall_helper.observe_occlusion(occ_now, now=t0)
+                            wall_reason = wall_helper.check_trigger(now=t0, current_view_change=c1)
+                            if wall_reason is None and self._hunt.need_wall_stuck_check:
+                                wall_reason = "approach stalled 4 pulses"
+                                self._hunt.need_wall_stuck_check = False
+                            if wall_reason is not None:
+                                esc_omap = ObstacleMap.build(
+                                    img,
+                                    avoid_landmarks=avoid_lm,
+                                    landmark_safe_distance=lm_dist,
+                                )
+                                if avoid_lm:
+                                    self._nogo_mem.update(esc_omap.landmarks)
+                                ok_esc, did_escape, edx, edy, e_unit = self._execute_wall_escape(
+                                    sct=sct,
+                                    settings=settings,
+                                    wall_helper=wall_helper,
+                                    reason=wall_reason,
+                                    pre_img=img,
+                                    omap=esc_omap,
+                                    use_smart_cam=use_smart_cam,
+                                    scan_y_min=scan_y_min,
+                                    avoid_landmarks=avoid_lm,
+                                    landmark_safe_distance=lm_dist,
+                                )
+                                if not ok_esc or self._stop_event.is_set():
+                                    break
+                                if did_escape:
+                                    est_x += edx
+                                    est_y += edy
+                                    last_unit = e_unit
+                                self._hunt.tracker.unlock()
+                                self._hunt.state = "SEARCH"
+                                self._hunt.miss_scans = 0
+                                prev_hunt_frame = None
+                                pre_walk_frame = None
+                                last_hunt_moved_or_rot = True
+                                continue
+
+                        # 2. Build obstacle map + proactive no-go retreat
+                        omap = ObstacleMap.build(
+                            img,
+                            avoid_landmarks=avoid_lm,
+                            landmark_safe_distance=lm_dist,
+                        )
+                        if avoid_lm:
+                            self._nogo_mem.update(omap.landmarks)
+
+                        # While ENGAGE/CONFIRM_KILL, only retreat for real no-go (portal/landmark),
+                        # never generic obstacle scores (monster pixels can raise sector scores).
+                        real_nogo_close = omap.portal_too_close or omap.landmark_too_close
+                        need_retreat = real_nogo_close if in_combat_hold else omap.too_close
+                        if need_retreat:
+                            locked_clear = False
+                            if (
+                                not real_nogo_close
+                                and self._hunt.tracker.locked is not None
+                            ):
+                                lt = self._hunt.tracker.locked
+                                t_sec = ObstacleMap.direction_index(lt.dx_norm, lt.dy_norm)
+                                locked_clear = (
+                                    omap.scores[t_sec] < ObstacleMap.BLOCK_THRESHOLD
+                                    and not omap.moves_toward_nogo(lt.dx_norm, lt.dy_norm)
+                                )
+                            if not locked_clear:
+                                _, s_keys, sux, suy = omap.best_safe_direction()
+                                s_dur = (
+                                    max(550, int(base_step * 1.5))
+                                    if real_nogo_close
+                                    else max(420, int(base_step * 1.25))
+                                )
+                                lbl = omap.danger_labels()
+                                self._move_status = f"Avoiding {lbl}"
+                                self._log(f"[AUTO MONSTER] Avoiding {lbl} — moving {'+'.join(s_keys)} ({s_dur}ms).")
+                                ok_s, s_keys, sux, suy, s_dur = self._safe_move(
+                                    s_keys,
+                                    sux,
+                                    suy,
+                                    s_dur,
+                                    omap,
+                                    tag="hunt",
+                                    avoid_landmarks=avoid_lm,
+                                    safe_distance=lm_dist,
+                                    frame=img,
+                                )
+                                if self._stop_event.is_set():
+                                    break
+                                if ok_s:
+                                    est_x += sux * s_dur
+                                    est_y += suy * s_dur
+                                    self._hunt.notify_move(sux, suy, s_dur, redirected=False)
+                                did_rot = False
+                                if use_smart_cam and omap.landmark_too_close and omap.landmark is not None:
+                                    rot_dir = "left" if omap.landmark.ux >= 0 else "right"
+                                    self._rotate_cam(rot_dir, duration_ms=460)
+                                    did_rot = True
+                                elif use_smart_cam and omap.portal_too_close and omap.portal is not None:
+                                    rot_dir = "left" if omap.portal.ux >= 0 else "right"
+                                    self._rotate_cam(rot_dir, duration_ms=460)
+                                    did_rot = True
+                                elif use_smart_cam and omap.scores[0] >= ObstacleMap.TOO_CLOSE_THRESHOLD:
+                                    rot_dir = (
+                                        "left"
+                                        if omap.scores[1] + omap.scores[2] >= omap.scores[6] + omap.scores[7]
+                                        else "right"
+                                    )
+                                    self._rotate_cam(rot_dir, duration_ms=400)
+                                    did_rot = True
+                                if real_nogo_close:
+                                    self._hunt.tracker.unlock()
+                                    self._hunt.state = "SEARCH"
+                                prev_hunt_frame = img
+                                pre_walk_frame = img if (ok_s and not did_rot) else None
+                                last_hunt_moved_or_rot = True
+                                if not interruptible_sleep(0.18, self._stop_event):
+                                    break
+                                continue
+
+                        # 3. Perception + HuntStateMachine step
+                        cam_moved = False
+                        if prev_hunt_frame is not None:
+                            cam_moved = (
+                                MonsterDetector.view_change_ratio(
+                                    prev_hunt_frame, img, y_min_ratio=scan_y_min
+                                )
+                                > MonsterDetector.MAX_GLOBAL_CHANGE
+                            )
+
+                        use_motion = (not in_combat_hold) and (prev_hunt_frame is not None) and (not last_hunt_moved_or_rot)
+                        cands = MonsterAppearanceDetector.detect(
+                            img,
+                            prev_img=prev_hunt_frame if use_motion else None,
+                            omap=omap,
+                            y_min_ratio=scan_y_min,
+                            include_motion=use_motion,
+                        )
+
+                        prev_state = self._hunt.state
+                        now_step = time.monotonic()
+                        extra_blk = (
+                            self._nogo_mem.blocked_dirs(safe_distance=lm_dist)
+                            if avoid_lm
+                            else frozenset()
+                        )
+                        actions = self._hunt.step(
+                            img,
+                            prev_hunt_frame,
+                            cands,
+                            omap,
+                            cam_moved,
+                            now_step,
+                            extra_blocked=extra_blk,
+                        )
+                        self._move_status = self._hunt.last_status_text
+
+                        if self._hunt.state != prev_state:
+                            self._maybe_save_hunt_debug(img)
+
+                        if self._hunt.last_kill_event is not None:
+                            kev = self._hunt.last_kill_event
+                            cues_txt = "+".join(kev.cues) if kev.cues else "confirmed"
+                            self._log(
+                                f"[AUTO MONSTER] Kill #{self._hunt.kills} in {kev.ttk:.1f}s ({cues_txt})"
+                            )
+                        if self._hunt.last_blacklist_reason:
+                            self._log(
+                                f"[AUTO MONSTER] Blacklisted target ({self._hunt.last_blacklist_reason})"
+                            )
+
+                        # 4. Execute emitted actions
+                        did_move_or_rot = False
+                        for act in actions:
+                            if self._stop_event.is_set():
+                                break
+                            if act.kind == "move" and act.keys and act.ms > 0:
+                                ok_m, skeys, sux, suy, sdur = self._safe_move(
+                                    act.keys,
+                                    act.ux,
+                                    act.uy,
+                                    act.ms,
+                                    omap,
+                                    tag="hunt",
+                                    avoid_landmarks=avoid_lm,
+                                    safe_distance=lm_dist,
+                                    frame=img,
+                                )
+                                if self._stop_event.is_set():
+                                    break
+                                if ok_m:
+                                    redirected = skeys != act.keys
+                                    self._hunt.notify_move(sux, suy, sdur, redirected=redirected)
+                                    est_x += sux * sdur
+                                    est_y += suy * sdur
+                                    last_unit = (sux, suy)
+                                    move_count += 1
+                                    pre_walk_frame = img
+                                    did_move_or_rot = True
+                                    if act.reason in ("approach", "detour") and (now_step - self._last_approach_log) >= 2.0:
+                                        self._last_approach_log = now_step
+                                        self._log(
+                                            f"[AUTO MONSTER] {self._hunt.last_status_text} -> {'+'.join(skeys)} ({sdur}ms)"
+                                        )
+                            elif act.kind == "hold":
+                                self.controller.release_movement_keys()
+                            elif act.kind == "rotate" and act.dir:
+                                if self._rotate_cam(act.dir, duration_ms=max(120, act.ms)):
+                                    did_move_or_rot = True
+                                    pre_walk_frame = None
+                            elif act.kind == "zoom":
+                                self.controller.zoom_camera(
+                                    act.dir or "out",
+                                    duration_ms=max(120, act.ms),
+                                    stop_event=self._stop_event,
+                                )
+                                did_move_or_rot = True
+                                pre_walk_frame = None
+                            elif act.kind == "aim":
+                                if (not settings.only_when_roblox_focused or is_roblox_focused()) and scan_rect is not None:
+                                    self.controller.move_cursor(scan_rect.x + act.x, scan_rect.y + act.y)
+
+                        prev_hunt_frame = img
+                        last_hunt_moved_or_rot = did_move_or_rot
+
+                        # Cadence: ~150ms fast polling during ENGAGE/CONFIRM/LOOT; snappy closed-loop during APPROACH
+                        elapsed_tick = time.monotonic() - t0
+                        if self._hunt.state in ("ENGAGE", "CONFIRM_KILL", "LOOT_PAUSE"):
+                            sleep_s = max(0.03, 0.15 - elapsed_tick)
+                        elif self._hunt.state == "APPROACH":
+                            sleep_s = 0.06 if did_move_or_rot else max(0.05, 0.14 - elapsed_tick)
+                        else:
+                            sleep_s = max(0.12, min(0.35, pause_sec * 0.5)) if did_move_or_rot else max(0.10, 0.18 - elapsed_tick)
+                        if not interruptible_sleep(sleep_s, self._stop_event):
+                            break
+                        continue
+
+                    # ==================== LEGACY AUTO MONSTER MODE ====================
                     t0 = time.monotonic()
                     img1 = self._capture_pil_frame(sct, settings)
                     if self._stop_event.is_set():
@@ -651,7 +1134,13 @@ class FarmEngine:
 
                     if stuck_count >= 1:
                         stuck_count = 0
-                        omap_s = ObstacleMap.build(img1)
+                        omap_s = ObstacleMap.build(
+                            img1,
+                            avoid_landmarks=avoid_lm,
+                            landmark_safe_distance=lm_dist,
+                        )
+                        if avoid_lm:
+                            self._nogo_mem.update(omap_s.landmarks)
                         wall_reason = wall_helper.check_trigger(now=t0, current_view_change=c1)
                         if wall_reason is not None:
                             ok_esc, did_escape, edx, edy, e_unit = self._execute_wall_escape(
@@ -663,6 +1152,8 @@ class FarmEngine:
                                 omap=omap_s,
                                 use_smart_cam=use_smart_cam,
                                 scan_y_min=scan_y_min,
+                                avoid_landmarks=avoid_lm,
+                                landmark_safe_distance=lm_dist,
                             )
                             if not ok_esc or self._stop_event.is_set():
                                 break
@@ -671,13 +1162,12 @@ class FarmEngine:
                                 est_y += edy
                                 last_unit = e_unit
                             miss_scans = 0
-                            same_zone_chases = 0
                             pre_move_frame = None
                             pre_walk_frame = None
                             last_move_was_chase = False
                             continue
 
-                        if omap_s.max_score >= 0.20 or omap_s.portals:
+                        if omap_s.max_score >= 0.20 or omap_s.portals or omap_s.landmarks:
                             _, e_keys, eux, euy = omap_s.best_safe_direction()
                         else:
                             px, py = last_unit
@@ -690,7 +1180,17 @@ class FarmEngine:
                         self._log(
                             f"[AUTO MONSTER] Blocked ({omap_s.danger_labels()}) — steering {'+'.join(e_keys)} ({e_dur}ms)."
                         )
-                        ok_e = self.controller.hold_movement_keys(e_keys, e_dur, stop_event=self._stop_event)
+                        ok_e, e_keys, eux, euy, e_dur = self._safe_move(
+                            e_keys,
+                            eux,
+                            euy,
+                            e_dur,
+                            omap_s,
+                            tag="AUTO MONSTER",
+                            avoid_landmarks=avoid_lm,
+                            safe_distance=lm_dist,
+                            frame=img1,
+                        )
                         if self._stop_event.is_set():
                             break
                         if ok_e:
@@ -698,7 +1198,7 @@ class FarmEngine:
                             est_y += euy * e_dur
                         if use_smart_cam:
                             _, open_dir = MonsterDetector.analyze_view_occlusion(img1)
-                            self.controller.rotate_camera(open_dir, duration_ms=360, stop_event=self._stop_event)
+                            self._rotate_cam(open_dir, duration_ms=360)
                             if self._stop_event.is_set():
                                 break
                         elif ok_e:
@@ -720,8 +1220,14 @@ class FarmEngine:
                         continue
 
                     target, cam_moved, _, close_hazard, omap = MonsterDetector.scan_frame(
-                        img1, img2, y_min_ratio=scan_y_min
+                        img1,
+                        img2,
+                        y_min_ratio=scan_y_min,
+                        avoid_landmarks=avoid_lm,
+                        landmark_safe_distance=lm_dist,
                     )
+                    if avoid_lm and omap is not None:
+                        self._nogo_mem.update(omap.landmarks)
 
                     now_scan = time.monotonic()
                     wall_helper.observe_camera_settled(not cam_moved, now=now_scan)
@@ -735,15 +1241,28 @@ class FarmEngine:
                         current_view_change=c1 if cam_moved else None,
                     )
                     if wall_reason is not None:
+                        esc_omap = (
+                            omap
+                            if omap is not None
+                            else ObstacleMap.build(
+                                img2,
+                                avoid_landmarks=avoid_lm,
+                                landmark_safe_distance=lm_dist,
+                            )
+                        )
+                        if avoid_lm and omap is None:
+                            self._nogo_mem.update(esc_omap.landmarks)
                         ok_esc, did_escape, edx, edy, e_unit = self._execute_wall_escape(
                             sct=sct,
                             settings=settings,
                             wall_helper=wall_helper,
                             reason=wall_reason,
                             pre_img=img2,
-                            omap=omap if omap is not None else ObstacleMap.build(img2),
+                            omap=esc_omap,
                             use_smart_cam=use_smart_cam,
                             scan_y_min=scan_y_min,
+                            avoid_landmarks=avoid_lm,
+                            landmark_safe_distance=lm_dist,
                         )
                         if not ok_esc or self._stop_event.is_set():
                             break
@@ -753,7 +1272,6 @@ class FarmEngine:
                             last_unit = e_unit
                         miss_scans = 0
                         stuck_count = 0
-                        same_zone_chases = 0
                         pre_move_frame = None
                         pre_walk_frame = None
                         last_move_was_chase = False
@@ -764,7 +1282,7 @@ class FarmEngine:
                             break
                         continue
 
-                    # Proactive boundary / portal retreat
+                    # Proactive boundary / portal / no-go landmark retreat
                     if omap is not None and omap.too_close:
                         target_is_clear = False
                         if target is not None:
@@ -777,22 +1295,36 @@ class FarmEngine:
                             _, s_keys, sux, suy = omap.best_safe_direction()
                             s_dur = (
                                 max(550, int(base_step * 1.5))
-                                if omap.portal_too_close
+                                if (omap.portal_too_close or omap.landmark_too_close)
                                 else max(420, int(base_step * 1.25))
                             )
-                            lbl = "portal" if omap.portal_too_close else omap.danger_labels()
+                            lbl = omap.danger_labels()
                             self._move_status = f"Avoiding {lbl}"
                             self._log(f"[AUTO MONSTER] Avoiding {lbl} — moving {'+'.join(s_keys)} ({s_dur}ms).")
-                            ok_s = self.controller.hold_movement_keys(s_keys, s_dur, stop_event=self._stop_event)
+                            ok_s, s_keys, sux, suy, s_dur = self._safe_move(
+                                s_keys,
+                                sux,
+                                suy,
+                                s_dur,
+                                omap,
+                                tag="AUTO MONSTER",
+                                avoid_landmarks=avoid_lm,
+                                safe_distance=lm_dist,
+                                frame=img2,
+                            )
                             if self._stop_event.is_set():
                                 break
                             if ok_s:
                                 est_x += sux * s_dur
                                 est_y += suy * s_dur
                             did_rot = False
-                            if use_smart_cam and omap.portal_too_close and omap.portal is not None:
+                            if use_smart_cam and omap.landmark_too_close and omap.landmark is not None:
+                                rot_dir = "left" if omap.landmark.ux >= 0 else "right"
+                                self._rotate_cam(rot_dir, duration_ms=460)
+                                did_rot = True
+                            elif use_smart_cam and omap.portal_too_close and omap.portal is not None:
                                 rot_dir = "left" if omap.portal.ux >= 0 else "right"
-                                self.controller.rotate_camera(rot_dir, duration_ms=460, stop_event=self._stop_event)
+                                self._rotate_cam(rot_dir, duration_ms=460)
                                 did_rot = True
                             elif use_smart_cam and omap.scores[0] >= ObstacleMap.TOO_CLOSE_THRESHOLD:
                                 rot_dir = (
@@ -800,7 +1332,7 @@ class FarmEngine:
                                     if omap.scores[1] + omap.scores[2] >= omap.scores[6] + omap.scores[7]
                                     else "right"
                                 )
-                                self.controller.rotate_camera(rot_dir, duration_ms=400, stop_event=self._stop_event)
+                                self._rotate_cam(rot_dir, duration_ms=400)
                                 did_rot = True
                             last_move_was_chase = False
                             pre_move_frame = None
@@ -821,46 +1353,23 @@ class FarmEngine:
                         dx_n, dy_n, dist_n, _cnt, (tx, ty) = target
                         keys, ux, uy = vector_to_wasd(dx_n, dy_n)
 
-                        same_dir = (ux * last_unit[0] + uy * last_unit[1]) > 0.70
-                        if last_move_was_chase and same_dir and dist_n < 0.26:
-                            same_zone_chases += 1
-                        else:
-                            same_zone_chases = 0
-
-                        if same_zone_chases >= 3:
-                            same_zone_chases = 0
-                            last_move_was_chase = False
-                            pre_move_frame = None
-                            pre_walk_frame = None
-                            a_keys, aux, auy = vector_to_wasd(-ux - 0.45 * uy, -uy + 0.45 * ux)
-                            if omap is not None and omap.moves_toward_portal(aux, auy):
-                                _, a_keys, aux, auy = omap.best_safe_direction()
-                            a_dur = max(450, int(base_step * 1.3))
-                            self._move_status = f"Back away {'+'.join(a_keys)}"
-                            self._log(
-                                f"[AUTO MONSTER] Skipping stationary target — backing away {'+'.join(a_keys)} ({a_dur}ms)."
-                            )
-                            ok_a = self.controller.hold_movement_keys(a_keys, a_dur, stop_event=self._stop_event)
-                            if self._stop_event.is_set():
-                                break
-                            if ok_a:
-                                est_x += aux * a_dur
-                                est_y += auy * a_dur
-                            if use_smart_cam:
-                                self.controller.rotate_camera(sweep_dir, duration_ms=420, stop_event=self._stop_event)
-                            elif ok_a:
-                                pre_walk_frame = img2
-                            if not interruptible_sleep(0.25, self._stop_event):
-                                break
-                            continue
-
                         dur_ms = int(round(dist_n * base_step * 2.6))
                         dur_ms = max(140, min(int(base_step * 1.45), dur_ms))
                         pre_move_frame = img2
-                        last_unit = (ux, uy)
                         last_move_was_chase = True
                         self._move_status = f"Chasing ({'+'.join(keys)})"
-                        ok_m = self.controller.hold_movement_keys(keys, dur_ms, stop_event=self._stop_event)
+                        ok_m, keys, ux, uy, dur_ms = self._safe_move(
+                            keys,
+                            ux,
+                            uy,
+                            dur_ms,
+                            omap,
+                            tag="AUTO MONSTER",
+                            avoid_landmarks=avoid_lm,
+                            safe_distance=lm_dist,
+                            frame=img2,
+                        )
+                        last_unit = (ux, uy)
                         if self._stop_event.is_set():
                             break
                         if ok_m:
@@ -878,7 +1387,6 @@ class FarmEngine:
                         if not interruptible_sleep(max(0.18, pause_sec * 0.5), self._stop_event):
                             break
                     else:
-                        same_zone_chases = 0
                         miss_scans += 1
                         last_move_was_chase = False
                         pre_move_frame = None
@@ -893,7 +1401,17 @@ class FarmEngine:
                             self._log(
                                 f"[AUTO MONSTER] Avoiding {h_reason} — moving {'+'.join(away_keys)} ({a_dur}ms)."
                             )
-                            ok_a = self.controller.hold_movement_keys(away_keys, a_dur, stop_event=self._stop_event)
+                            ok_a, away_keys, aux, auy, a_dur = self._safe_move(
+                                away_keys,
+                                aux,
+                                auy,
+                                a_dur,
+                                omap,
+                                tag="AUTO MONSTER",
+                                avoid_landmarks=avoid_lm,
+                                safe_distance=lm_dist,
+                                frame=img2,
+                            )
                             if self._stop_event.is_set():
                                 break
                             if ok_a:
@@ -901,7 +1419,7 @@ class FarmEngine:
                                 est_y += auy * a_dur
                             if use_smart_cam:
                                 rot_dir = "left" if hx >= 0 else "right"
-                                self.controller.rotate_camera(rot_dir, duration_ms=380, stop_event=self._stop_event)
+                                self._rotate_cam(rot_dir, duration_ms=380)
                             miss_scans = 0
                             if not interruptible_sleep(0.25, self._stop_event):
                                 break
@@ -913,7 +1431,7 @@ class FarmEngine:
                                 sweep_dir = open_dir
                                 self._move_status = f"Smart Cam ({open_dir})"
                                 self._log(f"[AUTO MONSTER] View blocked — rotating {open_dir} + zoom out.")
-                                self.controller.rotate_camera(open_dir, duration_ms=400, stop_event=self._stop_event)
+                                self._rotate_cam(open_dir, duration_ms=400)
                                 if self._stop_event.is_set():
                                     break
                                 self.controller.zoom_camera("out", duration_ms=220, stop_event=self._stop_event)
@@ -923,13 +1441,13 @@ class FarmEngine:
                             if miss_scans == 1:
                                 sweep_dir = open_dir
                                 self._move_status = f"Scanning ({sweep_dir})"
-                                self.controller.rotate_camera(sweep_dir, duration_ms=360, stop_event=self._stop_event)
+                                self._rotate_cam(sweep_dir, duration_ms=360)
                                 if not interruptible_sleep(0.22, self._stop_event):
                                     break
                                 continue
                             if miss_scans == 2:
                                 self._move_status = f"Scanning ({sweep_dir})"
-                                self.controller.rotate_camera(sweep_dir, duration_ms=360, stop_event=self._stop_event)
+                                self._rotate_cam(sweep_dir, duration_ms=360)
                                 if self._stop_event.is_set():
                                     break
                                 self.controller.zoom_camera("out", duration_ms=180, stop_event=self._stop_event)
@@ -940,15 +1458,27 @@ class FarmEngine:
                         if miss_scans >= (3 if use_smart_cam else 2):
                             miss_scans = 0
                             roam_blocked = omap.blocked_indices(0.30) if omap is not None else set()
+                            if avoid_lm:
+                                roam_blocked |= self._nogo_mem.blocked_dirs(safe_distance=lm_dist)
                             dir_idx, keys, ux, uy, dur_ms = pick_patrol_step(
                                 est_x, est_y, base_step, last_dir_idx, blocked_dirs=roam_blocked
                             )
                             if omap is not None and omap.moves_toward_portal(ux, uy):
                                 dir_idx, keys, ux, uy = omap.best_safe_direction()
-                            last_dir_idx = dir_idx
-                            last_unit = (ux, uy)
                             self._move_status = f"Roam {'+'.join(keys)}"
-                            ok_m = self.controller.hold_movement_keys(keys, dur_ms, stop_event=self._stop_event)
+                            ok_m, keys, ux, uy, dur_ms = self._safe_move(
+                                keys,
+                                ux,
+                                uy,
+                                dur_ms,
+                                omap,
+                                tag="AUTO MONSTER",
+                                avoid_landmarks=avoid_lm,
+                                safe_distance=lm_dist,
+                                frame=img2,
+                            )
+                            last_dir_idx = ObstacleMap.direction_index(ux, uy)
+                            last_unit = (ux, uy)
                             if self._stop_event.is_set():
                                 break
                             if ok_m:

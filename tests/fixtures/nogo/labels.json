@@ -1,0 +1,37 @@
+{
+  "01_brazier_stairs_front.jpg": {
+    "kind": "brazier_stairs",
+    "bbox": [33, 17, 124, 38],
+    "mask_px": [206, 92, 799, 230]
+  },
+  "02_brazier_stairs_side_close.jpg": {
+    "kind": "brazier_stairs",
+    "bbox": [19, 3, 103, 72],
+    "mask_px": [116, 0, 665, 435]
+  },
+  "03_brazier_stairs_side_far.jpg": {
+    "kind": "brazier_stairs",
+    "bbox": [22, 3, 108, 44],
+    "mask_px": [130, 0, 701, 267]
+  },
+  "04_snowflake_exchange_station.jpg": {
+    "kind": "exchange_station",
+    "bbox": [45, 4, 120, 67],
+    "mask_px": [283, 15, 774, 403]
+  },
+  "05_portal_arch_front.jpg": {
+    "kind": "portal_arch",
+    "bbox": [63, 3, 131, 52],
+    "mask_px": [370, 0, 846, 313]
+  },
+  "06_portal_arch_side_no_glow.jpg": {
+    "kind": "portal_arch",
+    "bbox": [59, 3, 98, 43],
+    "mask_px": [330, 0, 633, 257]
+  },
+  "07_portal_arch_angle.jpg": {
+    "kind": "portal_arch",
+    "bbox": [55, 8, 106, 46],
+    "mask_px": [345, 0, 755, 276]
+  }
+}

@@ -27,7 +27,7 @@
       "0"
     ],
     "switch_method": "keyboard",
-    "hit_mode": "click_at_cursor",
+    "hit_mode": "switch_only",
     "clicks_per_slot": 1,
     "equip_delay_ms": 10,
     "switch_delay_ms": 5,
@@ -37,12 +37,19 @@
     "slot1_x": 362,
     "slot0_x": 1238,
     "hotbar_y": 848,
-    "move_mode": "off",
-    "move_step_ms": 350,
-    "move_pause_ms": 400,
+    "move_mode": "auto_monster",
+    "move_step_ms": 250,
+    "move_pause_ms": 1000,
     "smart_camera": true,
     "wall_stuck_timeout_sec": 5.0,
-    "wall_escape_hold_ms": 1000
+    "wall_escape_hold_ms": 1000,
+    "avoid_landmarks": true,
+    "landmark_safe_distance": 40,
+    "engage_radius": 0.25,
+    "engage_max_sec": 15.0,
+    "loot_pause_ms": 400,
+    "aim_cursor_at_target": false,
+    "hunt_mode": "legacy"
   },
   "fishing": {
     "hold_seconds": 1.1,

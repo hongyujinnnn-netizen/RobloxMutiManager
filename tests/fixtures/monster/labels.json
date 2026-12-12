@@ -1,0 +1,129 @@
+{
+  "static_monsters_4_marked.jpg": {
+    "size": [1024, 529],
+    "player": [512, 260],
+    "monsters": [
+      {"id": "top_center", "center": [527, 82]},
+      {"id": "mid_right", "center": [662, 150]},
+      {"id": "far_right", "center": [755, 110]},
+      {"id": "left", "center": [185, 205]}
+    ],
+    "forbidden_regions": [
+      {"name": "player", "bbox": [485, 232, 540, 290]},
+      {"name": "hud_top_left", "bbox": [0, 0, 220, 60]},
+      {"name": "hud_leaderboard", "bbox": [805, 0, 1024, 130]},
+      {"name": "hud_left_buttons", "bbox": [0, 205, 140, 330]},
+      {"name": "hud_right_buttons", "bbox": [960, 180, 1024, 355]},
+      {"name": "hud_bottom_left_stats", "bbox": [0, 410, 145, 529]},
+      {"name": "hud_hotbar", "bbox": [285, 478, 740, 529]},
+      {"name": "wooden_fence", "bbox": [0, 50, 470, 185]},
+      {"name": "ice_floor_right", "bbox": [885, 220, 1024, 465]},
+      {"name": "slate_island_left", "bbox": [225, 155, 495, 270]}
+    ]
+  },
+  "frames": {
+    "t00.0_approach.jpg": {
+      "t": 0.0,
+      "state": "approach",
+      "size": [1906, 984],
+      "player": [945, 482],
+      "target_center": [773, 456],
+      "monsters": [[773, 456], [1265, 345], [1705, 710]]
+    },
+    "t00.5_kill_flash.jpg": {
+      "t": 0.5,
+      "state": "kill_flash",
+      "size": [1906, 984],
+      "player": [945, 482],
+      "kill_center": [778, 471]
+    },
+    "t01.0_post_kill_orb.jpg": {
+      "t": 1.0,
+      "state": "post_kill_orb",
+      "size": [1906, 984],
+      "player": [945, 482],
+      "orb_center": [778, 471]
+    },
+    "t02.0_search_next.jpg": {
+      "t": 2.0,
+      "state": "search_next",
+      "size": [1906, 984],
+      "player": [948, 482],
+      "target_center": [888, 325],
+      "monsters": [[888, 325], [1264, 305]]
+    },
+    "t03.0_engaged_adjacent.jpg": {
+      "t": 3.0,
+      "state": "engaged_adjacent",
+      "size": [1906, 984],
+      "player": [948, 482],
+      "target_center": [902, 389],
+      "monsters": [[902, 389], [1326, 335]]
+    },
+    "t04.5_engaged_hitting.jpg": {
+      "t": 4.5,
+      "state": "engaged_hitting",
+      "size": [1906, 984],
+      "player": [946, 487],
+      "target_center": [898, 392],
+      "monsters": [[898, 392], [1367, 343]]
+    },
+    "t06.0_kill_flash.jpg": {
+      "t": 6.0,
+      "state": "kill_flash",
+      "size": [1906, 984],
+      "player": [948, 482],
+      "kill_center": [910, 395]
+    },
+    "t06.5_post_kill_orb.jpg": {
+      "t": 6.5,
+      "state": "post_kill_orb",
+      "size": [1906, 984],
+      "player": [948, 482],
+      "orb_center": [965, 405]
+    },
+    "t07.0_search_next.jpg": {
+      "t": 7.0,
+      "state": "search_next",
+      "size": [1906, 984],
+      "player": [948, 482],
+      "target_center": [1632, 513],
+      "monsters": [[1632, 513]]
+    },
+    "t09.5_kill_flash.jpg": {
+      "t": 9.5,
+      "state": "kill_flash",
+      "size": [1906, 984],
+      "player": [948, 482],
+      "kill_center": [895, 480]
+    },
+    "t10.0_post_kill_orb.jpg": {
+      "t": 10.0,
+      "state": "post_kill_orb",
+      "size": [1906, 984],
+      "player": [948, 482],
+      "orb_center": [895, 520]
+    },
+    "t11.0_idle_no_monster.jpg": {
+      "t": 11.0,
+      "state": "idle_no_monster",
+      "size": [1906, 984],
+      "player": [948, 482],
+      "ice_floor_bbox": [540, 315, 1410, 910]
+    },
+    "t12.5_new_monster_far.jpg": {
+      "t": 12.5,
+      "state": "new_monster_far",
+      "size": [1906, 984],
+      "player": [948, 482],
+      "monsters": [[1291, 278], [1490, 915]]
+    }
+  },
+  "video": {
+    "file": "manual_kill_reference.mp4",
+    "kill_timestamps": [0.5, 6.0, 9.5],
+    "kill_tolerance_sec": 0.8,
+    "engage_window": [3.0, 5.6],
+    "idle_window": [11.0, 12.0]
+  }
+}

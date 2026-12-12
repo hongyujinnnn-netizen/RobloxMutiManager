@@ -1,342 +1,391 @@
-# Main Task: "Farm" sidebar page (Switch Hit + Fishing) powered by `./core`
+# TASK: Auto Monster — "Approach → Engage → Kill → Next" smart hunting
 
-> This file is the work plan for subagents. Each task says which files it owns, what to do,
-> and how to check it is done. Do the tasks **in order of their dependencies** (see the graph).
-> Do not change code that a task does not list as owned unless the task says so.
+> Owner: subagent. Read this whole file before writing code.
+> Scope: `core/navigation.py`, `core/engine.py`, `core/models.py`, `farm_view.py`, `tests/`.
+> Do NOT break the no-go landmark system (previous task, see `agent/tasks_done_nogo_landmarks.md`) —
+> every movement must still go through `FarmEngine._safe_move` / `_rotate_cam`.
+> Do NOT touch fishing, launcher, roblox_api.
 
 ---
 
-## 0. Context (read first: every subagent)
+## 0. What the user wants
 
-### 0.1 What already exists
-| Area | File | Notes |
+> "Move **near** the monster, **hit it until it is dead**, only **then** move to the next monster.
+> Be smart about getting close."
+
+### Reference material (already copied into the repo)
+
+| File | What it shows |
+|---|---|
+| `tests/fixtures/monster/manual_kill_reference.mp4` | 13 s, 1906×984, 30 fps. **Human playing correctly** — this is the target behaviour. 3 kills. |
+| `tests/fixtures/monster/static_monsters_4_marked.jpg` | 1024×529. 4 monsters circled in red, standing still on snow. Centers ≈ (527,82), (662,150), (755,110), (185,205). Player at ≈ (512,260). |
+| `tests/fixtures/monster/frames/*.jpg` | Key frames from the video at full res (names = timestamp + state) |
+
+### What the video shows (timeline — use for the replay test, Step 9)
+
+| t (s) | Event | Visual cues |
 |---|---|---|
-| App shell / sidebar | `ui.py` → `App._build()` (~L786–926) | Sidebar nav is made from `nav_items` + `_nav_icon_names` (~L819–863). Views are registered in `self._views[key]` and shown by `_switch_nav(key)` (~L1625). |
-| View pattern | `ui.py` → `_build_activity_view` / `_build_settings_view` (~L1405–1623) | Header row (`row=0`, padx 20) + card/scroll (`row=1`). Cards: `fg_color=theme.CARD, border_color=theme.BORDER, border_width=1, corner_radius=12`. |
-| Thread-safe UI messaging | `ui.py` → `post()`, `log()`, `_drain_queue()`, `_handle_msg()` (~L2961–3010) | Worker threads must **never** touch widgets. Use `self.post(kind, *args)` and handle the message in `_handle_msg`. |
-| Toasts | `ui.py` → `show_toast(message, kind)` (~L1680) | kinds: `ok`, `err`, `warn`, `info`. |
-| Icons | `theme.py` → `_render_vector_icon()` (~L280–455), `make_icon()` (~L458) | Nav icons are vector drawings: `nav_accounts`, `nav_friends`, ... |
-| App close | `main.py` → `on_close()` (~L179) | Only releases the mutex now. |
-| Farm engine | `core/engine.py` → `FarmEngine` | `start(switch_hit, screen_rule, settings, fishing, active_task)`, `stop(emergency)`, `update_config(...)`, `reset_stats()`, `is_running`. Callbacks `on_log(str)` and `on_status(EngineStatus)` are called **from worker threads**. |
-| Models / presets | `core/models.py` | `TaskMode.SWITCH_HIT / FISHING`, `SwitchHitConfig`, `FishingConfig`, `AppSettings`, `FarmRule`, `HIT_MODE_LABELS`, `SWITCH_METHOD_LABELS`, `MOVE_MODE_LABELS`, `MOVE_MODE_DESCRIPTIONS`, `SPEED_PRESETS_MS`, `FISHING_PRESETS`, `HOTBAR_KEYS`. |
-| Persistence | `core/storage.py` | `save_profile(name, switch_hit, screen_rule, settings, fishing, active_task)` / `load_profile(name)` → JSON in `data/profiles/` (`core/paths.py`). |
-| Fishing detector | `core/fishing.py` → `ClickFastDetector.detect(img, annotate=False)` | Returns `(found, metrics, annotated_img)`. |
-| Hotkeys | `core/hotkeys.py` → `GlobalHotkeyManager(on_toggle_start, on_quick_snip, on_emergency_stop)` | F6 start/stop, F7 snip, F8 emergency stop. Uses `pynput`. |
-| Window lookup | `core/window_manager.py` → `find_roblox_window()` | Picks the **best scored** Roblox window (the focused one wins a tie). It has no way to pick one client by PID yet. |
+| 0.0 | Player standing next to a monster (approached) | small icy golem ~1 body-width up-left of the player |
+| 0.5 | **Kill** | big white radial flash centred on the monster, purple orb appears |
+| 1.0–1.5 | Post-kill | purple orb + cyan snowflake particles; **snowflake counter pops in bottom-left (`651`)** |
+| 2.0–2.5 | Search / walk to next | camera turns, next golem visible ahead; counter `653` |
+| 3.0–5.5 | **Engaged**: player stands adjacent (monster ≈ 0.10 × frame-height above/left of player), does NOT walk away, hits continuously | monster has a **thin HP bar above its head** |
+| 6.0 | **Kill** | white flash → purple orb at 6.5 |
+| 7.0–8.0 | Walk to next (counter `655`) | red damage tint at 8.5 s (player is being hit — ignore) |
+| 9.5 | **Kill** | white flash → purple orb at 10.0, counter `656`→`657` |
+| 11–12 | Idle, no monster in reach | |
+| 12.5 | New monster appears far bottom-right | |
 
-### 0.2 Known gaps found in `./core` (must be handled)
-1. **Missing dependencies**: `core` imports `mss`, `numpy`, `cv2` (opencv), `pynput`, but `requirements.txt` only lists `requests, pywin32, customtkinter, pillow`.
-2. **`core` is not used anywhere yet**: nothing in `ui.py` / `main.py` imports it.
-3. **Multi-client problem**: this app runs many Roblox clients. `find_roblox_window()` picks one by score. Input is sent with `SendInput`, which goes to the **foreground** window. So only **one client can be farmed at a time** (the focused one). The UI must say this clearly.
-4. `core/window_manager.py` has `enable_dpi_awareness()` and `set_windows_app_id("EggFarmVision.App")`. **Do not call them**: `main.py` already sets DPI awareness.
-5. `ui.py` is ~144 KB. Put the new page in a **new module** (`farm_view.py`), not inside `ui.py`.
+**Key facts derived from the reference:**
+1. **Monsters mostly stand still.** They are pale icy-rock golems: white/light-blue with darker blue
+   shading (sampled RGB: min ≈ (30–57, 68–85, 104–141), mean ≈ (120–196, 150–217, 187–237)), on snow
+   ≈ (220, 234, 247). They have a small dark HP bar (with blue fill) floating above them.
+2. Engage distance in the video ≈ **0.08–0.12 × frame height** from the player's feet
+   (≈ 50 px on a 529-px-tall window). The player stops there and does not move until the kill.
+3. Kill takes ~2–5 s of continuous hitting.
+4. A kill is very visible: **white flash → purple orb → snowflake counter appears/changes**.
 
-### 0.3 Global rules for all subagents
-- Python 3.13, CustomTkinter. Follow the style in `ui.py` (fonts `(self.font, size, "bold")`, theme tokens from `theme.py`, `corner_radius=8` for buttons, `12` for cards).
-- Use only theme tokens (`theme.CARD`, `theme.CARD_2`, `theme.BORDER`, `theme.TEXT`, `theme.TEXT_DIM`, `theme.BLUE`, `theme.BLUE_HOVER`, `theme.GREEN`, `theme.RED`, `theme.RED_HOVER`, `theme.CHIP_RUN_BG/FG`, `theme.HOVER`, `theme.SIDE`). No hard-coded colors except `"#FFFFFF"` on filled buttons (same as the current code).
-- The UI must work in **Light and Dark** theme.
-- No widget access from worker threads. Use `app.post(...)`.
-- Import `core.engine` **lazily** (inside a function/try). If the import fails (missing deps), the Farm page shows an error card instead of crashing the app.
-- Do not rename or remove existing nav keys (`accounts`, `friends`, `saved`, `activity`, `settings`).
+### Why the current code fails (verified by reading `core/engine.py` `_run_movement_loop` and `MonsterDetector.scan_frame`)
+
+1. **Detection is motion-only.** `scan_frame` diffs two frames 250 ms apart. Standing monsters
+   produce no diff → not detected → bot roams/sweeps the camera instead of walking to them.
+   When they *are* detected it's because of hit VFX, which is noisy and jumps around.
+2. **It actively runs away from the monster it should be killing.** The `same_zone_chases >= 3`
+   branch (~engine.py:1043, log `"Skipping stationary target — backing away"`) fires exactly when the
+   player is next to a monster that isn't moving → bot walks away mid-fight.
+3. **Open-loop chase, no stop condition.** Each chase step holds keys for `dist * base_step * 2.6` ms
+   then rescans; there is no "close enough → stop and fight" state, so it overshoots, walks through
+   the monster, or oscillates.
+4. **No kill confirmation / no target persistence.** Every loop picks "the nearest moving blob"
+   from scratch; nothing remembers *which* monster we're fighting or waits for it to die.
+5. **Hit-cursor not aimed.** Switch Hit uses `HitMode.CLICK_AT_CURSOR`; the cursor is wherever the
+   user left it, not on the monster.
 
 ---
 
-## 1. Dependency graph
+## 1. Target design
+
+A **hunt state machine** inside the Auto Monster branch of `_run_movement_loop`, backed by an
+appearance-based detector and a single-target tracker.
 
 ```mermaid
-flowchart TD
-    T1["T1 Dependencies & packaging"] --> T3
-    T2["T2 Sidebar entry + nav_farm icon"] --> T4
-    T3["T3 FarmController (core adapter)"] --> T4
-    T3b["T3b Target client by PID (window_manager)"] --> T3
-    T4["T4 Farm page shell + layout"] --> T5
-    T4 --> T6
-    T4 --> T7
-    T5["T5 Switch Hit panel"] --> T8
-    T6["T6 Fishing panel"] --> T8
-    T7["T7 Live status & stats panel"] --> T8
-    T8["T8 Persistence (profile save/load)"] --> T9
-    T9["T9 Hotkeys + app lifecycle"] --> T10
-    T10["T10 QA / manual test pass"]
+stateDiagram-v2
+    [*] --> SEARCH
+    SEARCH --> APPROACH: target acquired (tracker locked)
+    SEARCH --> SEARCH: none visible → camera sweep / roam (existing logic, safe_move)
+    APPROACH --> ENGAGE: dist <= ENGAGE_RADIUS
+    APPROACH --> SEARCH: target lost > LOST_GRACE or path blocked by no-go
+    ENGAGE --> CONFIRM_KILL: kill cue seen OR target vanished in place
+    ENGAGE --> APPROACH: target drifted > ENGAGE_RADIUS * 1.6
+    ENGAGE --> SEARCH: ENGAGE_MAX_SEC timeout → blacklist target
+    CONFIRM_KILL --> LOOT_PAUSE: confirmed
+    CONFIRM_KILL --> ENGAGE: false alarm (target still there)
+    LOOT_PAUSE --> SEARCH: after LOOT_PAUSE_MS, pick next nearest from current frame
 ```
 
-Can run in parallel: **T1, T2, T3b** (start together). Then **T3**. Then **T4**. Then **T5, T6, T7** in parallel (they own different files/sections). Then T8 → T9 → T10.
+New pieces (all pure / unit-testable except the engine glue):
+- `MonsterAppearanceDetector` (navigation.py) — finds **standing** monsters by colour + texture + HP bar.
+- `TargetTracker` (navigation.py) — locks one target, associates detections frame-to-frame, holds a blacklist.
+- `KillConfirmer` (navigation.py) — decides "dead" from flash / orb / counter / disappearance.
+- `HuntStateMachine` (new file `core/hunt.py`) — pure decision logic: given `(frame, detections, omap, now)` returns an **action** (`Move(keys, ms)`, `Hold`, `Rotate(dir, ms)`, `Aim(x, y)`). The engine executes actions. This makes it replayable on the video offline.
 
 ---
 
-## 2. UI design: Farm page
+## 2. Step-by-step implementation flow
 
-### 2.1 Sidebar
-New order (Farm goes right **under "Accounts"**):
-```
-[icon] Accounts        12
-[icon] Farm             ●   <- small green dot when the engine is running, hidden when idle
-[icon] Join friends     3
-[icon] Saved servers    5
-[icon] Activity
-[icon] Settings
-```
-- key: `"farm"`, label: `"Farm"`, icon: `"nav_farm"` (new vector icon: a sprout/leaf, same stroke style as `nav_saved`).
-- No number badge. Use a status dot label (`●`, `theme.GREEN`) placed like the badge (`relx=0.92, rely=0.5, anchor="e"`). It shows only while running.
+### Step 1 — Fixtures, labels, and test skeleton FIRST
 
-### 2.2 Page wireframe (content area ~ 900×600 at min size 940×640)
-```
-┌──────────────────────────────────────────────────────────────────────────────┐
-│ Farm                                              (● Idle)  [▶ Start  F6]    │  header row
-│ Auto Switch Hit & Fishing for the focused Roblox client                      │
-├──────────────────────────────────────────────────────────────────────────────┤
-│ [  Switch Hit  |  Fishing  ]   (segmented button = active task)              │  task tabs
-├──────────────────────────────────────────────────────────────────────────────┤
-│ TARGET CARD                                                                  │
-│ Target client: [ Focused Roblox window ▼ ]  Window: RobloxPlayerBeta 1280×720 │
-│ [⟳ Detect]  [Focus window]   ☑ Only run when Roblox is focused               │
-│ ⓘ Input goes to the focused window. Only one client can be farmed at a time. │
-├───────────────────────────────────────────────┬──────────────────────────────┤
-│ CONFIG (scrollable, weight 3)                 │ LIVE STATUS (fixed ~280px)   │
-│  (content depends on the selected tab,        │  State:  HOLDING CAST (0.6s) │
-│   see 2.3 / 2.4)                              │  Runtime: 00:12:41           │
-│                                               │  ─────────────────────────── │
-│                                               │  Switch Hit tab:             │
-│                                               │   Active slot   [ 4 ]        │
-│                                               │   Swings        1 284        │
-│                                               │   Loops         142          │
-│                                               │   Hits / sec    4.8          │
-│                                               │   Move          Chasing (→)  │
-│                                               │  Fishing tab:                │
-│                                               │   Casts         37           │
-│                                               │   Catches       29  (78%)    │
-│                                               │  ─────────────────────────── │
-│                                               │  [Reset stats]               │
-│                                               │  Mini log (last 6 lines)     │
-│                                               │  F6 Start/Stop · F8 E-Stop   │
-└───────────────────────────────────────────────┴──────────────────────────────┘
-```
-- Header Start button: `theme.BLUE` "▶ Start" when idle; becomes `theme.RED` "■ Stop" when running.
-- Status pill: Idle = `theme.CARD_2`/`TEXT_DIM`; Running = `theme.CHIP_RUN_BG`/`CHIP_RUN_FG`; Waiting for focus = warn style (amber, use existing warn token if there is one, else `TEXT_DIM`).
-- While running: the task segmented button is **disabled** (cannot switch task mid-run). Config fields stay editable and are pushed live with `engine.update_config(...)` (the engine supports live updates).
-- Below 1040 px width, the right panel may move under the config (optional; minimum is: no clipping at 940×640).
+1. Create `tests/fixtures/monster/labels.json`:
+   - `static_monsters_4_marked.jpg`: the 4 monster centers above (pixel coords) + player `(512,260)`.
+   - For each `frames/*.jpg`: label `state` (from filename), and for `engaged_*` / `approach` frames the
+     monster center in pixels (open the image with `read_file` and measure; approximate is fine).
+   - Video kill timestamps: `[0.5, 6.0, 9.5]` (tolerance ±0.8 s).
+2. Create `tests/test_hunt.py` with (initially failing) tests:
+   - `test_detect_static_monsters` → detector finds ≥ 3 of 4 labelled monsters (center within
+     0.04 × frame-width) in `static_monsters_4_marked.jpg`, and **0 detections** on the player, the HUD,
+     the ice floor polygons, the slate paths, the wooden fence, and the red circles themselves
+     (treat pure red `r>200,g<80,b<80` as ignore — it's annotation).
+   - `test_detect_engaged_monster` → on `frames/t03.0_engaged_adjacent.jpg` detects the monster near
+     the player and reports `dist_norm <= ENGAGE_RADIUS`.
+   - `test_resolution_independent` → same results when the image is resized to 1280×720 and 1906×984.
+   - `test_kill_confirm_on_video` → replay (Step 9) yields kill events at 0.5/6.0/9.5 s ±0.8 s and
+     **no more than 1 false kill**.
+   - `test_no_backaway_while_engaged` → replay never emits a `Move` action during t ∈ [3.0, 5.6] s
+     except micro-adjust moves ≤ `MICRO_STEP_MS`.
+   - `test_existing_nogo_tests_still_pass` → just run `tests/test_nogo_landmarks.py` (all 34 must stay green).
+3. `.\.venv\Scripts\python -m pytest tests -q` after every step.
 
-### 2.3 Switch Hit tab: config cards (top → bottom)
-1. **Hotbar slots**: 10 toggle chips `1 2 3 4 5 6 7 8 9 0` (32×32, selected = `BLUE` fill + white text, unselected = `CARD_2`). Links: `Select all` · `Clear`. Under the chips: `SwitchHitConfig.loop_preview()` text (e.g. `Loop: 1 › 3 › 4 ... · Skip: 2`).
-2. **Speed**: segmented `Fast | Normal | Slow | Custom` (from `SPEED_PRESETS_MS`). Two slider+value rows: `Switch delay (ms)` 15–1000, `Equip delay (ms)` 10–500. Moving a slider → segment shows `Custom` (use `speed_tier()` / exact preset match).
-3. **Hit**: `Hit mode` dropdown (`HIT_MODE_LABELS`), `Clicks per slot` spinbox 1–10, `Click hold (ms)` 15–500, `Loop pause (ms)` 0–10000.
-4. **Switch method**: segmented `Keyboard | Click hotbar` (`SWITCH_METHOD_LABELS`). When `Click hotbar`: show `☑ Auto-detect hotbar` + three number entries `Slot 1 X`, `Slot 0 X`, `Hotbar Y` (disabled while auto-detect is on).
-5. **Auto move**: segmented `Off | Auto Monster | Random` (`MOVE_MODE_LABELS`) + one description line (`MOVE_MODE_DESCRIPTIONS`). When not Off, show: `Step (ms)` 120–2000, `Pause (ms)` 0–60000, `☑ Smart camera` (only Auto Monster), `Wall stuck timeout (s)` 1–30, `Wall escape hold (ms)` 600–5000.
-6. **Safety** (collapsible, collapsed by default, shared with Fishing): `☑ Anti-AFK`, interval (s) ≥30, key (entry, default `space`), `☑ Auto focus Roblox on start`.
+### Step 2 — `MonsterAppearanceDetector` (standing monsters)
 
-### 2.4 Fishing tab: config cards
-1. **Preset**: segmented `Fast | Balanced | Safe | Custom` (`FISHING_PRESETS`, `FishingConfig.preset_name()`). Choosing a preset fills the fields below.
-2. **Timing**: `Hold to cast (s)` 0.1–30 (step 0.1), `Wait for "Click Fast!" (s)` 1–120, `Cooldown (s)` 0–60.
-3. **Reel burst**: `Clicks per burst` 1–100, `Click interval (ms)` 15–1000, `☑ Keep clicking while bar is visible` (max 4 bursts, as the engine does).
-4. **Cast position** (relative to the Roblox client area): `X`, `Y` entries + buttons:
-   - `Use window center`: sets X/Y to center of the detected client rect.
-   - `Pick (3s)`: 3-second countdown toast, then reads the cursor position (`win32api.GetCursorPos`) and converts it to client-relative coordinates with the detected window rect.
-5. **Test detection**: button `Test "Click Fast!" now` → one screenshot of the scan target, run `ClickFastDetector.detect`, toast `Detected ✓ (metrics)` or `Not detected`. Run it in a thread; send the result back with `post`.
-6. **Safety** (same shared card as 2.3 #6).
+File: `core/navigation.py`. Pure function of one image. Work on a **320×180** numpy array
+(160×90 is too coarse: a far monster is ~15 px on a 1024-wide window → only 2 cells at 160).
 
-### 2.5 Empty / error states
-- `core` import failed → page shows one card: "Farm needs extra packages: mss, numpy, opencv-python, pynput. Run `pip install -r requirements.txt`." + the exception text (dim). Start is disabled.
-- No Roblox window found → Target card shows `No Roblox window detected` (red dim text); Start still allowed (the engine waits for focus) but shows a warn toast.
+1. **HUD + annotation mask**: reuse `HUD_MASK_RECTS` (scale ×2 for 320×180) and also mask the
+   snowflake counter / money area (bottom-left `x<0.14w, y>0.76h`) and the hotbar.
+2. **Player mask**: ellipse around the player's feet, center `(0.50w, 0.49h)`, radii `(0.035w, 0.07h)`;
+   also mask red-cape pixels (`r>150, g<90, b<90`) and their 4-px dilation.
+3. **Candidate "icy golem" pixels** (start values — tune on fixtures):
+   - blue-shaded: `b >= 100 and (b - r) >= 40 and (g - r) >= 15 and r <= 175 and (r+g+b) <= 600`
+   - must NOT be flat ice floor: compute local std of luminance in a 5×5 window (`cv2.blur` of
+     `L` and `L²`) → keep only `std >= 12` (golems are rocky/textured; ice floor & slate are flat).
+   - must NOT be bright cyan crystal: reject `b >= 235 and g >= 215 and (b - r) >= 60` blobs larger
+     than `0.004 × area` (crystals are big neon shapes).
+4. Morph close (3×3) → `cv2.connectedComponentsWithStats`. Keep blobs with
+   area between `MIN_AREA = 6e-5 × (W×H)` and `MAX_AREA = 0.012 × (W×H)` (scale-free), aspect
+   `0.4 <= w/h <= 2.5`, fill ≥ 0.25.
+5. **Context check**: in a ring 1.5× the bbox, ≥ 45 % of pixels must be snow/ice-floor
+   (`r>=170, g>=190, b>=210`) — golems stand on open floor; this rejects blue shading on rocks,
+   walls, trees and the fence.
+6. **HP-bar boost** (optional but very useful): look in a strip `[y1 - 0.6h_box, y1]` above the blob
+   for a thin horizontal run (height ≤ 3 px at 320×180, width 0.5–1.6 × blob width) of dark pixels
+   (`r+g+b <= 200`) possibly containing blue/green fill. Found → `confidence += 0.3`, store
+   `hp_fill_ratio` (filled length / bar length) for Step 4.
+7. Also merge in motion blobs from the existing `scan_frame` (moving monsters) as secondary
+   candidates (`confidence 0.4`), deduplicated by distance.
+8. Return `list[MonsterCandidate(cx, cy, bbox, area, dist_norm, dx_norm, dy_norm, confidence, hp_fill)]`
+   in **normalised coordinates** (`dx_norm = (cx - player_x)/H`, same convention as current code so
+   `vector_to_wasd` keeps working).
+9. Filter through the obstacle map exactly like today: skip candidates with
+   `omap.is_near_portal(...)`, `omap.has_closer_landmark_on_vector(...)` and `omap.is_path_blocked(...)`.
+10. Performance budget: **≤ 15 ms** per frame on 1906×984 (numpy/cv2 only, no python per-pixel loops).
 
----
+### Step 3 — `TargetTracker` (stick to ONE monster)
 
-## 3. Tasks
+1. State: `locked: MonsterCandidate | None`, `track_id`, `first_seen`, `last_seen`, `lost_frames`,
+   `hp_history: deque[(t, hp_fill)]`, `blacklist: list[(screen_bearing, dist, until_t)]`.
+2. `select(candidates, now)`:
+   - If locked: associate the candidate nearest to the predicted position within
+     `ASSOC_RADIUS = max(0.06, 0.5 × locked.dist_norm)`; keep lock (**stickiness**) unless a new
+     candidate is ≥ 40 % closer AND we are not in ENGAGE.
+   - If not locked: pick by cost
+     `cost = dist_norm × (1.25 if dy_norm < 0 else 1.0)` (walking "up-screen" is farther in world
+     space with this camera) `+ 0.15 × (1 - confidence)` `+ 0.4 if path cost via omap sector score > BLOCK_THRESHOLD`
+     and skip blacklisted bearings. Prefer the **closest reachable** one.
+3. `on_camera_rotate(dir, ms)` / `on_move(ux, uy, ms)`: shift the predicted position (reuse the
+   `YAW_DEG_PER_MS` / `CELLS_PER_MS` constants from `NoGoMemory`) so the lock survives camera turns.
+4. `lost_frames += 1` when no association; `LOST_GRACE = 3` scans before unlocking.
+5. Blacklist entries expire after `BLACKLIST_SEC = 20`.
 
-### T1: Dependencies & packaging
-**Owner files:** `requirements.txt`, `RobloxMultiManager.spec`
-**Depends on:** nothing
-**Steps**
-1. Add to `requirements.txt`: `mss>=9.0`, `numpy>=1.26`, `opencv-python>=4.9`, `pynput>=1.7`.
-2. Install them into `.venv` (`.venv\Scripts\pip install -r requirements.txt`).
-3. In the spec `hiddenimports` add: `'pynput.keyboard._win32'`, `'pynput.mouse._win32'`, `'cv2'`, `'mss.windows'`.
-4. Check: `.venv\Scripts\python -c "import core.engine, core.hotkeys; print('ok')"` prints `ok`.
-**Done when:** the import check passes and nothing else changed.
+### Step 4 — `KillConfirmer`
 
----
+Inputs: previous + current frame, locked target bbox, current tracker state. Emit `KillEvent` when
+**any strong cue** OR **two weak cues** occur within a 1.2 s window:
 
-### T2: Sidebar entry + `nav_farm` icon
-**Owner files:** `theme.py` (icon only), `ui.py` (sidebar section only, ~L819–863 and `_switch_nav`)
-**Depends on:** nothing
-**Steps**
-1. `theme.py` → `_render_vector_icon`: add `elif name == "nav_farm":` that draws a sprout (stem line from (0.50,0.86) to (0.50,0.45) + two leaf arcs, left and right) with `sw = max(2, int(w * 0.90))`, same helpers (`poly`, `_arc_points`, `_draw_round_polyline`).
-2. `ui.py` → `_nav_icon_names`: add `"farm": "nav_farm"`.
-3. `ui.py` → `nav_items`: insert `("farm", "Farm", False)` **right after** `("accounts", ...)`.
-4. Add a status dot: `self._nav_farm_dot = ctk.CTkLabel(self._nav_buttons["farm"], text="●", text_color=theme.GREEN, fg_color="transparent", font=(self.font, 12))`. Do not place it at start. Add method `set_farm_running(running: bool)` that places it at `relx=0.92, rely=0.5, anchor="e"` or calls `place_forget()`.
-5. Temporary placeholder: until T4 is done, register an empty frame `self._views["farm"]` so `_switch_nav("farm")` works.
-**Done when:** the app starts, "Farm" shows under "Accounts" with the new icon, the active/inactive colors work in both themes, and clicking it shows an empty page with no errors.
-
----
-
-### T3b: Target a client by PID (core change)
-**Owner files:** `core/window_manager.py`
-**Depends on:** nothing
-**Steps**
-1. Add module state `_TARGET_PID: int | None = None` and functions `set_target_pid(pid: int | None) -> None` and `get_target_pid() -> int | None`.
-2. In `find_roblox_window()`: if `_TARGET_PID` is set, keep only candidates whose `pid == _TARGET_PID`; if none match, return `None` (do **not** fall back to another client, that would send input to the wrong account).
-3. Add `list_roblox_windows() -> list[WindowInfo]` (same filter, no ranking), and add `pid: int = 0` to the `WindowInfo` dataclass (set it in the callback).
-4. Do not change the signatures of existing functions. `capture.py` / `engine.py` must keep working without edits.
-**Done when:** with `set_target_pid(None)` the behavior is the same as before; with a PID, only that window is returned; `python -c "import core.engine"` still works.
-
----
-
-### T3: `FarmController`, the adapter between UI and `core`
-**Owner files:** new `farm_controller.py` (project root)
-**Depends on:** T1, T3b
-**Purpose:** keep all `core` logic out of the widgets. The page only calls this class.
-**API to implement**
-```python
-class FarmController:
-    def __init__(self, post: Callable[..., None]): ...
-    # state
-    available: bool            # False if core import failed
-    import_error: str | None
-    active_task: TaskMode
-    switch_hit: SwitchHitConfig
-    fishing: FishingConfig
-    settings: AppSettings
-    screen_rule: FarmRule      # from core.storage.create_default_screen_rule(), set enabled=False (no UI for it in v1)
-    # actions
-    def start(self) -> bool
-    def stop(self, emergency: bool = False) -> None
-    def toggle(self) -> None
-    def is_running(self) -> bool
-    def push_config(self) -> None          # engine.update_config(...) if running
-    def reset_stats(self) -> None
-    def set_target_pid(self, pid: int | None) -> None
-    def detect_window(self) -> WindowInfo | None
-    def list_windows(self) -> list[WindowInfo]
-    def test_click_fast(self) -> None      # thread; result via post("farm_test", found, metrics_str)
-    def load(self, profile: str = "farm_default") -> None
-    def save(self) -> None
-    def shutdown(self) -> None             # stop engine + stop hotkeys + save
-```
-**Rules**
-1. Lazy import inside `__init__` with `try/except Exception` → set `available=False`, `import_error=str(e)`.
-2. Engine callbacks: `on_log=lambda m: post("farm_log", m)`, `on_status=lambda st: post("farm_status", st)`.
-3. **Throttle** `farm_status` to max ~8 per second (keep the latest; always send when `running` changes).
-4. `start()` returns False and posts `("toast", msg, "warn")` if the engine refuses (for example no slots selected). It also stores `started_at = time.monotonic()` for the runtime timer.
-5. Never call `enable_dpi_awareness()` / `set_windows_app_id()`.
-**Done when:** a small script can create `FarmController(print)`, call `start()` / `stop()` and see status/log tuples printed, with no Tk at all.
-
----
-
-### T4: Farm page shell + layout
-**Owner files:** new `farm_view.py`; `ui.py` (only: create the controller, build the view, handle new messages)
-**Depends on:** T2, T3
-**Steps**
-1. `farm_view.py`: `class FarmView(ctk.CTkFrame)` with `__init__(self, parent, app, controller)`. `app` gives `font`, `post`, `show_toast`, `pids`, `storage.accounts`, `status`.
-2. Build per design 2.2: header (title, subtitle, status pill, Start/Stop button), task segmented button, Target card, 2-column body: `self.config_area` (CTkScrollableFrame, weight 3) and `self.status_panel` (CTkFrame width 280, `grid_propagate(False)`).
-3. Two config containers inside `config_area`: `self.switch_hit_panel` and `self.fishing_panel` (empty frames for T5/T6). Switching the segment does `grid()` / `grid_forget()` and sets `controller.active_task`.
-4. **Target card**: dropdown values = `"Focused Roblox window"` + one item per running account: `f"{acc.label} (pid {pid})"` from `app.pids` (read under `app._pids_lock`). Choosing an item → `controller.set_target_pid(pid or None)`. `⟳ Detect` → `controller.detect_window()` → show `process  W×H` or "No Roblox window detected". `Focus window` → `core.window_manager.focus_window(hwnd)`. Checkbox → `settings.only_when_roblox_focused`. Info line from 2.2.
-5. Public methods for other tasks: `on_status(st: EngineStatus)`, `on_log(msg: str)`, `on_test_result(found, metrics)`, `refresh_targets()`, `set_running_ui(running: bool)`.
-6. `ui.py`:
-   - In `App.__init__` (before `_build`): `self.farm = FarmController(self.post)`.
-   - In `_build()`: replace the T2 placeholder with `self._views["farm"] = FarmView(self.views_container, self, self.farm)`.
-   - In `_handle_msg`: `farm_status` → `self._views["farm"].on_status(st)` + `self.set_farm_running(st.running)`; `farm_log` → `self._append_log(f"[Farm] {msg}")` + `view.on_log(msg)`; `farm_test` → `view.on_test_result(...)`.
-   - In `_switch_nav`: when `key == "farm"` → `view.refresh_targets()`.
-7. If `controller.available` is False → show the error card (2.5) only.
-**Done when:** the page matches the wireframe layout at 940×640 and 1140×740 in both themes, tabs switch, the target dropdown lists running clients, and Start/Stop works with default configs.
-
----
-
-### T5: Switch Hit config panel
-**Owner files:** `farm_view.py`: only method `_build_switch_hit_panel()` and its helpers (prefix helpers with `_sh_`)
-**Depends on:** T4
-**Steps**
-1. Build cards 1–5 from design 2.3 inside `self.switch_hit_panel`. Build the shared **Safety** card once (`_build_safety_card(parent)`) and coordinate with T6: T5 creates the helper, T6 calls it.
-2. Every widget writes into `controller.switch_hit` (or `controller.settings`), then calls `self._on_config_changed()`, which does `controller.push_config()` + schedules a debounced save (T8 hook; until T8 exists, a no-op method).
-3. Validation: clamp to the ranges in `SwitchHitConfig.from_dict`. Bad numbers in entries → revert to the last valid value on focus-out/Enter.
-4. Live: update the loop preview label when chips change; show/hide the hotbar coordinate rows and the auto-move sub-options as described.
-5. Block Start when no slot is selected: the header Start button is disabled and a dim hint shows "Select at least one hotbar slot".
-**Done when:** all fields round-trip to `controller.switch_hit.to_dict()` correctly (check by printing), presets switch to `Custom` when sliders move, and edits during a run change engine behavior (e.g. switch delay).
-
----
-
-### T6: Fishing config panel
-**Owner files:** `farm_view.py`: only method `_build_fishing_panel()` and helpers (prefix `_fi_`)
-**Depends on:** T4 (uses `_build_safety_card` from T5; if T5 is not merged yet, add a stub with the same name and tell the coordinator)
-**Steps**
-1. Build cards 1–5 from design 2.4 inside `self.fishing_panel`.
-2. Preset segment ↔ fields two-way sync using `FISHING_PRESETS` and `FishingConfig.preset_name()`; any manual edit that does not match a preset → `Custom`.
-3. `Use window center`: from `controller.detect_window().client_rect` → `cast_x = width//2`, `cast_y = height//2`. Toast if there is no window.
-4. `Pick (3s)`: `root.after` countdown (toast "Move mouse to the cast spot… 3/2/1"), then `win32api.GetCursorPos()`, subtract `client_rect.x/y`, clamp to the rect, write X/Y.
-5. `Test "Click Fast!" now` → `controller.test_click_fast()`; disable the button until `on_test_result` comes back.
-6. Same change/validation flow as T5 (`_on_config_changed`).
-**Done when:** presets fill fields correctly, X/Y pickers produce client-relative coordinates, and the test button returns a toast without freezing the UI.
-
----
-
-### T7: Live status & stats panel
-**Owner files:** `farm_view.py`: only `_build_status_panel()`, `on_status()`, `on_log()`, runtime timer
-**Depends on:** T4
-**Steps**
-1. Build the right panel per 2.2: state label (wraps, bold), runtime `HH:MM:SS` (update every 1 s with `after` only while running), a divider, then **two stat groups**: Switch Hit (active slot chip, swings, loops, hits/sec, move status) and Fishing (casts = `fishing_loops`, catches = `fishing_catches`, success % = catches/casts). Show only the group for the current tab.
-2. `[Reset stats]` → `controller.reset_stats()` and zero the labels.
-3. Mini log: a read-only `tk.Text` (Consolas 9, height 6 lines), keep the last 60 lines, auto-scroll, colors from theme (`theme.resolve(...)` as in `_build_activity_view`).
-4. Footer hint `F6 Start/Stop · F8 Emergency stop` (dim, 11px).
-5. `on_status(st)`: update labels; `set_running_ui(st.running)` → header button color/text, status pill, disable the task segment while running, start/stop the runtime timer. Map state text that starts with "Waiting for Roblox focus" → warn pill.
-6. Use the number format `f"{n:,}"`.
-**Done when:** during a run the numbers update smoothly (no flicker, UI stays responsive) and after Stop the pill returns to Idle and the timer stops.
-
----
-
-### T8: Persistence
-**Owner files:** `farm_controller.py` (`load`/`save`), `farm_view.py` (`_on_config_changed` debounce + populate widgets from config)
-**Depends on:** T5, T6, T7
-**Steps**
-1. Profile name `farm_default` via `core.storage.save_profile/load_profile` (file: `data/profiles/farm_default.json` next to the exe/app dir).
-2. On `FarmController.__init__` → `load()`. `FarmView` fills all widgets from the loaded config (method `populate_from_config()`), including the selected task tab.
-3. Debounced save: 600 ms after the last change (`after_cancel` + `after`). Also save on Stop and on `shutdown()`.
-4. Wrap save/load in try/except; on error → `post("log", "[Farm] Could not save profile: ...")`, never crash.
-5. Do **not** store farm data in `accounts.json` (`storage.py`).
-**Done when:** change settings → restart the app → all values and the selected tab are restored.
-
----
-
-### T9: Global hotkeys + app lifecycle
-**Owner files:** `farm_controller.py`, `main.py` (`on_close` only)
-**Depends on:** T8
-**Steps**
-1. In `FarmController`: when `available`, create `GlobalHotkeyManager(on_toggle_start=..., on_quick_snip=lambda: None, on_emergency_stop=...)` and `start()` it. The callbacks run in the pynput thread → **only** `post("farm_hotkey", "toggle" | "estop")`; `ui.py._handle_msg` calls `controller.toggle()` / `controller.stop(emergency=True)` on the Tk thread.
-2. Toast on hotkey actions ("Farm started (F6)", "Emergency stop (F8)", kind `warn` for the stop).
-3. `main.py` → `on_close()`: call `app.farm.shutdown()` (in try/except) **before** `mutex.release()`.
-4. Engine must also stop when the user clicks "Close all clients" in Settings (`App.close_all`): call `self.farm.stop()` there.
-5. If the targeted PID client closes (`"closing"` message in `_handle_msg` for that account's pid) → `farm.stop()` + warn toast "Target client closed. Farm stopped." + reset the target to "Focused Roblox window".
-**Done when:** F6 toggles while Roblox has focus, F8 always stops and releases keys, closing the app never leaves keys/mouse held, and no thread errors on exit.
-
----
-
-### T10: QA / manual test pass
-**Owner:** QA subagent (read-only on code; report bugs back to the coordinator with file:line)
-**Depends on:** T9
-**Checklist**
-- [ ] App starts with and without the new packages (uninstall `pynput` in a temp venv → error card, app still works).
-- [ ] Sidebar: Farm is directly under Accounts; icon/colors right in Light and Dark; green dot only while running.
-- [ ] 940×640 and 1140×740: nothing clipped; config area scrolls.
-- [ ] Switch Hit: chips, presets, hit mode, click-hotbar coords, auto-move options all show/hide and save.
-- [ ] Fishing: presets ↔ Custom, center/pick position, test detection returns without UI freeze.
-- [ ] Start with no slots → blocked with a hint. Start with no Roblox window → warn toast, state "Waiting for Roblox focus".
-- [ ] Target dropdown lists running clients; choosing a PID and focusing another client → engine waits (no input sent to the wrong client).
-- [ ] Live edit during a run (switch delay, click count) takes effect.
-- [ ] F6 / F8 hotkeys; close app during a run; "Close all clients" during a run.
-- [ ] Restart restores config + selected tab.
-- [ ] `pyinstaller RobloxMultiManager.spec` builds and the exe opens the Farm page.
-- [ ] Activity log shows `[Farm] ...` lines; no `Internal error handling` lines.
-
----
-
-## 4. Hand-off format (every subagent, at the end of a task)
-Reply to the coordinator with:
-1. Task ID + status (`done` / `blocked`).
-2. Files changed (with line ranges).
-3. How you verified it (command/manual steps + result).
-4. Any interface change other tasks must know about (method names, message kinds).
-5. Open questions / risks.
-
-## 5. Message kinds added to `App._handle_msg` (contract)
-| kind | args | sender |
+| Cue | Type | How to detect (resolution-independent) |
 |---|---|---|
-| `farm_status` | `EngineStatus` | FarmController (throttled) |
-| `farm_log` | `msg: str` | FarmController |
-| `farm_test` | `found: bool, metrics: str` | FarmController.test_click_fast |
-| `farm_hotkey` | `"toggle"` \| `"estop"` | GlobalHotkeyManager callbacks |
+| **Snowflake counter changed/appeared** | strong | ROI bottom-left `x∈[0, 0.13w], y∈[0.78h, 0.86h]` (above the `127.6T` speed line). Detect the cyan snowflake icon (`b>=200, g>=170, r<=140`, ≥ 25 px at native res) → counter visible. Diff the digit area to the right of the icon vs. the last value (binary threshold of white-with-dark-outline text, XOR ratio ≥ 0.12) → changed. **Appearance after absence also counts.** No OCR needed. Must stay correct when the leaderboard / other HUD changes. |
+| White radial flash at target | weak | in a box 3× target bbox: fraction of near-white pixels (`min(r,g,b) >= 240`) jumps by ≥ 0.25 vs. previous frame |
+| Purple orb at target | strong-ish (counts as strong if within 1.5 s after a flash) | ≥ 20 px (native) of `r∈[90,190], b>=170, g<=110, (b-g)>=80` within 2× target bbox |
+| Target vanished in place | weak | tracker lost the target for ≥ 2 consecutive scans **while the camera did not move** (use existing `cam_moved` flag) and player didn't move |
+| HP bar reached ~0 / disappeared | weak | `hp_fill <= 0.08` or HP bar no longer found where the target was |
+
+After a kill: reset the tracker lock, record `kills += 1`, `last_kill_t`, time-to-kill.
+Cooldown 0.8 s before another kill can be emitted (avoid double counting the same flash + orb + counter).
+
+### Step 5 — `HuntStateMachine` (`core/hunt.py`, pure logic)
+
+```python
+@dataclass
+class Action: kind: Literal["move","hold","rotate","aim","none"]; keys=(); ms=0; dir=""; x=0; y=0; reason=""
+
+class HuntStateMachine:
+    def step(self, frame, prev_frame, candidates, omap, cam_moved, now) -> list[Action]
+```
+
+Per state:
+- **SEARCH**
+  - If tracker selects a target → `APPROACH`.
+  - Else delegate to the *existing* miss-scan behaviour (smart-cam sweep at `miss_scans` 1/2, roam at
+    3), emitted as actions. Do not duplicate that logic — move it into a helper the machine calls.
+- **APPROACH** (closed loop, short pulses)
+  - `keys, ux, uy = vector_to_wasd(dx, dy)`.
+  - Pulse length: `ms = clamp(dist_norm × APPROACH_MS_PER_UNIT, 120, base_step)` with
+    `APPROACH_MS_PER_UNIT ≈ 2200` (tune), and **shorten to 60 %** when
+    `dist_norm < 2 × ENGAGE_RADIUS` (decelerate, avoid overshoot). Re-detect after every pulse
+    (one capture + detect, not the 250 ms two-frame motion pair — appearance needs only one frame).
+  - **Smart camera (if enabled)**: if the target is in the outer 30 % of the width, emit
+    `Rotate(toward target, 180–300 ms)` *before* moving so W is roughly toward the target; do not
+    rotate while `dist_norm < 2 × ENGAGE_RADIUS`.
+  - If the direct direction is no-go (guard redirects) twice in a row → try a 2-step detour
+    (±45° for one pulse, then re-aim); after 3 failed detours blacklist target → `SEARCH`.
+  - Progress check: if `dist_norm` didn't shrink by ≥ 10 % over 4 pulses → treat as blocked: call the
+    existing wall-stuck helper; blacklist target if still no progress.
+  - `dist_norm <= ENGAGE_RADIUS` → `ENGAGE` (emit `Hold`).
+- **ENGAGE** (the core user request)
+  - Emit `Hold` (release WASD). **No back-away, no roaming, no camera sweep.**
+  - If `aim_cursor_at_target` and hit mode is `click_at_cursor`: emit `Aim(target screen x,y)` once
+    on entry and whenever the target moves > 3 % of width (cursor move only; Switch Hit keeps clicking).
+  - Micro-adjust: if `ENGAGE_RADIUS < dist_norm <= 1.6 × ENGAGE_RADIUS` → one `Move` of
+    `MICRO_STEP_MS = 120` toward it, max once per 0.8 s. If `> 1.6×` → back to `APPROACH`.
+  - Track HP: if `hp_fill` hasn't decreased in `NO_DAMAGE_SEC = 4` (and HP bar is visible) → try one
+    micro step toward + re-aim; if still no damage after another 2 s → blacklist → `SEARCH`.
+  - Hard timeout `ENGAGE_MAX_SEC` (default 10) → blacklist → `SEARCH`.
+  - Kill cue (Step 4) → `CONFIRM_KILL`.
+  - If the player is taking damage (red screen tint: mean `r - b >= 25` over the frame border) — do
+    nothing special, keep fighting (the video shows this is normal).
+- **CONFIRM_KILL**: wait up to 0.5 s for a second cue or for the target to stay gone; if the target is
+  clearly still there (same position, HP bar present) → back to `ENGAGE`; else emit kill → `LOOT_PAUSE`.
+- **LOOT_PAUSE**: `Hold` for `LOOT_PAUSE_MS` (default 350) so the orb/drop is collected, then
+  immediately run detection on the latest frame and select the next nearest target (**no camera
+  sweep if one is already visible**) → `APPROACH` or `SEARCH`.
+
+### Step 6 — Engine integration (`core/engine.py`)
+
+1. In `_run_movement_loop`'s Auto Monster branch, replace the chase / same-zone / back-away block
+   (currently ~lines 1030–1110) with:
+   `actions = self._hunt.step(...)` → execute each action:
+   - `move` → `self._safe_move(keys, ux, uy, ms, omap, tag="hunt")` (keep the no-go guard!),
+   - `hold` → `self.controller.release_movement_keys()`,
+   - `rotate` → `self._rotate_cam(dir, ms)` and notify tracker + NoGoMemory,
+   - `aim` → new `self.controller.move_cursor(x, y)` in `core/input_controller.py` (screen coords =
+     scan rect origin + frame coords). Only when Roblox is focused; never click from here.
+2. **Delete** the `same_zone_chases` back-away logic entirely (root cause #2).
+3. Keep, in this priority order, the existing safety branches *before* the hunt step:
+   wall-stuck escape → proactive no-go retreat (`omap.too_close`) → hunt step. But: while in
+   `ENGAGE`, proactive retreat should only fire for `portal_too_close` / `landmark_too_close`
+   (real no-go), **not** for generic obstacle scores (the monster's own blue pixels can raise sector scores).
+4. During `ENGAGE` the loop cadence should be fast: capture every ~150 ms, no 250 ms motion pair.
+   In other states keep the motion pair only if needed for the secondary motion candidates.
+5. Status text (`self._move_status`): `Searching`, `Approach (0.21)`, `Engage #12 (2.3s)`,
+   `Kill ✓ (3.1s)`, `Loot`. Log kills: `[AUTO MONSTER] Kill #12 in 3.1s (counter+orb)`; log
+   blacklist reasons. Rate-limit approach logs to 1 per 2 s.
+6. Expose `kills`, `avg_ttk` in `EngineStatus` and show them in the UI stats line if one exists.
+
+### Step 7 — Config + UI
+
+`core/models.py` `SwitchHitConfig` (pattern: `smart_camera`, `avoid_landmarks`; defaults so old profiles load):
+- `engage_radius: float = 0.11` (clamp 0.05–0.25, normalised by frame height)
+- `engage_max_sec: float = 10.0` (clamp 3–30)
+- `loot_pause_ms: int = 350` (clamp 0–2000)
+- `aim_cursor_at_target: bool = True`
+- `hunt_mode: str = "engage"` (`"engage"` = new state machine, `"legacy"` = old chase loop kept as fallback)
+
+`farm_view.py` (Auto Monster section, next to Smart camera / Avoid landmarks): entries
+**"Engage distance"**, **"Max fight time (s)"**, **"Loot pause (ms)"**, checkbox **"Aim cursor at
+monster"**, and a combo **"Hunt mode: Engage / Legacy"**. Add the keys to
+`data/profiles/farm_default.json`.
+
+### Step 8 — Debug tooling
+
+1. `HuntStateMachine.render_debug(frame)`: draw candidates (yellow), locked target (green box + id),
+   engage radius circle around the player, current state + timer, HP fill, kill cues fired.
+2. `RMM_HUNT_DEBUG=1` → save an overlay every state change to `data/debug/hunt_<t>_<state>.png`
+   (max 2/s, keep last 100).
+3. `tests/replay_video.py <mp4> [--out tests/out/hunt]` → runs detector + tracker + kill confirmer +
+   state machine on every 3rd frame with a **fake controller** that just records actions, prints a
+   timeline (`t, state, target, action, kill`) and writes overlays. The fake controller must update
+   nothing in the video (the video is pre-recorded), so the replay checks **perception + decisions**,
+   not movement physics.
+
+### Step 9 — Replay validation on the reference video
+
+Run `tests/replay_video.py tests/fixtures/monster/manual_kill_reference.mp4` and check:
+- Kills detected at ≈ 0.5, 6.0, 9.5 s (±0.8 s), ≤ 1 false kill.
+- During 3.0–5.6 s state is `ENGAGE` and no back-away / roam action is emitted.
+- At 2.0–2.5 s and 7.0–8.0 s the state is `APPROACH`/`SEARCH` toward the next golem.
+- 11–12 s: `SEARCH` (no phantom target on the ice floor).
+Paste the printed timeline (shortened) into "## Result".
+
+### Step 10 — Verification checklist (all required)
+
+- [x] `.\.venv\Scripts\python -m pytest tests -q` all green (new hunt tests + the 34 no-go tests).
+- [x] `py_compile` for `core/*.py`, `farm_view.py`, `main.py`.
+- [x] Detector ≤ 15 ms/frame at 1906×984; full hunt step ≤ 30 ms.
+- [x] Overlays for `static_monsters_4_marked.jpg` and all `frames/*.jpg` written to `tests/out/hunt/`
+      and **visually inspected** (open them with `read_file`): boxes on the golems, none on
+      player/HUD/ice floor/fence/crystals.
+- [x] Old profile JSON without new keys loads with defaults; `hunt_mode="legacy"` reproduces old behaviour.
+- [x] No direct `controller.hold_movement_keys` calls added outside `_safe_move`.
+- [x] Fill in "## Result": what was built, final thresholds, replay timeline, known limitations, and
+      what needs live tuning (`ENGAGE_RADIUS`, `APPROACH_MS_PER_UNIT`, counter ROI on other window sizes).
+
+---
+
+## 3. Constants (top of `core/hunt.py`, overridable from config)
+
+| Name | Start | Meaning |
+|---|---|---|
+| `ENGAGE_RADIUS` | 0.11 | stop-and-fight distance (× frame height) |
+| `APPROACH_MS_PER_UNIT` | 2200 | key-hold ms per 1.0 normalised distance |
+| `MICRO_STEP_MS` | 120 | re-centre step while engaged |
+| `ENGAGE_MAX_SEC` | 10.0 | give up on a target |
+| `NO_DAMAGE_SEC` | 4.0 | HP not dropping → reposition, then give up |
+| `LOOT_PAUSE_MS` | 350 | wait after kill |
+| `LOST_GRACE` | 3 | scans before dropping lock |
+| `BLACKLIST_SEC` | 20 | ignore a failed target this long |
+| `KILL_COOLDOWN_SEC` | 0.8 | min time between kill events |
+
+## 4. Rules for the subagent
+
+- Pure perception/decision code must not touch the window/controller (so the replay + tests run offline).
+- Keep the no-go landmark guarantees: never bypass `_safe_move`; never chase a monster through a
+  landmark/portal.
+- Don't overfit to exact pixels of these fixtures; prefer ratios/normalised thresholds. If a cue
+  can't be made reliable, disable it by default and document why.
+- If more reference data is needed (e.g. other maps/monster types), stop and say exactly which
+  screenshots/videos to record.
+
+## Result
+
+### What was built
+1. **Appearance & multi-cue perception (`core/navigation.py`)**:
+   - `MonsterCandidate` dataclass in normalized screen coordinates (`cx`, `cy`, `bbox`, `area`, `dist_norm`, `dx_norm`, `dy_norm`, `confidence`, `hp_fill`, `source`).
+   - `MonsterAppearanceDetector`: single-frame 320×180 numpy/OpenCV detector for standing icy-rock golems (pale stone-blue shading band + 5×5 local luminance std + 3×3 neighbor filter to prevent bridging onto 1-px ice-polygon borders + walkable snow/ice ring context check + wooden-fence/cyan-crystal/HUD/player/red-annotation masking + native-resolution HP-bar crop boost), optional vectorized secondary motion-blob merge (`confidence=0.4`), and `ObstacleMap` portal/landmark/path filtering.
+   - `TargetTracker`: single-target lock with stickiness (switches only when not engaged and another candidate is ≥ 40% closer), `on_camera_rotate` / `on_move` dead-reckoning using `YAW_DEG_PER_MS` / `CELLS_PER_MS`, `freeze_loss` during brief red damage screen tints, `LOST_GRACE = 3`, corpse-spot post-kill suppression (`1.5 s`), and expiring `blacklist` (`BLACKLIST_SEC = 20 s`).
+   - `KillConfirmer`: multi-cue kill confirmation emitting `KillEvent` on any strong cue or ≥ 2 distinct weak cues within `1.2 s` (`KILL_COOLDOWN_SEC = 0.8 s`): bottom-left snowflake counter appear/change (outlined white-on-black digit diff without OCR, auto-hide shrink/fade rejection, and red damage tint freeze), white radial flash (`+0.25` jump in `min(r,g,b) >= 240`), purple orb (promoted to strong within `1.5 s` after flash; player feet masked), stationary vanish (`lost_frames >= 3`), and HP bar empty/gone.
+   - `border_red_tint_score` / `is_red_damage_tint` helpers.
+2. **Pure Hunt State Machine (`core/hunt.py`)**:
+   - `Action`, top-level tunable constants, shared `plan_search_miss_actions` sweep/roam helper, and `HuntStateMachine` (`SEARCH`, `APPROACH`, `ENGAGE`, `CONFIRM_KILL`, `LOOT_PAUSE`) with closed-loop approach pulses (decelerating within `2 × ENGAGE_RADIUS`), smart-camera centering, 2-step no-go detouring + blacklisting, 4-pulse stall detection, stationary `ENGAGE` (no back-away/roam/sweep, optional cursor aim, `120 ms` micro-adjust, no-damage nudge/blacklist, `ENGAGE_MAX_SEC` timeout), `CONFIRM_KILL` verification, `LOOT_PAUSE` followed by immediate next-target pick, and `render_debug(frame)`.
+3. **Engine, Input Controller, Config & UI (`core/input_controller.py`, `core/models.py`, `core/engine.py`, `farm_view.py`, `data/profiles/farm_default.json`)**:
+   - Added `RobloxInputController.move_cursor(x, y)` (cursor positioning without clicking).
+   - Added `engage_radius`, `engage_max_sec`, `loot_pause_ms`, `aim_cursor_at_target`, and `hunt_mode` (`"engage"` / `"legacy"`) to `SwitchHitConfig` with backwards-compatible defaults and clamping, plus `data/profiles/farm_default.json` and `farm_view.py` Auto Monster controls.
+   - Integrated `HuntStateMachine` into `FarmEngine._run_movement_loop`, deleted `same_zone_chases` back-away logic, preserved `hunt_mode="legacy"` fallback, routed all movement through `_safe_move` and camera rotation through `_rotate_cam` (notifying both `NoGoMemory` and `HuntStateMachine`), scoped `ENGAGE` proactive retreats to real no-go (`portal_too_close` / `landmark_too_close`) only, paused wall-stuck checks during stationary `ENGAGE`, sped up combat cadence to ~150 ms single-frame polling, exposed `kills` and `avg_ttk` in `EngineStatus` and Live Status UI, and added `RMM_HUNT_DEBUG=1` overlay dumps to `data/debug/hunt_*.png`.
+4. **Fixtures, Tests & Replay (`tests/fixtures/monster/labels.json`, `tests/test_hunt.py`, `tests/replay_video.py`)**:
+   - Added 15 new offline tests covering static detection (4/4 hit, 0 forbidden detections), engaged distance, resolution independence (`1280×720` & `1906×984`), tracker stickiness/blacklist, kill confirmer rules/cooldown, state-machine transitions, video kill accuracy & no-backaway & idle search, perf budgets, profile backwards compatibility, `RMM_HUNT_DEBUG`, and AST check that no direct `hold_movement_keys` calls exist outside `_safe_move`.
+
+### Final tuned thresholds
+- **Detector (320×180 `NEAREST`)**: icy-golem shading `120 <= b <= 235`, `38 <= b-r <= 86`, `21 <= g-r <= 48`, `b-g >= 18`, `(g-r)/(b-r) >= 0.36`, `r <= 178`, `r+g+b <= 605`, 5×5 local std `>= 12.0`, 3×3 neighbor count `>= 3`; blob area `[6e-5, 0.012] × (W×H)` (min 6 px), aspect `[0.40, 2.60]`, fill `>= 0.28`, `mean_lum >= 132`, `min_lum <= 160`, `p10_lum <= 175`, `24 <= mean(g-r) <= 45`, `mean(b-r) <= 82`; 1.5× context ring walkable snow/ice `>= 0.45` (`>= 0.22` with HP bar) and wooden fence `< 0.05`. Player mask ellipse `(0.50w, 0.49h)` radii `(0.027w, 0.060h)` + red cape/annotation 7×7 dilation.
+- **Hunt constants**: `ENGAGE_RADIUS=0.11`, `APPROACH_MS_PER_UNIT=2200`, `MICRO_STEP_MS=120`, `ENGAGE_MAX_SEC=10.0`, `NO_DAMAGE_SEC=4.0`, `LOOT_PAUSE_MS=350`, `LOST_GRACE=3`, `BLACKLIST_SEC=20.0`, `KILL_COOLDOWN_SEC=0.8`, `CONFIRM_KILL_MAX_SEC=0.65`.
+- **KillConfirmer**: snowflake ROI `x∈[0, 0.13w], y∈[0.775h, 0.855h]` (icon `x < 0.044w`, `>= max(20, 0.00010·W·H)` cyan px; outlined white-on-black digits XOR `>= 0.18` confirmed over 2 non-shrinking frames); white flash jump `>= 0.25` in `3×` bbox (min half-size `0.13h`); purple orb `>= max(12, 20·(W·H)/(1906·984))` px in `2×` bbox (min half-size `0.135h`, player center masked); red tint freeze when border `mean(R-B) >= 15.0` (+ `0.75 s` settle).
+
+### Video replay timeline (`manual_kill_reference.mp4`, stride=3)
+```text
+t= 0.00s | APPROACH     | #1(771,468) d=0.19          | Move(A,245ms,approach)
+t= 0.20s | CONFIRM_KILL | #1(771,468) d=0.19          | Hold(confirm_kill)
+t= 0.50s | LOOT_PAUSE   | -                           | Hold(kill_confirmed)               | KILL#1(flash+orb, ttk=0.4s)
+t= 0.90s | APPROACH     | #2(1232,362) d=0.31         | Move(W+D,350ms,approach)
+t= 1.60s | APPROACH     | #3(917,314) d=0.17          | Move(W,230ms,approach)
+t= 2.00s | APPROACH     | #3(886,324) d=0.17          | Move(W+A,230ms,approach)
+t= 2.40s | APPROACH     | #3(890,374) d=0.13 hp=0.70  | Move(W+A,168ms,approach)
+t= 2.90s | ENGAGE       | #3(901,387) d=0.11 hp=0.98  | Hold(enter_engage) + Aim(901,387)
+t= 3.00s..4.30s | ENGAGE| #3(901..905) d=0.09..0.11   | Hold(engage)
+t= 4.40s | ENGAGE       | #3(903,381) d=0.11 hp=0.27  | Move(W+A,120ms,micro_adjust)
+t= 4.50s..5.90s | ENGAGE| #3(902..911) d=0.08..0.10   | Hold(engage)
+t= 6.00s | LOOT_PAUSE   | -                           | Hold(kill_confirmed)               | KILL#2(flash+vanished, ttk=4.4s)
+t= 6.80s..7.20s | APPROACH | #5(991..974) d=0.22..0.25| Move(W,350ms,approach)
+t= 7.30s..8.30s | ENGAGE| #6(1002..972) d=0.08..0.12  | Hold(engage) / 1x micro_adjust
+t= 8.40s..8.70s | ENGAGE| #6(972..964) d=0.07..0.09   | Hold(engage_red_tint)
+t= 8.80s..9.40s | ENGAGE| #6(964..966) d=0.07         | Hold(engage)
+t= 9.50s..9.70s | CONFIRM_KILL | #6(966,412) d=0.07   | Hold(confirm_kill)
+t= 9.80s | LOOT_PAUSE   | -                           | Hold(kill_confirmed)               | KILL#3(flash+orb, ttk=2.5s)
+t=11.10s..12.10s | SEARCH | -                         | Rotate/Zoom/Roam (no ice phantoms)
+t=12.20s | APPROACH     | #8(1493,971) d=0.74         | Rotate(right,180ms,center_target)
+t=12.50s | APPROACH     | #9(1293,279) d=0.40 hp=0.85 | Move(W+D,350ms,approach)
+```
+- **Kills**: `0.50 s`, `6.00 s`, `9.80 s` vs expected `0.5 / 6.0 / 9.5 s` (±0.8 s), **0 false kills**.
+
+### Verification & performance
+- `.\.venv\Scripts\python -m pytest tests -q`: **49 passed** (15 hunt tests + 34 no-go tests) in 12.1 s.
+- `py_compile` for `core/*.py`, `farm_view.py`, `main.py`: passed.
+- Performance at `1906×984` (20-frame benchmark):
+  - `MonsterAppearanceDetector.detect`: **avg 10.35 ms** (min 7.60 ms, max 14.97 ms) — within ≤ 15 ms budget.
+  - `Detector + HuntStateMachine.step`: **avg 13.88 ms** (max 19.99 ms); full `ObstacleMap.build + Detector + HuntStep`: **avg 22.34 ms** (max 29.57 ms) — within ≤ 30 ms budget.
+- Visually inspected debug overlays in `tests/out/hunt/` for `static_monsters_4_marked.jpg` (4/4 golems boxed, 0 false positives) and all 13 `frames/*.jpg` (boxes cleanly on golems; none on player, HUD, ice floor, fence, or crystals).
+
+### Known limitations & live tuning notes
+- **Biome palette**: `MonsterAppearanceDetector` is tuned for pale icy-rock golems in the snow/ice biome; other biomes with different monster palettes (e.g. lava/forest/desert) will rely on secondary motion candidates unless additional reference screenshots are captured to add biome color profiles.
+- **Live tuning parameters**:
+  - `ENGAGE_RADIUS` (`0.11` default, UI "Engage distance"): increase slightly (`0.13–0.15`) for long-reach weapons or decrease (`0.08–0.09`) for short melee weapons / zoomed-in cameras.
+  - `APPROACH_MS_PER_UNIT` (`2200` in `core/hunt.py`): depends on player walk-speed stat; adjust if approach pulses consistently overshoot or undershoot.
+  - **Snowflake counter ROI** (`x∈[0, 0.13w], y∈[0.775h, 0.855h]`): verified on ~16:9 / 1.94:1 desktop windows; ultra-wide or tall/narrow Roblox windows may shift Roblox's UI scaling slightly—if counter cues miss on unusual aspect ratios, check with `RMM_HUNT_DEBUG=1` (flash + orb + vanish cues still confirm kills independently).
+  - **ObstacleMap on elevated slate paths**: in `static_monsters_4_marked.jpg`, monsters standing behind slate islands or directly next to glowing cyan crystals are filtered when `omap` path-blocking is enabled (by design to avoid obstacles/crystals), while monsters on open snow/ice are prioritized.
