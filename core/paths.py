@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -14,16 +15,32 @@ def get_app_dir() -> Path:
 
 
 def get_resource_dir() -> Path:
-    """Return bundled read-only resource root (PyInstaller _MEIPASS when frozen, project root in dev)."""
+    """Return active code/resource root (patched app dir first, then _MEIPASS, then project root)."""
+    active_env = os.environ.get("RMM_ACTIVE_APP_DIR")
+    if active_env:
+        p = Path(active_env)
+        if p.is_dir():
+            return p
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
+        builtin = Path(meipass) / "app_builtin"
+        if builtin.is_dir():
+            return builtin
         return Path(meipass)
     return Path(__file__).resolve().parent.parent
 
 
 def get_assets_dir() -> Path:
-    """Return directory containing static app assets (icons, logos)."""
-    return get_resource_dir() / "assets"
+    """Return directory containing static app assets (patched assets first, then bundled fallback)."""
+    cand = get_resource_dir() / "assets"
+    if cand.is_dir():
+        return cand
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        mp_assets = Path(meipass) / "assets"
+        if mp_assets.is_dir():
+            return mp_assets
+    return Path(__file__).resolve().parent.parent / "assets"
 
 
 def get_asset_path(filename: str) -> Path:

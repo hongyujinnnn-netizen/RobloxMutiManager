@@ -22,6 +22,7 @@ A lightweight Windows desktop application built with Python and `tkinter` for se
   - [3. Launching & Server Modes](#3-launching--server-modes)
   - [4. Server Hop, Rejoin & Saved Servers](#4-server-hop-rejoin--saved-servers)
   - [5. Hotkey Config](#5-hotkey-config)
+  - [6. In-App Updates & Releasing](#6-in-app-updates--releasing)
 - [Security & Data Storage](#security--data-storage)
 - [Troubleshooting](#troubleshooting)
   - [Common Issues](#common-issues)
@@ -40,6 +41,7 @@ A lightweight Windows desktop application built with Python and `tkinter` for se
 - **Encrypted Credential Vault** — `.ROBLOSECURITY` cookies are encrypted with Windows DPAPI and a per-user random 32-byte key stored in Windows Credential Manager—never saved in plaintext or in `accounts.json`.
 - **Live Process Tracking** — Detects newly spawned `RobloxPlayerBeta.exe` PIDs, ignores background tray/crash-handler processes, monitors running clients, and provides a one-click **Close all** action.
 - **Hotkey Config Center** — Manage and rebind all global shortcuts in **Settings → Hotkey Config** (Start/Stop Farm, Emergency Stop, Fast Respawn, Hop Server, and Rejoin Server) with modifier chord support (`Ctrl+H`, `Alt+F5`), double-press safety for server hops, and automatic overlap detection.
+- **Hybrid In-App Updates (No `.exe` Rebuild)** — Check for and apply fast `~150 KB` Python/asset patches in **Settings → App Update** with SHA-256 verification and automatic crash rollback, while seamlessly supporting full `.exe` upgrades only when new binary dependencies are added.
 - **Modern UI** — Dark and Light themes (with Windows dark title bar support), account context menu (right-click), masked cookie display (`****abcd`), and a timestamped activity log.
 
 ---
@@ -149,6 +151,19 @@ Open **Settings → Hotkey Config** (the top card in Settings) to configure ever
   - If the Roblox `Esc` menu is already open when triggering Fast Respawn, `Esc` closes the menu instead of respawning.
   - When using `Shift` for Fast Respawn, disable **Shift Lock Switch** in Roblox settings or rebind to another key.
   - If Farm is running on the window you hop from, Farm stops automatically before the hop begins.
+
+### 6. In-App Updates & Releasing
+
+Open **Settings → App Update** to check your current App & Runtime versions, toggle **Auto-check for updates on startup**, or click **Check for updates** and **Update & Restart**.
+
+- **Fast Python patches (no `.exe` rebuild):** Most updates only ship a `~150 KB` `app_patch_<version>.zip` verified by SHA-256 and loaded by the thin `.exe` bootstrapper (`bootstrap.py`) from `%LOCALAPPDATA%\RobloxMultiManager\updates\`. Your `accounts.json` and `cookies.vault` are never touched, and any patch that fails to start automatically rolls back to the previous working version.
+- **Publishing a new Python update (developer):**
+  1. Bump `APP_VERSION` in `version.py` (e.g. `"1.1.0"`).
+  2. Commit and push a `v*` tag: `git tag v1.1.0 && git push origin main --tags`.
+  3. GitHub Actions (`.github/workflows/publish-patch.yml`) builds `app_patch_1.1.0.zip` + `update_manifest.json` in ~15 seconds and publishes the GitHub Release (or run `python scripts/build_patch.py` locally).
+- **Publishing a new Runtime `.exe` (only when `requirements.txt` changes):**
+  1. Bump both `RUNTIME_VERSION` (in `version.py` and `bootstrap.py`) and `APP_VERSION`.
+  2. Push a `runtime-v*` tag to trigger `.github/workflows/build-exe.yml` (or run PyInstaller locally with `RobloxMultiManager.spec`).
 
 ---
 

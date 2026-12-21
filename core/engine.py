@@ -7,7 +7,7 @@ import random
 import re
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -16,7 +16,14 @@ import numpy as np
 from PIL import Image
 
 from core.capture import bgr_to_pil, capture_region_bgr, resolve_scan_rect
-from core.fishing import ClickFastDetector
+from core.fishing import (
+    CaughtItem,
+    ClickFastDetector,
+    FishingBannerDetector,
+    FishingItemDetector,
+    OcrFn,
+    WinOcrWorker,
+)
 from core.hotbar import compute_scaled_hotbar, detect_hotbar_from_frame, get_slot_screen_point
 from core.input_controller import RobloxInputController, interruptible_sleep
 from core.matcher import VisualMatcher
@@ -63,6 +70,11 @@ class EngineStatus:
     move_status: str = ""
     fishing_loops: int = 0
     fishing_catches: int = 0
+    fishing_items: dict[str, int] = field(default_factory=dict)
+    fishing_item_history: list[tuple[str, str, int]] = field(default_factory=list)
+    fishing_last_item: str = ""
+    fishing_water_misses: int = 0
+    fishing_stop_reason: str = ""
     kills: int = 0
     avg_ttk: float = 0.0
     ores_mined: int = 0
@@ -72,17 +84,23 @@ class EngineStatus:
 class FarmEngine:
     """Runs Switch Hit hotbar cycling concurrently with optional Auto Monster / Random Move."""
 
+    FISHING_MAX_WATER_MISSES: int = 3
+    FISHING_POST_REEL_SCAN_SEC: float = 2.2
+    FISHING_BANNER_CLEAR_MAX_SEC: float = 1.8
+
     def __init__(
         self,
         matcher: VisualMatcher | None = None,
         controller: RobloxInputController | None = None,
         on_log: Callable[[str], None] | None = None,
         on_status: Callable[[EngineStatus], None] | None = None,
+        ocr_fn: OcrFn | None = None,
     ) -> None:
         self.matcher = matcher or VisualMatcher()
         self.controller = controller or RobloxInputController()
         self._on_log = on_log
         self._on_status = on_status
+        self._ocr_fn_override = ocr_fn
 
         self._lock = threading.Lock()
         self._active_task = TaskMode.SWITCH_HIT
@@ -103,6 +121,11 @@ class FarmEngine:
         self._total_loops = 0
         self._fishing_loops = 0
         self._fishing_catches = 0
+        self._fishing_items: dict[str, int] = {}
+        self._fishing_item_history: list[tuple[str, str, int]] = []
+        self._fishing_last_item = ""
+        self._fishing_water_misses = 0
+        self._fishing_stop_reason = ""
         self._screen_triggers = 0
         self._last_screen_scan = 0.0
         self._last_screen_trigger = 0.0
@@ -159,6 +182,11 @@ class FarmEngine:
         self._total_loops = 0
         self._fishing_loops = 0
         self._fishing_catches = 0
+        self._fishing_items.clear()
+        self._fishing_item_history.clear()
+        self._fishing_last_item = ""
+        self._fishing_water_misses = 0
+        self._fishing_stop_reason = ""
         self._screen_triggers = 0
         self._active_slot = ""
         self._ores_detected = 0
@@ -184,6 +212,11 @@ class FarmEngine:
                     move_status=self._move_status if running else "",
                     fishing_loops=self._fishing_loops,
                     fishing_catches=self._fishing_catches,
+                    fishing_items=dict(self._fishing_items),
+                    fishing_item_history=list(self._fishing_item_history),
+                    fishing_last_item=self._fishing_last_item,
+                    fishing_water_misses=self._fishing_water_misses,
+                    fishing_stop_reason=self._fishing_stop_reason,
                     kills=self._hunt.kills,
                     avg_ttk=self._hunt.avg_ttk,
                     ores_mined=self._mine.ores_mined,
@@ -255,6 +288,8 @@ class FarmEngine:
         self._mine.reset_session(now=time.monotonic())
 
         if active_task == TaskMode.FISHING:
+            self._fishing_water_misses = 0
+            self._fishing_stop_reason = ""
             self._thread = threading.Thread(target=self._run_fishing_loop, name="FishingWorker", daemon=True)
             self._thread.start()
             mb_txt = "Multi-Burst ON" if fish_cfg.keep_clicking_while_visible else "Single Burst"
@@ -1622,9 +1657,39 @@ class FarmEngine:
         py = scan_rect.y + min(max(0, int(cfg.cast_y)), max(0, scan_rect.height - 1))
         return px, py
 
+    def _wait_for_error_banner_clear(
+        self,
+        sct: mss.mss,
+        settings: AppSettings,
+        max_wait: float | None = None,
+    ) -> None:
+        """Wait briefly for a bottom coral failure banner to fade so the next loop won't double-count it."""
+        limit = self.FISHING_BANNER_CLEAR_MAX_SEC if max_wait is None else float(max_wait)
+        if limit <= 0:
+            return
+        deadline = time.monotonic() + limit
+        while time.monotonic() < deadline and not self._stop_event.is_set():
+            img = self._capture_pil_frame(sct, settings)
+            if img is not None:
+                still_vis, _ = FishingBannerDetector.has_error_banner(img)
+                if not still_vis:
+                    return
+            if not interruptible_sleep(0.08, self._stop_event):
+                return
+
     def _run_fishing_loop(self) -> None:
-        """Runs the Hold Cast -> Wait for 'Click Fast!' -> Rapid Burst -> Cooldown loop."""
+        """Runs the Hold Cast -> Wait for 'Click Fast!' / Failure Banner -> Rapid Burst -> Detect Item loop."""
         last_wait_log = 0.0
+        ocr_worker: WinOcrWorker | None = None
+        if self._ocr_fn_override is not None:
+            ocr_fn: OcrFn = self._ocr_fn_override
+        else:
+            ocr_worker = WinOcrWorker()
+            threading.Thread(
+                target=ocr_worker.warmup, name="FishingOcrWarmup", daemon=True
+            ).start()
+            ocr_fn = ocr_worker.recognize
+
         try:
             with mss.mss() as sct:
                 while not self._stop_event.is_set():
@@ -1686,7 +1751,7 @@ class FarmEngine:
                     if self._stop_event.is_set() or not hold_ok[0]:
                         break
 
-                    # ==================== STEP 2: DETECT 'CLICK FAST!' BAR ====================
+                    # ==================== STEP 2: DETECT 'CLICK FAST!' OR FAILURE BANNER ====================
                     self._emit_status(True, "WAITING FOR 'CLICK FAST!'", 0.0)
                     self._log(
                         f"[FISHING][Loop #{loop_num}] Step 2: Scanning for 'Click Fast!' bar (max {cfg.wait_timeout_seconds:.1f}s)..."
@@ -1694,7 +1759,10 @@ class FarmEngine:
 
                     wait_start = time.monotonic()
                     last_emit = wait_start - 1.0
+                    last_err_ocr = 0.0
                     detected_click_fast = False
+                    early_banner_kind: str | None = None
+                    early_banner_text = ""
 
                     while (time.monotonic() - wait_start) < cfg.wait_timeout_seconds:
                         if self._stop_event.is_set():
@@ -1719,8 +1787,20 @@ class FarmEngine:
                             is_cf, metrics, _ = ClickFastDetector.detect(img, annotate=False)
                             if is_cf:
                                 detected_click_fast = True
+                                self._fishing_water_misses = 0
                                 self._log(f"[FISHING][Loop #{loop_num}] 'Click Fast!' DETECTED! {metrics}")
                                 break
+
+                            has_err, _ = FishingBannerDetector.has_error_banner(img)
+                            if has_err and (now - last_err_ocr) >= 0.20:
+                                last_err_ocr = now
+                                kind, raw_txt = FishingBannerDetector.detect_error_banner(
+                                    img, ocr_fn=ocr_fn
+                                )
+                                if kind is not None:
+                                    early_banner_kind = kind
+                                    early_banner_text = raw_txt
+                                    break
                         else:
                             if not interruptible_sleep(0.15, self._stop_event):
                                 break
@@ -1732,8 +1812,46 @@ class FarmEngine:
                     if self._stop_event.is_set():
                         break
 
+                    # Handle early 'Cast into the water!' / 'It got away...' (restart loop, NOT a catch)
+                    if not detected_click_fast and early_banner_kind is not None:
+                        if early_banner_kind == FishingBannerDetector.KIND_CAST_WATER:
+                            self._fishing_water_misses += 1
+                            label_txt = early_banner_text or "Cast into the water!"
+                            self._log(
+                                f"[FISHING][Loop #{loop_num}] '{label_txt}' "
+                                f"({self._fishing_water_misses}/{self.FISHING_MAX_WATER_MISSES}) — not a catch."
+                            )
+                            if self._fishing_water_misses >= self.FISHING_MAX_WATER_MISSES:
+                                self._fishing_stop_reason = (
+                                    f"Cast into the water! ({self.FISHING_MAX_WATER_MISSES}x in a row)"
+                                )
+                                self._log(
+                                    f"[FISHING] Auto-stopped: 'Cast into the water!' detected "
+                                    f"{self.FISHING_MAX_WATER_MISSES} times in a row. Face the water and restart."
+                                )
+                                self._stop_event.set()
+                                break
+                            self._emit_status(
+                                True,
+                                f"CAST INTO WATER ({self._fishing_water_misses}/{self.FISHING_MAX_WATER_MISSES}) — Recasting",
+                                0.0,
+                            )
+                            self._wait_for_error_banner_clear(sct, settings)
+                            continue
+
+                        # 'It got away...' — cast landed in water, so reset water-miss streak & restart
+                        self._fishing_water_misses = 0
+                        label_txt = early_banner_text or "It got away..."
+                        self._log(
+                            f"[FISHING][Loop #{loop_num}] '{label_txt}' — not a catch. Restarting loop..."
+                        )
+                        self._emit_status(True, "IT GOT AWAY — Recasting", 0.0)
+                        self._wait_for_error_banner_clear(sct, settings)
+                        continue
+
                     # ==================== STEP 3: RAPID CLICK BURST ====================
                     if detected_click_fast:
+                        self._fishing_water_misses = 0
                         burst_num = 0
                         click_succeeded = False
                         while not self._stop_event.is_set():
@@ -1769,11 +1887,93 @@ class FarmEngine:
                             else:
                                 break
 
+                        # ==================== STEP 3B: DETECT CATCH RESULT & ITEM ====================
                         if click_succeeded and not self._stop_event.is_set():
+                            self._emit_status(True, "DETECTING CATCH...", 0.0)
+                            post_start = time.monotonic()
+                            last_post_ocr = 0.0
+                            caught_item: CaughtItem | None = None
+                            reel_failed_kind: str | None = None
+                            reel_failed_text = ""
+
+                            while (time.monotonic() - post_start) < self.FISHING_POST_REEL_SCAN_SEC:
+                                if self._stop_event.is_set():
+                                    break
+                                img_post = self._capture_pil_frame(sct, settings)
+                                if img_post is not None:
+                                    now_p = time.monotonic()
+                                    if (now_p - last_post_ocr) >= 0.12:
+                                        has_err, _ = FishingBannerDetector.has_error_banner(img_post)
+                                        if has_err:
+                                            last_post_ocr = now_p
+                                            kind, raw_txt = FishingBannerDetector.detect_error_banner(
+                                                img_post, ocr_fn=ocr_fn
+                                            )
+                                            if kind is not None:
+                                                reel_failed_kind = kind
+                                                reel_failed_text = raw_txt
+                                                break
+
+                                        has_rew, _ = FishingItemDetector.has_reward_banner(img_post)
+                                        if has_rew:
+                                            last_post_ocr = now_p
+                                            item = FishingItemDetector.detect_caught_item(
+                                                img_post, ocr_fn=ocr_fn
+                                            )
+                                            if item is not None:
+                                                caught_item = item
+                                                break
+
+                                if not interruptible_sleep(0.06, self._stop_event):
+                                    break
+
+                            if self._stop_event.is_set():
+                                break
+
+                            if reel_failed_kind is not None:
+                                if reel_failed_kind == FishingBannerDetector.KIND_CAST_WATER:
+                                    self._fishing_water_misses += 1
+                                    self._log(
+                                        f"[FISHING][Loop #{loop_num}] '{reel_failed_text or 'Cast into the water!'}' "
+                                        f"({self._fishing_water_misses}/{self.FISHING_MAX_WATER_MISSES}) — not a catch."
+                                    )
+                                    if self._fishing_water_misses >= self.FISHING_MAX_WATER_MISSES:
+                                        self._fishing_stop_reason = (
+                                            f"Cast into the water! ({self.FISHING_MAX_WATER_MISSES}x in a row)"
+                                        )
+                                        self._stop_event.set()
+                                        break
+                                else:
+                                    self._fishing_water_misses = 0
+                                    self._log(
+                                        f"[FISHING][Loop #{loop_num}] '{reel_failed_text or 'It got away...'}' "
+                                        "after reel — not counted as a catch. Restarting..."
+                                    )
+                                self._emit_status(True, "IT GOT AWAY — Recasting", 0.0)
+                                self._wait_for_error_banner_clear(sct, settings)
+                                continue
+
                             self._fishing_catches += 1
-                            self._log(
-                                f"[FISHING][Loop #{loop_num}] Completed reel burst! Catches: {self._fishing_catches}"
-                            )
+                            ts_str = time.strftime("%H:%M:%S")
+                            if caught_item is not None:
+                                prev_qty = self._fishing_items.get(caught_item.item_name, 0)
+                                self._fishing_items[caught_item.item_name] = prev_qty + caught_item.quantity
+                                self._fishing_item_history.append(
+                                    (ts_str, caught_item.item_name, caught_item.quantity)
+                                )
+                                self._fishing_last_item = caught_item.display_text
+                                self._emit_status(True, f"CAUGHT {caught_item.display_text}", 0.0)
+                                self._log(
+                                    f"[FISHING][Loop #{loop_num}] Caught {caught_item.display_text}! "
+                                    f"(Total {caught_item.item_name}: {self._fishing_items[caught_item.item_name]}, "
+                                    f"Catches: {self._fishing_catches})"
+                                )
+                            else:
+                                self._fishing_item_history.append((ts_str, "Unknown catch", 0))
+                                self._emit_status(True, "CAUGHT ITEM", 0.0)
+                                self._log(
+                                    f"[FISHING][Loop #{loop_num}] Completed reel burst! Catches: {self._fishing_catches}"
+                                )
                     else:
                         self._log(
                             f"[FISHING][Loop #{loop_num}] No 'Click Fast!' within {cfg.wait_timeout_seconds:.1f}s. Recasting..."
@@ -1800,8 +2000,15 @@ class FarmEngine:
         except Exception as exc:
             self._log(f"[FISHING] Error: {exc}")
         finally:
+            if ocr_worker is not None:
+                ocr_worker.close()
             self.controller.release_all()
-            self._emit_status(False, "Stopped", 0.0)
+            stop_label = (
+                f"Stopped: {self._fishing_stop_reason}"
+                if self._fishing_stop_reason
+                else "Stopped"
+            )
+            self._emit_status(False, stop_label, 0.0)
 
     # ------------------------------------------------------------------
     # Auto Mine Worker Loop (Move Closer to Ore + Smart Camera + Wait)

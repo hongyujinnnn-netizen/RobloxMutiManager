@@ -2,6 +2,7 @@
 import hashlib
 import io
 import math
+import os
 from pathlib import Path
 import sys
 import tkinter as tk
@@ -10,7 +11,20 @@ from tkinter import font as tkfont
 import customtkinter as ctk
 from PIL import Image, ImageDraw, ImageFont
 
-ASSETS_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "assets"
+
+def _resolve_assets_dir() -> Path:
+    active_env = os.environ.get("RMM_ACTIVE_APP_DIR")
+    if active_env:
+        cand = Path(active_env) / "assets"
+        if cand.is_dir():
+            return cand
+    local_cand = Path(__file__).resolve().parent / "assets"
+    if local_cand.is_dir():
+        return local_cand
+    return Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "assets"
+
+
+ASSETS_DIR = _resolve_assets_dir()
 
 # (light_hex, dark_hex) semantic tokens matching the redesign mockup
 BG = ("#F5F6F8", "#0F1115")

@@ -3072,6 +3072,57 @@ class FarmView(ctk.CTkFrame):
             self._st_fi_group, "Catches", "0", pady=(1, 0)
         )
 
+        # Caught items history section under Fishing Live Status (10 rows visible + scroll)
+        ctk.CTkFrame(
+            self._st_fi_group,
+            height=1,
+            fg_color=theme.BORDER,
+            corner_radius=0,
+        ).pack(fill="x", pady=(8, 6))
+
+        fi_items_hdr = ctk.CTkFrame(self._st_fi_group, fg_color="transparent")
+        fi_items_hdr.pack(fill="x", pady=(0, 4))
+        ctk.CTkLabel(
+            fi_items_hdr,
+            text="CAUGHT ITEMS",
+            height=14,
+            font=(self.font, 10, "bold"),
+            text_color=theme.TEXT_DIM,
+            anchor="w",
+        ).pack(side="left")
+        self._st_fi_items_total_lbl = ctk.CTkLabel(
+            fi_items_hdr,
+            text="0 catches",
+            height=14,
+            font=(self.font, 10, "bold"),
+            text_color=theme.TEXT_DIM,
+            anchor="e",
+        )
+        self._st_fi_items_total_lbl.pack(side="right")
+
+        self._st_fi_items_wrap = ctk.CTkFrame(
+            self._st_fi_group,
+            fg_color=theme.CARD_2,
+            corner_radius=8,
+            border_width=1,
+            border_color=theme.BORDER,
+        )
+        self._st_fi_items_wrap.pack(fill="x", pady=(2, 0))
+        # Height tuned to show exactly 10 catch history rows (~20px/row) with smooth scroll for all catches
+        self._st_fi_items_scroll = ctk.CTkScrollableFrame(
+            self._st_fi_items_wrap,
+            height=200,
+            fg_color="transparent",
+            corner_radius=6,
+            scrollbar_button_color=theme.BORDER,
+            scrollbar_button_hover_color=theme.TEXT_DIM,
+        )
+        self._st_fi_items_scroll.pack(fill="both", expand=True, padx=2, pady=2)
+        theme.enable_smooth_scroll(self._st_fi_items_scroll, px_per_detent=44)
+        self._st_fi_history_snapshot: tuple[tuple[str, str, int], ...] | None = None
+        self._last_fishing_stop_reason: str = ""
+        self._st_update_fishing_history([])
+
         # -- Auto Mine stat group --
         self._st_am_group = ctk.CTkFrame(
             self._st_stats_container, fg_color="transparent"
@@ -3242,6 +3293,108 @@ class FarmView(ctk.CTkFrame):
         except Exception:
             self._runtime_after_id = None
 
+    def _st_update_fishing_history(
+        self,
+        history: list[tuple[str, str, int]] | None,
+    ) -> None:
+        """Render scrollable chronological catch history under Fishing Live Status (newest first, 10 visible)."""
+        if not getattr(self, "_st_built", False) or not hasattr(self, "_st_fi_items_scroll"):
+            return
+
+        entries: list[tuple[str, str, int]] = []
+        if isinstance(history, (list, tuple)):
+            for entry in history:
+                if not isinstance(entry, (list, tuple)) or len(entry) < 3:
+                    continue
+                ts_txt = str(entry[0] or "").strip()
+                name = str(entry[1] or "").strip()
+                try:
+                    qty = int(entry[2])
+                except (TypeError, ValueError):
+                    qty = 0
+                if name:
+                    entries.append((ts_txt, name, max(0, qty)))
+
+        snapshot = tuple(entries)
+        if snapshot == self._st_fi_history_snapshot:
+            return
+        self._st_fi_history_snapshot = snapshot
+
+        count = len(entries)
+        theme.set_cfg(
+            self._st_fi_items_total_lbl,
+            text=f"{count:,} {'catch' if count == 1 else 'catches'}",
+            text_color=theme.TEXT if count > 0 else theme.TEXT_DIM,
+        )
+
+        box = self._st_fi_items_scroll
+        for child in box.winfo_children():
+            child.destroy()
+
+        if not entries:
+            ctk.CTkLabel(
+                box,
+                text="No catches yet",
+                height=18,
+                font=(self.font, 11),
+                text_color=theme.TEXT_DIM,
+                anchor="w",
+            ).pack(fill="x", padx=8, pady=6)
+            return
+
+        # Render newest first (#N down to #1); 10 items fit in viewport, scroll down to view all
+        total_n = len(entries)
+        for rev_idx, (ts_txt, name, qty) in enumerate(reversed(entries)):
+            catch_num = total_n - rev_idx
+            is_newest = rev_idx == 0
+            row = ctk.CTkFrame(
+                box,
+                height=20,
+                fg_color=theme.HOVER if is_newest else "transparent",
+                corner_radius=5,
+            )
+            row.pack(fill="x", padx=2, pady=1)
+
+            ctk.CTkLabel(
+                row,
+                text=f"#{catch_num}",
+                width=26,
+                height=18,
+                font=("Consolas", 10, "bold"),
+                text_color=theme.CHIP_RUN_FG if is_newest else theme.TEXT_DIM,
+                anchor="w",
+            ).pack(side="left", padx=(4, 2))
+
+            label_txt = f"{qty}x {name}" if qty > 0 else name
+            if len(label_txt) > 19:
+                label_txt = label_txt[:18] + "…"
+            ctk.CTkLabel(
+                row,
+                text=label_txt,
+                height=18,
+                font=(self.font, 11, "bold" if is_newest else "normal"),
+                text_color=theme.TEXT if qty > 0 else theme.TEXT_DIM,
+                anchor="w",
+            ).pack(side="left", fill="x", expand=True)
+
+            if ts_txt:
+                ctk.CTkLabel(
+                    row,
+                    text=ts_txt,
+                    height=18,
+                    font=("Consolas", 10),
+                    text_color=theme.TEXT_DIM,
+                    anchor="e",
+                ).pack(side="right", padx=(4, 4))
+
+        # Keep viewport scrolled to top (newest catch) whenever a new catch arrives
+        try:
+            canvas = getattr(box, "_parent_canvas", None)
+            if canvas is not None:
+                canvas.yview_moveto(0.0)
+        except Exception:
+            pass
+
     def _on_reset_stats(self) -> None:
         if not self.controller.available:
             return
@@ -3254,6 +3407,7 @@ class FarmView(ctk.CTkFrame):
         theme.set_cfg(self._st_kills_lbl, text="0")
         theme.set_cfg(self._st_casts_lbl, text="0")
         theme.set_cfg(self._st_catches_lbl, text="0")
+        self._st_update_fishing_history([])
         theme.set_cfg(self._st_ores_mined_lbl, text="0")
         theme.set_cfg(self._st_ores_vis_lbl, text="0")
         if not self._running:
@@ -3766,6 +3920,17 @@ class FarmView(ctk.CTkFrame):
         else:
             catches_txt = f"{catches:,}"
         theme.set_cfg(self._st_catches_lbl, text=catches_txt)
+        self._st_update_fishing_history(
+            getattr(st, "fishing_item_history", None),
+        )
+        stop_reason = str(getattr(st, "fishing_stop_reason", "") or "").strip()
+        if running:
+            self._last_fishing_stop_reason = ""
+        elif stop_reason and stop_reason != self._last_fishing_stop_reason:
+            self._last_fishing_stop_reason = stop_reason
+            self.app.show_toast(
+                f"Fishing stopped: {stop_reason}", kind="warn", duration_ms=6000
+            )
 
         # Auto Mine stats
         ores_mined = int(getattr(st, "ores_mined", 0) or 0)

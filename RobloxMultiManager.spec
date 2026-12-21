@@ -1,25 +1,116 @@
 # -*- mode: python ; coding: utf-8 -*-
+"""Thin-runtime PyInstaller spec: bundles Python + heavy 3rd-party libraries once,
+while shipping app .py files & assets in app_builtin/ so in-app hot-patches override them cleanly.
+"""
+from pathlib import Path
 from PyInstaller.utils.hooks import collect_data_files
 
-datas = [('assets', 'assets')] + collect_data_files('customtkinter')
+ROOT = Path(SPECPATH)
+
+# Plain-file fallback snapshot of app code bundled inside _MEIPASS/app_builtin/
+APP_TOP_FILES = [
+    'main.py',
+    'ui.py',
+    'theme.py',
+    'storage.py',
+    'launcher.py',
+    'roblox_api.py',
+    'mutex.py',
+    'farm_controller.py',
+    'farm_view.py',
+    'version.py',
+]
+
+app_builtin_datas = [(f, 'app_builtin') for f in APP_TOP_FILES if (ROOT / f).is_file()]
+for core_py in sorted((ROOT / 'core').glob('*.py')):
+    app_builtin_datas.append((str(core_py.relative_to(ROOT)), 'app_builtin/core'))
+
+datas = (
+    [('assets', 'assets'), ('assets', 'app_builtin/assets')]
+    + app_builtin_datas
+    + collect_data_files('customtkinter')
+)
+
+# Exclude our own app modules from PYZ so hot-patched .py files on sys.path always win
+APP_EXCLUDES = [
+    'main',
+    'ui',
+    'theme',
+    'storage',
+    'launcher',
+    'roblox_api',
+    'mutex',
+    'farm_controller',
+    'farm_view',
+    'version',
+    'core',
+    'core.capture',
+    'core.engine',
+    'core.fishing',
+    'core.hotbar',
+    'core.hotkey_registry',
+    'core.hotkeys',
+    'core.hunt',
+    'core.input_controller',
+    'core.keybinds',
+    'core.matcher',
+    'core.mining',
+    'core.models',
+    'core.navigation',
+    'core.paths',
+    'core.respawn',
+    'core.storage',
+    'core.updater',
+    'core.window_manager',
+]
 
 a = Analysis(
-    ['main.py'],
+    ['bootstrap.py'],
     pathex=[],
     binaries=[],
     datas=datas,
     hiddenimports=[
+        # Win32 / DPAPI / Credential Manager
+        'win32cred',
+        'win32crypt',
         'win32timezone',
+        'pywintypes',
+        # UI / Imaging
+        'customtkinter',
+        'PIL',
+        'PIL.Image',
+        'PIL.ImageDraw',
+        'PIL.ImageFont',
+        'PIL.ImageGrab',
+        'PIL.ImageOps',
+        'PIL.ImageTk',
         'PIL._tkinter_finder',
-        'pynput.keyboard._win32',
-        'pynput.mouse._win32',
+        # Networking
+        'requests',
+        'requests.adapters',
+        # Vision / Automation / Hotkeys
         'cv2',
+        'numpy',
+        'mss',
         'mss.windows',
+        'pynput',
+        'pynput.keyboard',
+        'pynput.keyboard._win32',
+        'pynput.mouse',
+        'pynput.mouse._win32',
+        # Stdlib modules used by dynamically loaded app code
+        'webbrowser',
+        'zipfile',
+        'hashlib',
+        'shutil',
+        'uuid',
+        'queue',
+        'concurrent.futures',
     ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=APP_EXCLUDES,
     noarchive=False,
     optimize=0,
 )

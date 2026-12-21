@@ -6,12 +6,16 @@ Tk main loop drains it every 100 ms via root.after.
 from concurrent.futures import ThreadPoolExecutor
 import math
 import os
+from pathlib import Path
 import queue
 import re
+import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
 from tkinter import messagebox
+import webbrowser
 
 import customtkinter as ctk
 
@@ -29,10 +33,12 @@ from core.keybinds import (
     tk_keysym_to_name,
 )
 from core.respawn import RespawnService
+from core import updater as app_updater
 from core.window_manager import get_client_rect_screen, get_foreground_roblox_pid
 from farm_controller import FarmController
 from farm_view import FarmView
 from storage import Account, SavedGame, SavedServer, Storage
+from version import APP_VERSION, RELEASES_PAGE_URL, get_runtime_version
 
 _PROFILE_ENABLED = os.environ.get("RMM_PROFILE", "").strip() == "1"
 _PROFILE_THRESHOLD_MS = 16.0
@@ -841,6 +847,10 @@ class App:
         self._pending_farm_retarget_acc_id: str | None = None
         self._hud_win: tk.Toplevel | None = None
         self._hud_after_id: str | None = None
+        self._close_handler = None
+        self._update_checking: bool = False
+        self._update_installing: bool = False
+        self._update_result: app_updater.UpdateCheckResult | None = None
 
         self._build()
         self._refresh_dynamic_hotkey_labels()
@@ -857,7 +867,13 @@ class App:
         self.root.after(30_000, self._tick_sessions)
         self.root.after(200, theme.prewarm_icons)
         self.root.after(250, self._check_hotkeys_on_startup)
+        self.root.after(400, self._check_rollback_notice_on_startup)
+        self.root.after(3000, self._maybe_auto_check_updates)
         threading.Thread(target=self._monitor_clients, daemon=True).start()
+
+    def set_close_handler(self, fn) -> None:
+        """Register main.py's clean shutdown callback (releases mutex & stops farm)."""
+        self._close_handler = fn
 
     def _report_callback_exception(self, exc, val, _tb):
         msg = f"Unexpected error: {exc.__name__}: {val}"
@@ -888,14 +904,32 @@ class App:
 
         # Brand header
         brand = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        brand.pack(fill="x", padx=16, pady=(18, 20))
-        self._brand_img = theme.make_brand_logo(size=34)
-        ctk.CTkLabel(brand, text="", image=self._brand_img).pack(side="left", padx=(0, 10))
+        brand.pack(fill="x", padx=(14, 10), pady=(18, 20))
+        self._brand_img = theme.make_brand_logo(size=32)
+        ctk.CTkLabel(brand, text="", image=self._brand_img).pack(side="left", padx=(0, 8))
         btext = ctk.CTkFrame(brand, fg_color="transparent")
-        btext.pack(side="left", fill="x")
+        btext.pack(side="left", fill="x", expand=True)
+        brand_top = ctk.CTkFrame(btext, fg_color="transparent")
+        brand_top.pack(fill="x")
         ctk.CTkLabel(
-            btext, text="Multi Manager", height=18, font=(self.font, 14, "bold"), text_color=theme.TEXT
-        ).pack(anchor="w")
+            brand_top, text="Multi Manager", height=18, font=(self.font, 13, "bold"), text_color=theme.TEXT
+        ).pack(side="left")
+        self._brand_version_btn = ctk.CTkButton(
+            brand_top,
+            text=f"v{APP_VERSION}",
+            width=44,
+            height=19,
+            corner_radius=999,
+            fg_color=theme.CHIP_IDL_BG,
+            hover_color=theme.HOVER,
+            border_width=1,
+            border_color=theme.BORDER,
+            text_color=theme.CHIP_IDL_FG,
+            font=(self.font, 10, "bold"),
+            cursor="hand2",
+            command=self._open_app_update_settings,
+        )
+        self._brand_version_btn.pack(side="right", padx=(4, 0))
         ctk.CTkLabel(
             btext, text="Roblox", height=16, font=(self.font, 12), text_color=theme.TEXT_DIM
         ).pack(anchor="w")
@@ -953,6 +987,13 @@ class App:
             self._nav_buttons["farm"],
             text="●",
             text_color=theme.GREEN,
+            fg_color="transparent",
+            font=(self.font, 12),
+        )
+        self._nav_update_dot = ctk.CTkLabel(
+            self._nav_buttons["settings"],
+            text="●",
+            text_color=theme.BLUE,
             fg_color="transparent",
             font=(self.font, 12),
         )
@@ -1509,6 +1550,7 @@ class App:
         scroll.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 12))
         scroll.grid_columnconfigure(0, weight=1)
         theme.enable_smooth_scroll(scroll)
+        self._settings_scroll = scroll
 
         # Main Card 0: Hotkey Config Center (top of Settings)
         hotkey_card = self._build_hotkey_config_card(scroll)
@@ -1605,6 +1647,11 @@ class App:
             font=(self.font, 12, "bold"),
         ).pack(side="right")
 
+        # App Update Card (Hybrid in-app version updater)
+        update_card = self._build_app_update_card(scroll)
+        update_card.grid(row=next_row, column=0, sticky="ew", padx=6, pady=(0, 12))
+        next_row += 1
+
         # Maintenance Card
         card2 = ctk.CTkFrame(
             scroll,
@@ -1672,6 +1719,425 @@ class App:
             font=(self.font, 13, "bold"),
             command=self.close_all,
         ).pack(side="right")
+
+    # ---------- App Update Card (Settings) ----------
+    def _build_app_update_card(self, parent: tk.Misc) -> ctk.CTkFrame:
+        card = ctk.CTkFrame(
+            parent,
+            fg_color=theme.CARD,
+            border_color=theme.BORDER,
+            border_width=1,
+            corner_radius=12,
+        )
+        self._update_card = card
+
+        # Header row
+        hdr = ctk.CTkFrame(card, fg_color="transparent")
+        hdr.pack(fill="x", padx=16, pady=(14, 10))
+        hdr_left = ctk.CTkFrame(hdr, fg_color="transparent")
+        hdr_left.pack(side="left", fill="x", expand=True)
+
+        title_row = ctk.CTkFrame(hdr_left, fg_color="transparent")
+        title_row.pack(anchor="w")
+        ctk.CTkLabel(
+            title_row,
+            text="⟳  App Update",
+            font=(self.font, 13, "bold"),
+            text_color=theme.TEXT,
+        ).pack(side="left", padx=(0, 10))
+
+        self._update_status_pill = ctk.CTkFrame(
+            title_row, fg_color=theme.CHIP_IDL_BG, corner_radius=999
+        )
+        self._update_status_pill.pack(side="left")
+        self._update_status_pill_lbl = ctk.CTkLabel(
+            self._update_status_pill,
+            text=f"v{APP_VERSION}",
+            font=(self.font, 11, "bold"),
+            text_color=theme.CHIP_IDL_FG,
+            padx=9,
+            pady=1,
+        )
+        self._update_status_pill_lbl.pack()
+
+        mode_tag = "EXE runtime" if getattr(sys, "frozen", False) else "Source mode"
+        ctk.CTkLabel(
+            hdr_left,
+            text=f"App v{APP_VERSION}  ·  Runtime v{get_runtime_version()} ({mode_tag})",
+            font=(self.font, 12),
+            text_color=theme.TEXT_DIM,
+        ).pack(anchor="w", pady=(2, 0))
+
+        self._update_check_btn = ctk.CTkButton(
+            hdr,
+            text="Check for updates",
+            height=34,
+            width=142,
+            corner_radius=8,
+            fg_color=theme.CARD_2,
+            hover_color=theme.HOVER,
+            border_width=1,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT,
+            font=(self.font, 12, "bold"),
+            command=lambda: self.check_for_updates(manual=True),
+        )
+        self._update_check_btn.pack(side="right")
+
+        ctk.CTkFrame(card, height=1, fg_color=theme.BORDER).pack(fill="x", padx=16)
+
+        # Auto-check toggle row
+        row_auto = ctk.CTkFrame(card, fg_color="transparent")
+        row_auto.pack(fill="x", padx=16, pady=12)
+        auto_left = ctk.CTkFrame(row_auto, fg_color="transparent")
+        auto_left.pack(side="left", fill="x", expand=True)
+        ctk.CTkLabel(
+            auto_left,
+            text="Auto-check for updates on startup",
+            font=(self.font, 13),
+            text_color=theme.TEXT,
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            auto_left,
+            text="Fast Python patches (~150 KB) update in seconds without rebuilding the .exe.",
+            font=(self.font, 11),
+            text_color=theme.TEXT_DIM,
+        ).pack(anchor="w")
+
+        self._auto_update_var = tk.BooleanVar(value=bool(self.storage.auto_check_updates))
+        ctk.CTkSwitch(
+            row_auto,
+            text="",
+            width=44,
+            variable=self._auto_update_var,
+            command=self._on_auto_update_toggled,
+            progress_color=theme.BLUE,
+            button_color="#FFFFFF",
+            button_hover_color="#F3F4F6",
+            fg_color=theme.BORDER,
+        ).pack(side="right")
+
+        # Dynamic update details / install panel (shown only when an update or progress is active)
+        self._update_detail_panel = ctk.CTkFrame(
+            card,
+            fg_color=theme.CARD_2,
+            border_color=theme.BORDER,
+            border_width=1,
+            corner_radius=10,
+        )
+        self._update_detail_title = ctk.CTkLabel(
+            self._update_detail_panel,
+            text="",
+            font=(self.font, 12, "bold"),
+            text_color=theme.TEXT,
+            anchor="w",
+        )
+        self._update_detail_title.pack(fill="x", padx=12, pady=(10, 4))
+
+        self._update_changelog_lbl = ctk.CTkLabel(
+            self._update_detail_panel,
+            text="",
+            font=(self.font, 11),
+            text_color=theme.TEXT_DIM,
+            anchor="w",
+            justify="left",
+            wraplength=700,
+        )
+        self._update_changelog_lbl.pack(fill="x", padx=12, pady=(0, 8))
+
+        action_row = ctk.CTkFrame(self._update_detail_panel, fg_color="transparent")
+        action_row.pack(fill="x", padx=12, pady=(0, 10))
+
+        prog_wrap = ctk.CTkFrame(action_row, fg_color="transparent")
+        prog_wrap.pack(side="left", fill="x", expand=True, padx=(0, 12))
+        self._update_progress_bar = ctk.CTkProgressBar(
+            prog_wrap,
+            height=8,
+            corner_radius=999,
+            fg_color=theme.CARD,
+            progress_color=theme.BLUE,
+        )
+        self._update_progress_bar.set(0)
+        self._update_progress_lbl = ctk.CTkLabel(
+            prog_wrap,
+            text="",
+            font=(self.font, 11),
+            text_color=theme.TEXT_DIM,
+            anchor="w",
+        )
+
+        self._update_install_btn = ctk.CTkButton(
+            action_row,
+            text="Update & Restart",
+            height=32,
+            width=150,
+            corner_radius=8,
+            fg_color=theme.GREEN,
+            hover_color=theme.GREEN_HOVER,
+            text_color="#FFFFFF",
+            font=(self.font, 12, "bold"),
+            command=self._on_install_update_clicked,
+        )
+        self._update_install_btn.pack(side="right")
+
+        return card
+
+    def _open_app_update_settings(self) -> None:
+        """Jump straight to Settings and scroll the App Update card into view."""
+        self._switch_nav("settings")
+
+        def _scroll_to_card() -> None:
+            scroll = getattr(self, "_settings_scroll", None)
+            card = getattr(self, "_update_card", None)
+            if scroll is None or card is None:
+                return
+            try:
+                self.root.update_idletasks()
+                canvas = getattr(scroll, "_parent_canvas", None)
+                if canvas is None:
+                    return
+                bbox = canvas.bbox("all")
+                if not bbox:
+                    return
+                total_h = max(1, bbox[3] - bbox[1])
+                target_y = max(0, card.winfo_y() - 12)
+                canvas.yview_moveto(min(1.0, target_y / total_h))
+            except Exception:
+                pass
+
+        self.root.after(25, _scroll_to_card)
+
+    def _set_settings_update_dot(self, visible: bool) -> None:
+        if hasattr(self, "_brand_version_btn"):
+            if visible:
+                theme.set_cfg(
+                    self._brand_version_btn,
+                    fg_color=theme.CHIP_BLUE_BG,
+                    hover_color=theme.BLUE,
+                    border_color=theme.BLUE,
+                    text_color=theme.BLUE_FG,
+                    text=f"↑ v{APP_VERSION}",
+                )
+            else:
+                theme.set_cfg(
+                    self._brand_version_btn,
+                    fg_color=theme.CHIP_IDL_BG,
+                    hover_color=theme.HOVER,
+                    border_color=theme.BORDER,
+                    text_color=theme.CHIP_IDL_FG,
+                    text=f"v{APP_VERSION}",
+                )
+        if not hasattr(self, "_nav_update_dot"):
+            return
+        if visible:
+            theme.set_cfg(
+                self._nav_update_dot,
+                fg_color=theme.CARD_2 if self._active_nav == "settings" else theme.SIDE,
+            )
+            if not self._nav_update_dot.winfo_manager():
+                self._nav_update_dot.place(relx=0.92, rely=0.5, anchor="e")
+        else:
+            if self._nav_update_dot.winfo_manager():
+                self._nav_update_dot.place_forget()
+
+    def _on_auto_update_toggled(self) -> None:
+        self.storage.auto_check_updates = bool(self._auto_update_var.get())
+        try:
+            self.storage.save()
+        except Exception as exc:
+            self._append_log(f"[Updater] Could not save auto-check setting: {exc}")
+
+    def _check_rollback_notice_on_startup(self) -> None:
+        try:
+            notice = app_updater.pop_last_rollback_notice()
+        except Exception:
+            notice = ""
+        if notice:
+            self._append_log(f"[Updater] WARNING: {notice}")
+            self.show_toast(notice, kind="warn", duration_ms=6500)
+
+    def _maybe_auto_check_updates(self) -> None:
+        if self.storage.auto_check_updates:
+            self.check_for_updates(manual=False)
+
+    def check_for_updates(self, *, manual: bool = False) -> None:
+        if self._update_checking or self._update_installing:
+            return
+        self._update_checking = True
+        if hasattr(self, "_update_check_btn"):
+            theme.set_cfg(self._update_check_btn, state="disabled", text="Checking…")
+            theme.set_cfg(self._update_status_pill, fg_color=theme.CHIP_IDL_BG)
+            theme.set_cfg(self._update_status_pill_lbl, text="Checking…", text_color=theme.CHIP_IDL_FG)
+
+        def _worker() -> None:
+            res = app_updater.check_for_updates()
+            self.post("update_checked", res, manual)
+
+        threading.Thread(target=_worker, name="UpdateCheck", daemon=True).start()
+
+    def _render_update_result(self, res: app_updater.UpdateCheckResult, manual: bool) -> None:
+        self._update_checking = False
+        self._update_result = res
+        if hasattr(self, "_update_check_btn"):
+            theme.set_cfg(self._update_check_btn, state="normal", text="Check for updates")
+
+        if res.status == "up_to_date":
+            self._set_settings_update_dot(False)
+            theme.set_cfg(self._update_status_pill, fg_color=theme.CHIP_RUN_BG)
+            theme.set_cfg(
+                self._update_status_pill_lbl, text="● Up to date", text_color=theme.CHIP_RUN_FG
+            )
+            if self._update_detail_panel.winfo_manager():
+                self._update_detail_panel.pack_forget()
+            if manual:
+                self.show_toast(res.message or f"You're up to date (v{res.current_app_version})", kind="ok")
+            return
+
+        if res.status == "error":
+            self._set_settings_update_dot(False)
+            theme.set_cfg(self._update_status_pill, fg_color=theme.CHIP_LCH_BG)
+            theme.set_cfg(
+                self._update_status_pill_lbl, text="Check failed", text_color=theme.CHIP_LCH_FG
+            )
+            if self._update_detail_panel.winfo_manager():
+                self._update_detail_panel.pack_forget()
+            if manual:
+                self.show_toast(f"Update check failed: {res.message}", kind="warn", duration_ms=5000)
+                self._append_log(f"[Updater] Warning: {res.message}")
+            return
+
+        manifest = res.manifest
+        if manifest is None:
+            return
+
+        self._set_settings_update_dot(True)
+        is_frozen = bool(getattr(sys, "frozen", False))
+
+        if res.status == "patch_available":
+            kb = max(1, round(manifest.patch_size / 1024)) if manifest.patch_size else 0
+            size_txt = f"{kb} KB fast patch" if kb else "fast Python patch"
+            theme.set_cfg(self._update_status_pill, fg_color=theme.CHIP_BLUE_BG)
+            theme.set_cfg(
+                self._update_status_pill_lbl,
+                text=f"v{manifest.app_version} available",
+                text_color=theme.BLUE_FG,
+            )
+            self._update_detail_title.configure(
+                text=f"✨ v{manifest.app_version} available ({size_txt} — no .exe rebuild needed)"
+            )
+            btn_txt = "Update & Restart" if is_frozen else "Open Release Page"
+        else:
+            mb = f"{manifest.exe_size / (1024 * 1024):.1f} MB" if manifest.exe_size else "full .exe"
+            theme.set_cfg(self._update_status_pill, fg_color=theme.CHIP_LCH_BG)
+            theme.set_cfg(
+                self._update_status_pill_lbl,
+                text=f"Runtime v{manifest.min_runtime_version} needed",
+                text_color=theme.CHIP_LCH_FG,
+            )
+            self._update_detail_title.configure(
+                text=f"⬆ v{manifest.app_version} requires new .exe runtime ({mb})"
+            )
+            can_swap = is_frozen and bool(manifest.exe_url and manifest.exe_sha256)
+            btn_txt = "Download .exe & Restart" if can_swap else "Open Release Page"
+
+        notes = manifest.changelog or "Bug fixes and improvements."
+        if not is_frozen:
+            notes = f"{notes}\n\n(Running from source — run 'git pull' or open the GitHub Release page.)"
+        self._update_changelog_lbl.configure(text=notes)
+        theme.set_cfg(self._update_install_btn, text=btn_txt, state="normal")
+        if not self._update_detail_panel.winfo_manager():
+            self._update_detail_panel.pack(fill="x", padx=16, pady=(0, 14))
+
+        if not manual:
+            self.show_toast(
+                f"Update available: v{manifest.app_version} — open Settings to update",
+                kind="info",
+                duration_ms=5500,
+            )
+        else:
+            self.show_toast(f"Update available: v{manifest.app_version}", kind="ok")
+
+    def _on_install_update_clicked(self) -> None:
+        if self._update_installing or self._update_result is None or self._update_result.manifest is None:
+            return
+        res = self._update_result
+        manifest = res.manifest
+        is_frozen = bool(getattr(sys, "frozen", False))
+
+        if not is_frozen or (res.status == "exe_required" and not (manifest.exe_url and manifest.exe_sha256)):
+            webbrowser.open(manifest.release_url or RELEASES_PAGE_URL)
+            self._append_log(f"[Updater] Opened release page for v{manifest.app_version}.")
+            return
+
+        self._update_installing = True
+        theme.set_cfg(self._update_install_btn, state="disabled", text="Updating…")
+        theme.set_cfg(self._update_check_btn, state="disabled")
+        self._update_progress_bar.set(0)
+        self._update_progress_bar.pack(fill="x", pady=(0, 4))
+        self._update_progress_lbl.configure(text="Starting download…")
+        self._update_progress_lbl.pack(anchor="w")
+
+        def _on_prog(done: int, total: int) -> None:
+            self.post("update_progress", done, total)
+
+        def _worker() -> None:
+            try:
+                udir = app_updater.get_updates_dir()
+                staging = udir / "staging"
+                if res.status == "patch_available":
+                    zip_dest = staging / f"app_patch_{manifest.app_version}.zip"
+                    app_updater.download_and_verify(
+                        manifest.patch_url,
+                        zip_dest,
+                        manifest.patch_sha256,
+                        on_progress=_on_prog,
+                    )
+                    app_updater.apply_python_patch(zip_dest, manifest.app_version, updates_dir=udir)
+                    zip_dest.unlink(missing_ok=True)
+                    self.post("update_ready", "patch", manifest.app_version, None)
+                else:
+                    exe_dest = staging / f"RobloxMultiManager_{manifest.app_version}.exe"
+                    app_updater.download_and_verify(
+                        manifest.exe_url,
+                        exe_dest,
+                        manifest.exe_sha256,
+                        on_progress=_on_prog,
+                        timeout=120.0,
+                    )
+                    swap_script = app_updater.stage_exe_update(
+                        exe_dest,
+                        Path(sys.executable),
+                        manifest.exe_sha256,
+                        updates_dir=udir,
+                    )
+                    self.post("update_ready", "exe", manifest.app_version, str(swap_script))
+            except Exception as exc:
+                self.post("update_error", str(exc))
+
+        threading.Thread(target=_worker, name="UpdateInstall", daemon=True).start()
+
+    def _finish_update_and_restart(self, kind: str, version: str, swap_script: str | None) -> None:
+        self._update_installing = False
+        self._append_log(f"[Updater] Installed v{version} ({kind}); restarting…")
+        self.show_toast(f"Updated to v{version} — restarting…", kind="ok")
+
+        def _relaunch() -> None:
+            try:
+                if kind == "exe" and swap_script:
+                    app_updater.launch_exe_swapper(Path(swap_script))
+                else:
+                    flags = getattr(subprocess, "DETACHED_PROCESS", 0)
+                    subprocess.Popen([sys.executable], creationflags=flags, close_fds=True)
+            except Exception as exc:
+                self._append_log(f"[Updater] Failed to relaunch: {exc}")
+                return
+            if self._close_handler is not None:
+                self._close_handler()
+            else:
+                self.farm.shutdown()
+                self.root.destroy()
+
+        self.root.after(400, _relaunch)
 
     # ---------- Hotkey Config Center (Settings Card) ----------
     def _build_hotkey_config_card(self, parent: tk.Misc) -> ctk.CTkFrame:
@@ -4928,6 +5394,32 @@ class App:
                     )
             else:
                 self._append_log("[Hotkey] All hotkey conflicts resolved.")
+        elif kind == "update_checked":
+            res, manual = args[0], bool(args[1]) if len(args) > 1 else False
+            self._render_update_result(res, manual=manual)
+        elif kind == "update_progress":
+            done, total = int(args[0]), int(args[1])
+            if hasattr(self, "_update_progress_bar"):
+                if total > 0:
+                    frac = min(1.0, max(0.0, done / total))
+                    self._update_progress_bar.set(frac)
+                    self._update_progress_lbl.configure(
+                        text=f"Downloading… {int(frac * 100)}% ({done // 1024} / {total // 1024} KB)"
+                    )
+                else:
+                    self._update_progress_lbl.configure(text=f"Downloading… {done // 1024} KB")
+        elif kind == "update_ready":
+            u_kind, u_ver, swap_script = args[0], args[1], args[2]
+            self._finish_update_and_restart(u_kind, u_ver, swap_script)
+        elif kind == "update_error":
+            err_msg = str(args[0])
+            self._update_installing = False
+            if hasattr(self, "_update_install_btn"):
+                theme.set_cfg(self._update_install_btn, state="normal", text="Retry Update")
+                theme.set_cfg(self._update_check_btn, state="normal")
+                self._update_progress_lbl.configure(text=f"Error: {err_msg}")
+            self._append_log(f"[Updater] Error: {err_msg}")
+            self.show_toast(f"Update failed: {err_msg}", kind="err", duration_ms=5500)
         elif kind == "done":
             self._set_busy(False)
 

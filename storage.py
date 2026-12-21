@@ -158,6 +158,7 @@ class Storage:
         self.saved_games: list[SavedGame] = []
         self.active_place_id: str = ""
         self.theme: str = "light"
+        self.auto_check_updates: bool = True
         self.hotkeys: HotkeyConfig = HotkeyConfig.defaults()
         # Event countdown timer (e.g. Steal An Egg 5-minute event cycle).
         self.event_anchor: float = 0.0  # epoch time at which a cycle ended
@@ -309,6 +310,7 @@ class Storage:
 
         t = data.get("theme", "light")
         theme_val = t if t in ("dark", "light") else "light"
+        auto_check_updates = bool(data.get("auto_check_updates", True))
         hotkeys_cfg = HotkeyConfig.from_dict(
             data.get("hotkeys"),
             legacy_respawn=data.get("respawn_hotkey"),
@@ -332,6 +334,7 @@ class Storage:
         self.saved_games = saved_games
         self.active_place_id = active_place_id
         self.theme = theme_val
+        self.auto_check_updates = auto_check_updates
         self.hotkeys = hotkeys_cfg
         self.event_anchor = event_anchor
         self.event_period = event_period
@@ -363,6 +366,7 @@ class Storage:
             ],
             "active_place_id": self.active_place_id,
             "theme": self.theme,
+            "auto_check_updates": self.auto_check_updates,
             "hotkeys": self.hotkeys.to_dict(),
             "event_anchor": self.event_anchor,
             "event_period": self.event_period,

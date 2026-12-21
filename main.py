@@ -166,6 +166,12 @@ def main() -> int:
         )
 
     app = App(root, storage)
+    try:
+        from core.updater import mark_boot_healthy
+
+        mark_boot_healthy()
+    except Exception:
+        pass
     for warn in storage.load_warnings:
         app.log(f"WARNING: {warn}")
     if storage.vault_error:
@@ -196,6 +202,7 @@ def main() -> int:
         except Exception:
             pass
 
+    app.set_close_handler(on_close)
     root.protocol("WM_DELETE_WINDOW", on_close)
     _center_and_fade_in(root)
     try:

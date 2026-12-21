@@ -1,0 +1,62 @@
+name: Build Thin Runtime EXE
+
+on:
+  push:
+    tags:
+      - "runtime-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.1.0)"
+        required: true
+      changelog:
+        description: "Release notes / changelog"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-exe:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies + PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build thin RobloxMultiManager.exe
+        run: |
+          pyinstaller --noconfirm --clean RobloxMultiManager.spec
+
+      - name: Build patch zip and combined update_manifest.json
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+          INPUT_CHANGELOG: ${{ inputs.changelog }}
+        run: |
+          $notes = $env:INPUT_CHANGELOG
+          if (-not $notes) { $notes = (git log -1 --pretty=%B) -join "`n" }
+          python scripts/build_patch.py --out dist --tag $env:TAG_NAME --changelog $notes --exe dist/RobloxMultiManager.exe
+
+      - name: Publish GitHub Release with EXE + Patch
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: "Roblox Multi-Account Manager ${{ inputs.tag || github.ref_name }}"
+          generate_release_notes: true
+          files: |
+            dist/RobloxMultiManager.exe
+            dist/app_patch_*.zip
+            dist/update_manifest.json

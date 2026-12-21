@@ -1,0 +1,50 @@
+name: Publish Fast Python Patch
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      changelog:
+        description: "Release notes / changelog"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  publish-patch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Build hot-patch zip and update_manifest.json
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          INPUT_CHANGELOG: ${{ inputs.changelog }}
+        run: |
+          NOTES="$INPUT_CHANGELOG"
+          if [ -z "$NOTES" ]; then
+            NOTES=$(git log -1 --pretty=%B)
+          fi
+          python scripts/build_patch.py --out dist --tag "$TAG_NAME" --changelog "$NOTES"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: "Roblox Multi-Account Manager ${{ github.ref_name }}"
+          generate_release_notes: true
+          files: |
+            dist/app_patch_*.zip
+            dist/update_manifest.json
