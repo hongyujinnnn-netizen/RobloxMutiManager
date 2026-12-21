@@ -9,6 +9,7 @@ from pathlib import Path
 from core.models import (
     ActionType,
     AppSettings,
+    AutoMineConfig,
     FarmRule,
     FishingConfig,
     MatchMode,
@@ -59,16 +60,19 @@ def save_profile(
     settings: AppSettings,
     fishing: FishingConfig | None = None,
     active_task: TaskMode = TaskMode.SWITCH_HIT,
+    auto_mine: AutoMineConfig | None = None,
 ) -> Path:
     path = get_profile_path(profile_name)
     fish_cfg = fishing if fishing is not None else FishingConfig()
+    mine_cfg = auto_mine if auto_mine is not None else AutoMineConfig()
     payload = {
-        "version": 3,
+        "version": 4,
         "profile_name": sanitize_profile_name(profile_name),
         "active_task": active_task.value,
         "settings": settings.to_dict(),
         "switch_hit": switch_hit.to_dict(),
         "fishing": fish_cfg.to_dict(),
+        "auto_mine": mine_cfg.to_dict(),
         "screen_rule": screen_rule.to_dict(),
     }
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -77,7 +81,7 @@ def save_profile(
 
 def load_profile(
     profile_name: str,
-) -> tuple[TaskMode, SwitchHitConfig, FishingConfig, FarmRule, AppSettings]:
+) -> tuple[TaskMode, SwitchHitConfig, FishingConfig, FarmRule, AppSettings, AutoMineConfig]:
     path = get_profile_path(profile_name)
     safe_name = sanitize_profile_name(profile_name)
     if not path.exists():
@@ -87,6 +91,7 @@ def load_profile(
             FishingConfig(),
             create_default_screen_rule(),
             AppSettings(last_profile_name=safe_name),
+            AutoMineConfig(),
         )
 
     raw = json.loads(path.read_text(encoding="utf-8"))
@@ -101,6 +106,7 @@ def load_profile(
 
     switch_hit = SwitchHitConfig.from_dict(raw.get("switch_hit"))
     fishing = FishingConfig.from_dict(raw.get("fishing"))
+    auto_mine = AutoMineConfig.from_dict(raw.get("auto_mine"))
 
     if "screen_rule" in raw and isinstance(raw["screen_rule"], dict):
         screen_rule = FarmRule.from_dict(raw["screen_rule"])
@@ -109,4 +115,4 @@ def load_profile(
     else:
         screen_rule = create_default_screen_rule()
 
-    return active_task, switch_hit, fishing, screen_rule, settings
+    return active_task, switch_hit, fishing, screen_rule, settings, auto_mine

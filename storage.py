@@ -20,6 +20,9 @@ import win32cred
 import win32crypt
 import win32timezone  # noqa: F401  # needed by CredRead (LastWritten) in PyInstaller builds
 
+from core.hotkey_registry import HotkeyConfig
+from core.models import RespawnHotkeyConfig
+
 # Legacy path (v1) next to the script/.exe, used only for one-time migration.
 _APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 _LEGACY_DATA_FILE = _APP_DIR / "accounts.json"
@@ -155,6 +158,7 @@ class Storage:
         self.saved_games: list[SavedGame] = []
         self.active_place_id: str = ""
         self.theme: str = "light"
+        self.hotkeys: HotkeyConfig = HotkeyConfig.defaults()
         # Event countdown timer (e.g. Steal An Egg 5-minute event cycle).
         self.event_anchor: float = 0.0  # epoch time at which a cycle ended
         self.event_period: int = 300  # seconds
@@ -162,6 +166,14 @@ class Storage:
         self._vault_locked: bool = False
         self.read_only: bool = False
         self.load_warnings: list[str] = []
+
+    @property
+    def respawn_hotkey(self) -> RespawnHotkeyConfig:
+        return self.hotkeys.to_respawn_config()
+
+    @respawn_hotkey.setter
+    def respawn_hotkey(self, cfg: RespawnHotkeyConfig) -> None:
+        self.hotkeys.apply_respawn_config(cfg)
 
     def _load_vault(self) -> dict[str, str]:
         if not self.vault_path.exists():
@@ -297,6 +309,10 @@ class Storage:
 
         t = data.get("theme", "light")
         theme_val = t if t in ("dark", "light") else "light"
+        hotkeys_cfg = HotkeyConfig.from_dict(
+            data.get("hotkeys"),
+            legacy_respawn=data.get("respawn_hotkey"),
+        )
 
         try:
             event_anchor = float(data.get("event_anchor", 0.0) or 0.0)
@@ -316,6 +332,7 @@ class Storage:
         self.saved_games = saved_games
         self.active_place_id = active_place_id
         self.theme = theme_val
+        self.hotkeys = hotkeys_cfg
         self.event_anchor = event_anchor
         self.event_period = event_period
         self.load_warnings = load_warnings
@@ -346,6 +363,7 @@ class Storage:
             ],
             "active_place_id": self.active_place_id,
             "theme": self.theme,
+            "hotkeys": self.hotkeys.to_dict(),
             "event_anchor": self.event_anchor,
             "event_period": self.event_period,
         }

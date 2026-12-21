@@ -21,6 +21,7 @@ A lightweight Windows desktop application built with Python and `tkinter` for se
   - [2. Adding & Managing Accounts](#2-adding--managing-accounts)
   - [3. Launching & Server Modes](#3-launching--server-modes)
   - [4. Server Hop, Rejoin & Saved Servers](#4-server-hop-rejoin--saved-servers)
+  - [5. Hotkey Config](#5-hotkey-config)
 - [Security & Data Storage](#security--data-storage)
 - [Troubleshooting](#troubleshooting)
   - [Common Issues](#common-issues)
@@ -33,11 +34,12 @@ A lightweight Windows desktop application built with Python and `tkinter` for se
 
 - **True Multi-Instance Launching** — Acquires `ROBLOX_singletonMutex` before any client starts so multiple `RobloxPlayerBeta.exe` processes can run side by side.
 - **Smart Server Modes** — Join via **Auto (Default)**, **Random Server**, **Lowest Players**, or **Same Server** (places all launched accounts into one shared public server with enough free slots).
-- **Server Hop & Rejoin** — Hop running/selected accounts to a new non-full public server (avoiding their current `jobId`), or rejoin the exact server instance they were last in.
+- **Fast Server Hop & Rejoin** — Hop running/selected accounts to a new non-full public server using persistent HTTP keep-alive sessions, cached `x-csrf-token` 1-POST tickets, parallel ticket + 3-wide `gamejoin` probing, background standby pre-verification, a 20-server anti-bounce visited history, direct Win32 process termination, and direct `RobloxPlayerBeta.exe` launching.
 - **Saved Servers** — Bookmark a `Place ID` + `Server Job ID` (auto-filled from an active account or entered manually) and join it later in one click.
 - **Server Joinability Verification** — Pre-checks candidate public servers via Roblox's `gamejoin` API (`UdmuxEndpoints` check) to avoid dead servers and Error Code `279`.
 - **Encrypted Credential Vault** — `.ROBLOSECURITY` cookies are encrypted with Windows DPAPI and a per-user random 32-byte key stored in Windows Credential Manager—never saved in plaintext or in `accounts.json`.
 - **Live Process Tracking** — Detects newly spawned `RobloxPlayerBeta.exe` PIDs, ignores background tray/crash-handler processes, monitors running clients, and provides a one-click **Close all** action.
+- **Hotkey Config Center** — Manage and rebind all global shortcuts in **Settings → Hotkey Config** (Start/Stop Farm, Emergency Stop, Fast Respawn, Hop Server, and Rejoin Server) with modifier chord support (`Ctrl+H`, `Alt+F5`), double-press safety for server hops, and automatic overlap detection.
 - **Modern UI** — Dark and Light themes (with Windows dark title bar support), account context menu (right-click), masked cookie display (`****abcd`), and a timestamped activity log.
 
 ---
@@ -127,6 +129,26 @@ Account statuses transition through: `Idle` → `Launching` → `Running` (or `E
 - **Server Hop**: Moves selected (or running/all) accounts to a different joinable public server for the current Place ID, excluding each account's current `jobId`.
 - **Rejoin**: Relaunches selected (or running/all) accounts back into their last recorded `jobId`.
 - **Saved Servers**: Click **`Save Server`** to bookmark a server name, Place ID, and Job ID (auto-filled from a selected/running account when available). Select a bookmark from **SAVED SERVERS** and click **`Join Saved`** to send accounts straight to that instance.
+
+### 5. Hotkey Config
+
+Open **Settings → Hotkey Config** (the top card in Settings) to configure every global keyboard shortcut in one place. Changes apply live with no restart.
+
+| Action | Default | Trigger | Scope | Notes |
+|---|---|---|---|---|
+| **Start / Stop Farm** | `F6` | Press | Global | Toggles the Farm engine; button labels update dynamically |
+| **Emergency Stop** | `F8` | Press | Global | Always enabled for safety (cannot be disabled or unbound) |
+| **Fast Respawn** | `Shift` | Tap alone (≤ 350 ms) | Roblox focused | Sends `Esc → R → Enter` hardware scan codes; pauses/resumes Farm |
+| **Hop Server** | `F5` | Press (optional Double-press) | Roblox focused | Hops the focused Roblox window's account (or selected/running accounts) |
+| **Rejoin Server** | *(unbound)* | Press (optional Double-press) | Roblox focused | Rejoins the focused Roblox window's account back into its last server |
+
+- **Rebinding & Chords**: Click any key chip (or `✎`) and press a key or modifier combo (e.g. `Ctrl+H`, `Alt+F5`). Press `Esc` to cancel, or `Backspace`/`Delete` to unbind. Click **Reset all** to restore defaults.
+- **In-game HUD & Optional Double-press**: Pressing the Hop/Rejoin hotkey inside Roblox displays a non-focus-stealing topmost HUD banner over Roblox so you get immediate confirmation while the new server is fetched. You can optionally check **Double-press** on the row to require two presses within 750 ms, or expand `▸` to switch the hop target (**Focused window** vs **Selected / running**) and adjust the cooldown (default 4 s).
+- **Automatic overlap protection**: Duplicate bindings between enabled actions, system shortcuts (`Alt+F4`, `Alt+Tab`, `Ctrl+Esc`, `Ctrl+Alt+Del`, `Win+*`), bare Roblox reserved/movement keys (`W`/`A`/`S`/`D`/`Space`/arrows/`I`/`O`/`/`/`Tab`/`F9`/`F11`/`Backspace`/`` ` ``/`Shift+WASD`), bare respawn keys (`Esc`/`R`/`Enter`), Farm hotbar slots (`1`–`0`), and Farm Anti-AFK / screen-rule keys are blocked. Any conflicting hotkey is highlighted in red and automatically disabled until changed.
+- **Notes**:
+  - If the Roblox `Esc` menu is already open when triggering Fast Respawn, `Esc` closes the menu instead of respawning.
+  - When using `Shift` for Fast Respawn, disable **Shift Lock Switch** in Roblox settings or rebind to another key.
+  - If Farm is running on the window you hop from, Farm stops automatically before the hop begins.
 
 ---
 

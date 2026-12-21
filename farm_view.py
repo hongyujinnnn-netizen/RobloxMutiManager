@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 _FOCUSED_TARGET_LABEL = "Focused Roblox window"
 _TASK_SWITCH_HIT_LABEL = "Switch Hit"
 _TASK_FISHING_LABEL = "Fishing"
+_TASK_AUTO_MINE_LABEL = "Auto Mine"
 _MINI_LOG_MAX_LINES = 60
 _SAVE_DEBOUNCE_MS = 600
 
@@ -53,6 +54,7 @@ class FarmView(ctk.CTkFrame):
         self._build_shell()
         self._build_switch_hit_panel()
         self._build_fishing_panel()
+        self._build_auto_mine_panel()
         self._build_status_panel()
         self.populate_from_config()
         self.refresh_targets()
@@ -62,14 +64,22 @@ class FarmView(ctk.CTkFrame):
     # Helpers for task mode labels (avoids top-level core.* imports)
     # ------------------------------------------------------------------
 
-    def _is_switch_hit_active(self) -> bool:
+    def _active_task_value(self) -> str:
         mode = self.controller.active_task
         if mode is None:
-            return True
-        return getattr(mode, "value", str(mode)) == "switch_hit"
+            return "switch_hit"
+        return str(getattr(mode, "value", str(mode))).strip().lower()
+
+    def _is_switch_hit_active(self) -> bool:
+        return self._active_task_value() == "switch_hit"
 
     def _task_label(self) -> str:
-        return _TASK_SWITCH_HIT_LABEL if self._is_switch_hit_active() else _TASK_FISHING_LABEL
+        val = self._active_task_value()
+        if val == "fishing":
+            return _TASK_FISHING_LABEL
+        if val == "auto_mine":
+            return _TASK_AUTO_MINE_LABEL
+        return _TASK_SWITCH_HIT_LABEL
 
     def _task_mode_from_label(self, label: str) -> Any:
         task_enum = getattr(self.controller, "_TaskMode", None)
@@ -77,6 +87,8 @@ class FarmView(ctk.CTkFrame):
             return self.controller.active_task
         if label == _TASK_FISHING_LABEL:
             return task_enum.FISHING
+        if label == _TASK_AUTO_MINE_LABEL:
+            return task_enum.AUTO_MINE
         return task_enum.SWITCH_HIT
 
     # ------------------------------------------------------------------
@@ -102,7 +114,7 @@ class FarmView(ctk.CTkFrame):
         ).pack(anchor="w")
         ctk.CTkLabel(
             left,
-            text="Auto Switch Hit & Fishing for the focused Roblox client",
+            text="Auto Switch Hit, Fishing & Auto Mine for the focused Roblox client",
             font=(self.font, 12),
             text_color=theme.TEXT_DIM,
             anchor="w",
@@ -113,7 +125,7 @@ class FarmView(ctk.CTkFrame):
 
         self.start_btn = ctk.CTkButton(
             right,
-            text="▶ Start  F6",
+            text=self._format_start_label(),
             width=124,
             height=34,
             corner_radius=8,
@@ -201,7 +213,7 @@ class FarmView(ctk.CTkFrame):
         ).pack(anchor="w")
         ctk.CTkLabel(
             hdr_left,
-            text="Auto Switch Hit & Fishing for the focused Roblox client",
+            text="Auto Switch Hit, Fishing & Auto Mine for the focused Roblox client",
             height=16,
             font=(self.font, 12),
             text_color=theme.TEXT_DIM,
@@ -213,7 +225,7 @@ class FarmView(ctk.CTkFrame):
 
         self.start_btn = ctk.CTkButton(
             hdr_right,
-            text="▶ Start  F6",
+            text=self._format_start_label(),
             width=124,
             height=34,
             corner_radius=8,
@@ -252,7 +264,7 @@ class FarmView(ctk.CTkFrame):
         self.task_seg_var = tk.StringVar(value=self._task_label())
         self.task_seg = ctk.CTkSegmentedButton(
             task_row,
-            values=[_TASK_SWITCH_HIT_LABEL, _TASK_FISHING_LABEL],
+            values=[_TASK_SWITCH_HIT_LABEL, _TASK_FISHING_LABEL, _TASK_AUTO_MINE_LABEL],
             variable=self.task_seg_var,
             command=self._on_task_changed,
             height=30,
@@ -280,12 +292,16 @@ class FarmView(ctk.CTkFrame):
         )
         self.config_area.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
         self.config_area.grid_columnconfigure(0, weight=1)
+        theme.enable_smooth_scroll(self.config_area)
 
         self.switch_hit_panel = ctk.CTkFrame(self.config_area, fg_color="transparent")
         self.switch_hit_panel.grid_columnconfigure(0, weight=1)
 
         self.fishing_panel = ctk.CTkFrame(self.config_area, fg_color="transparent")
         self.fishing_panel.grid_columnconfigure(0, weight=1)
+
+        self.auto_mine_panel = ctk.CTkFrame(self.config_area, fg_color="transparent")
+        self.auto_mine_panel.grid_columnconfigure(0, weight=1)
 
         # Right column: fixed-width live status card (sized to content)
         self.status_panel = ctk.CTkFrame(
@@ -2455,6 +2471,454 @@ class FarmView(ctk.CTkFrame):
         finally:
             self._fi_syncing = False
 
+    # ------------------------------------------------------------------
+    # Auto Mine panel (_am_*)
+    # ------------------------------------------------------------------
+
+    def _build_auto_mine_panel(self) -> None:
+        """Build Auto Mine config cards inside `self.auto_mine_panel`."""
+        from core.models import AUTO_MINE_WAIT_PRESETS
+
+        self._AUTO_MINE_WAIT_PRESETS = AUTO_MINE_WAIT_PRESETS
+        self._am_syncing = False
+        self._am_built = True
+
+        # Card 1: Ore Wait
+        _, c1 = self._sh_make_card(self.auto_mine_panel)
+        ctk.CTkLabel(
+            c1,
+            text="Ore wait",
+            font=(self.font, 13, "bold"),
+            text_color=theme.TEXT,
+            anchor="w",
+        ).pack(anchor="w", pady=(0, 2))
+
+        am_desc = ctk.CTkLabel(
+            c1,
+            text="Moves closer to the nearest ore and waits while your character auto-mines it.",
+            font=(self.font, 11),
+            text_color=theme.TEXT_DIM,
+            anchor="w",
+            justify="left",
+        )
+        am_desc.pack(fill="x", anchor="w", pady=(0, 10))
+        c1.bind(
+            "<Configure>",
+            lambda e, lbl=am_desc: lbl.configure(wraplength=max(220, int(e.width) - 4)),
+            add="+",
+        )
+
+        preset_values = list(AUTO_MINE_WAIT_PRESETS.keys()) + ["Custom"]
+        self._am_wait_preset_var = tk.StringVar(value="2.5s")
+        self._am_wait_preset_seg = ctk.CTkSegmentedButton(
+            c1,
+            values=preset_values,
+            variable=self._am_wait_preset_var,
+            command=self._am_on_wait_preset,
+            height=30,
+            corner_radius=8,
+            fg_color=theme.CARD_2,
+            selected_color=theme.BLUE,
+            selected_hover_color=theme.BLUE_HOVER,
+            unselected_color=theme.CARD_2,
+            unselected_hover_color=theme.HOVER,
+            text_color=theme.TEXT,
+            font=(self.font, 12, "bold"),
+        )
+        self._am_wait_preset_seg.pack(anchor="w", pady=(0, 10))
+
+        wait_row = ctk.CTkFrame(c1, fg_color="transparent")
+        wait_row.pack(fill="x", pady=(0, 8))
+        ctk.CTkLabel(
+            wait_row,
+            text="Wait near ore (s)",
+            font=(self.font, 12),
+            text_color=theme.TEXT_DIM,
+        ).pack(side="left", padx=(0, 10))
+
+        spin_row = ctk.CTkFrame(wait_row, fg_color="transparent")
+        spin_row.pack(side="left")
+        ctk.CTkButton(
+            spin_row,
+            text="−",
+            width=28,
+            height=28,
+            corner_radius=6,
+            fg_color=theme.CARD_2,
+            hover_color=theme.HOVER,
+            border_width=1,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT,
+            font=(self.font, 13, "bold"),
+            command=lambda: self._am_step_wait(-0.5),
+        ).pack(side="left")
+
+        self._am_wait_var = tk.StringVar(value="2.5")
+        self._am_wait_entry = self._sh_make_entry(
+            spin_row, self._am_wait_var, width=58, justify="center"
+        )
+        self._am_wait_entry.pack(side="left", padx=4)
+        self._am_bind_float_entry(
+            self._am_wait_entry,
+            self._am_wait_var,
+            "mine_wait_sec",
+            min_val=0.0,
+            max_val=15.0,
+            decimals=1,
+            affects_preset=True,
+        )
+
+        ctk.CTkButton(
+            spin_row,
+            text="+",
+            width=28,
+            height=28,
+            corner_radius=6,
+            fg_color=theme.CARD_2,
+            hover_color=theme.HOVER,
+            border_width=1,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT,
+            font=(self.font, 13, "bold"),
+            command=lambda: self._am_step_wait(0.5),
+        ).pack(side="left")
+
+        self._am_early_leave_var = tk.BooleanVar(value=False)
+        self._am_early_leave_cb = ctk.CTkCheckBox(
+            c1,
+            text="Move on early if ore disappears",
+            variable=self._am_early_leave_var,
+            command=self._am_on_early_leave_changed,
+            checkbox_width=18,
+            checkbox_height=18,
+            corner_radius=4,
+            fg_color=theme.BLUE,
+            hover_color=theme.BLUE_HOVER,
+            text_color=theme.TEXT,
+            font=(self.font, 12),
+        )
+        self._am_early_leave_cb.pack(anchor="w")
+
+        # Card 2: Smart Camera & Movement
+        _, c2 = self._sh_make_card(self.auto_mine_panel)
+        ctk.CTkLabel(
+            c2,
+            text="Movement & Smart Camera",
+            font=(self.font, 13, "bold"),
+            text_color=theme.TEXT,
+            anchor="w",
+        ).pack(anchor="w", pady=(0, 8))
+
+        self._am_smart_cam_var = tk.BooleanVar(value=True)
+        self._am_smart_cam_cb = ctk.CTkCheckBox(
+            c2,
+            text="Smart camera",
+            variable=self._am_smart_cam_var,
+            command=self._am_on_smart_camera_changed,
+            checkbox_width=18,
+            checkbox_height=18,
+            corner_radius=4,
+            fg_color=theme.BLUE,
+            hover_color=theme.BLUE_HOVER,
+            text_color=theme.TEXT,
+            font=(self.font, 12),
+        )
+        self._am_smart_cam_cb.pack(anchor="w", pady=(0, 2))
+
+        cam_hint = ctk.CTkLabel(
+            c2,
+            text="Sets bird's-eye overview on start, centers distant ores, and sweeps camera when searching.",
+            font=(self.font, 11),
+            text_color=theme.TEXT_DIM,
+            anchor="w",
+            justify="left",
+        )
+        cam_hint.pack(fill="x", anchor="w", pady=(0, 10))
+        c2.bind(
+            "<Configure>",
+            lambda e, lbl=cam_hint: lbl.configure(wraplength=max(220, int(e.width) - 4)),
+            add="+",
+        )
+
+        mv_grid = ctk.CTkFrame(c2, fg_color="transparent")
+        mv_grid.pack(fill="x")
+        mv_grid.grid_columnconfigure(0, weight=1)
+        mv_grid.grid_columnconfigure(1, weight=1)
+        mv_grid.grid_columnconfigure(2, weight=1)
+
+        # Row 0: Step (ms), Pause (ms), Near distance
+        step_col = ctk.CTkFrame(mv_grid, fg_color="transparent")
+        step_col.grid(row=0, column=0, sticky="w", padx=(0, 8), pady=(0, 8))
+        ctk.CTkLabel(
+            step_col,
+            text="Step (ms)",
+            font=(self.font, 11),
+            text_color=theme.TEXT_DIM,
+        ).pack(anchor="w", pady=(0, 4))
+        self._am_step_var = tk.StringVar(value="320")
+        self._am_step_entry = self._sh_make_entry(step_col, self._am_step_var, width=82)
+        self._am_step_entry.pack(anchor="w")
+        self._am_bind_int_entry(
+            self._am_step_entry, self._am_step_var, "move_step_ms", min_val=120, max_val=2000
+        )
+
+        pause_col = ctk.CTkFrame(mv_grid, fg_color="transparent")
+        pause_col.grid(row=0, column=1, sticky="w", padx=(0, 8), pady=(0, 8))
+        ctk.CTkLabel(
+            pause_col,
+            text="Pause (ms)",
+            font=(self.font, 11),
+            text_color=theme.TEXT_DIM,
+        ).pack(anchor="w", pady=(0, 4))
+        self._am_pause_var = tk.StringVar(value="250")
+        self._am_pause_entry = self._sh_make_entry(pause_col, self._am_pause_var, width=82)
+        self._am_pause_entry.pack(anchor="w")
+        self._am_bind_int_entry(
+            self._am_pause_entry, self._am_pause_var, "move_pause_ms", min_val=0, max_val=5000
+        )
+
+        rad_col = ctk.CTkFrame(mv_grid, fg_color="transparent")
+        rad_col.grid(row=0, column=2, sticky="w", pady=(0, 8))
+        ctk.CTkLabel(
+            rad_col,
+            text="Near distance",
+            font=(self.font, 11),
+            text_color=theme.TEXT_DIM,
+        ).pack(anchor="w", pady=(0, 4))
+        self._am_radius_var = tk.StringVar(value="0.09")
+        self._am_radius_entry = self._sh_make_entry(rad_col, self._am_radius_var, width=82)
+        self._am_radius_entry.pack(anchor="w")
+        self._am_bind_float_entry(
+            self._am_radius_entry,
+            self._am_radius_var,
+            "mine_radius",
+            min_val=0.05,
+            max_val=0.25,
+            decimals=2,
+            affects_preset=False,
+        )
+
+        # Row 1: Wall stuck timeout (s), Wall escape hold (ms)
+        stuck_col = ctk.CTkFrame(mv_grid, fg_color="transparent")
+        stuck_col.grid(row=1, column=0, sticky="w", padx=(0, 8))
+        ctk.CTkLabel(
+            stuck_col,
+            text="Wall stuck (s)",
+            font=(self.font, 11),
+            text_color=theme.TEXT_DIM,
+        ).pack(anchor="w", pady=(0, 4))
+        self._am_stuck_var = tk.StringVar(value="4.0")
+        self._am_stuck_entry = self._sh_make_entry(stuck_col, self._am_stuck_var, width=82)
+        self._am_stuck_entry.pack(anchor="w")
+        self._am_bind_float_entry(
+            self._am_stuck_entry,
+            self._am_stuck_var,
+            "wall_stuck_timeout_sec",
+            min_val=1.0,
+            max_val=30.0,
+            decimals=1,
+            affects_preset=False,
+        )
+
+        esc_col = ctk.CTkFrame(mv_grid, fg_color="transparent")
+        esc_col.grid(row=1, column=1, sticky="w", padx=(0, 8))
+        ctk.CTkLabel(
+            esc_col,
+            text="Wall escape (ms)",
+            font=(self.font, 11),
+            text_color=theme.TEXT_DIM,
+        ).pack(anchor="w", pady=(0, 4))
+        self._am_escape_var = tk.StringVar(value="900")
+        self._am_escape_entry = self._sh_make_entry(esc_col, self._am_escape_var, width=82)
+        self._am_escape_entry.pack(anchor="w")
+        self._am_bind_int_entry(
+            self._am_escape_entry, self._am_escape_var, "wall_escape_hold_ms", min_val=500, max_val=5000
+        )
+
+        # Card 3: Test detection
+        _, c3 = self._sh_make_card(self.auto_mine_panel)
+        ctk.CTkLabel(
+            c3,
+            text="Test detection",
+            font=(self.font, 13, "bold"),
+            text_color=theme.TEXT,
+            anchor="w",
+        ).pack(anchor="w", pady=(0, 2))
+
+        am_test_desc = ctk.CTkLabel(
+            c3,
+            text="Take one screenshot and check how many highlighted ores are visible.",
+            font=(self.font, 11),
+            text_color=theme.TEXT_DIM,
+            anchor="w",
+            justify="left",
+        )
+        am_test_desc.pack(fill="x", anchor="w", pady=(0, 8))
+        c3.bind(
+            "<Configure>",
+            lambda e, lbl=am_test_desc: lbl.configure(wraplength=max(220, int(e.width) - 4)),
+            add="+",
+        )
+
+        self._am_test_btn = ctk.CTkButton(
+            c3,
+            text="Test ore detection now",
+            width=180,
+            height=32,
+            corner_radius=8,
+            fg_color=theme.CARD_2,
+            hover_color=theme.HOVER,
+            border_width=1,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT,
+            font=(self.font, 12, "bold"),
+            command=self._am_on_test_ores,
+        )
+        self._am_test_btn.pack(anchor="w")
+
+        # Card 4: Shared collapsible Safety & Anti-AFK card
+        self._am_safety_card = self._build_safety_card(self.auto_mine_panel)
+
+        self._am_populate()
+
+    def _am_notify_change(self) -> None:
+        if self._am_syncing:
+            return
+        self._on_config_changed()
+
+    def _am_wait_preset_label(self, wait_sec: float) -> str:
+        for name, val in self._AUTO_MINE_WAIT_PRESETS.items():
+            if abs(float(wait_sec) - float(val)) < 0.05:
+                return name
+        return "Custom"
+
+    def _am_on_wait_preset(self, choice: str) -> None:
+        if self._am_syncing or not self.controller.available:
+            return
+        val = self._AUTO_MINE_WAIT_PRESETS.get(choice)
+        if val is None:
+            return
+        cfg = self.controller.auto_mine
+        cfg.mine_wait_sec = float(val)
+        self._am_wait_var.set(f"{cfg.mine_wait_sec:.1f}")
+        self._am_notify_change()
+
+    def _am_step_wait(self, delta: float) -> None:
+        if not self.controller.available:
+            return
+        cfg = self.controller.auto_mine
+        prev = round(float(cfg.mine_wait_sec), 1)
+        new_val = round(max(0.0, min(15.0, prev + delta)), 1)
+        cfg.mine_wait_sec = new_val
+        self._am_wait_var.set(f"{new_val:.1f}")
+        self._am_wait_preset_seg.set(self._am_wait_preset_label(new_val))
+        if new_val != prev:
+            self._am_notify_change()
+
+    def _am_on_early_leave_changed(self) -> None:
+        if self._am_syncing or not self.controller.available:
+            return
+        self.controller.auto_mine.early_leave_on_break = bool(self._am_early_leave_var.get())
+        self._am_notify_change()
+
+    def _am_on_smart_camera_changed(self) -> None:
+        if self._am_syncing or not self.controller.available:
+            return
+        self.controller.auto_mine.smart_camera = bool(self._am_smart_cam_var.get())
+        self._am_notify_change()
+
+    def _am_on_test_ores(self) -> None:
+        if not self.controller.available:
+            return
+        self._am_test_btn.configure(state="disabled", text="Testing…")
+        self.controller.test_ore_detection()
+
+    def _am_bind_int_entry(
+        self,
+        entry: ctk.CTkEntry,
+        var: tk.StringVar,
+        attr: str,
+        *,
+        min_val: int,
+        max_val: int,
+    ) -> None:
+        def _commit(_event: Any = None) -> None:
+            if self._am_syncing or not self.controller.available:
+                return
+            cfg = self.controller.auto_mine
+            prev = int(getattr(cfg, attr))
+            raw = var.get().strip()
+            try:
+                val = int(raw)
+            except ValueError:
+                var.set(str(prev))
+                return
+            val = max(min_val, min(max_val, val))
+            var.set(str(val))
+            if val != prev:
+                setattr(cfg, attr, val)
+                self._am_notify_change()
+
+        entry.bind("<FocusOut>", _commit, add="+")
+        entry.bind("<Return>", _commit, add="+")
+        entry.bind("<KP_Enter>", _commit, add="+")
+
+    def _am_bind_float_entry(
+        self,
+        entry: ctk.CTkEntry,
+        var: tk.StringVar,
+        attr: str,
+        *,
+        min_val: float,
+        max_val: float,
+        decimals: int = 1,
+        affects_preset: bool = False,
+    ) -> None:
+        def _commit(_event: Any = None) -> None:
+            if self._am_syncing or not self.controller.available:
+                return
+            cfg = self.controller.auto_mine
+            prev = round(float(getattr(cfg, attr)), decimals)
+            raw = var.get().strip()
+            try:
+                val = float(raw)
+            except ValueError:
+                var.set(f"{prev:.{decimals}f}")
+                return
+            if val != val or val in (float("inf"), float("-inf")):
+                var.set(f"{prev:.{decimals}f}")
+                return
+            val = round(max(min_val, min(max_val, val)), decimals)
+            var.set(f"{val:.{decimals}f}")
+            if val != prev:
+                setattr(cfg, attr, val)
+                if affects_preset:
+                    self._am_wait_preset_seg.set(self._am_wait_preset_label(val))
+                self._am_notify_change()
+
+        entry.bind("<FocusOut>", _commit, add="+")
+        entry.bind("<Return>", _commit, add="+")
+        entry.bind("<KP_Enter>", _commit, add="+")
+
+    def _am_populate(self) -> None:
+        """Sync all Auto Mine panel widgets from `self.controller.auto_mine`."""
+        if not self.controller.available or not getattr(self, "_am_built", False):
+            return
+        cfg = self.controller.auto_mine
+        self._am_syncing = True
+        try:
+            self._am_wait_var.set(f"{float(cfg.mine_wait_sec):.1f}")
+            self._am_wait_preset_seg.set(self._am_wait_preset_label(cfg.mine_wait_sec))
+            self._am_early_leave_var.set(bool(cfg.early_leave_on_break))
+            self._am_smart_cam_var.set(bool(cfg.smart_camera))
+            self._am_step_var.set(str(int(cfg.move_step_ms)))
+            self._am_pause_var.set(str(int(cfg.move_pause_ms)))
+            self._am_radius_var.set(f"{float(cfg.mine_radius):.2f}")
+            self._am_stuck_var.set(f"{float(cfg.wall_stuck_timeout_sec):.1f}")
+            self._am_escape_var.set(str(int(cfg.wall_escape_hold_ms)))
+        finally:
+            self._am_syncing = False
+
     def _build_status_panel(self) -> None:
         """Build Live Status & Stats inside `self.status_panel` (T7)."""
         self._st_built = True
@@ -2608,6 +3072,38 @@ class FarmView(ctk.CTkFrame):
             self._st_fi_group, "Catches", "0", pady=(1, 0)
         )
 
+        # -- Auto Mine stat group --
+        self._st_am_group = ctk.CTkFrame(
+            self._st_stats_container, fg_color="transparent"
+        )
+        self._st_ores_mined_lbl = self._st_make_stat_row(
+            self._st_am_group, "Ores mined", "0"
+        )
+        self._st_ores_vis_lbl = self._st_make_stat_row(
+            self._st_am_group, "Ores visible", "0"
+        )
+        am_act_row = ctk.CTkFrame(self._st_am_group, fg_color="transparent")
+        am_act_row.pack(fill="x", pady=(1, 0))
+        ctk.CTkLabel(
+            am_act_row,
+            text="Action",
+            height=17,
+            font=(self.font, 12),
+            text_color=theme.TEXT_DIM,
+            anchor="w",
+        ).pack(side="left", anchor="n")
+        self._st_am_action_lbl = ctk.CTkLabel(
+            am_act_row,
+            text="—",
+            height=17,
+            font=(self.font, 12, "bold"),
+            text_color=theme.TEXT_DIM,
+            wraplength=175,
+            justify="right",
+            anchor="e",
+        )
+        self._st_am_action_lbl.pack(side="right", fill="x", expand=True, padx=(8, 0))
+
         # Row 3: Divider
         ctk.CTkFrame(
             self.status_panel,
@@ -2665,15 +3161,11 @@ class FarmView(ctk.CTkFrame):
             return
         clean = str(slot or "").strip()
         if clean:
-            self._st_active_slot_chip.configure(fg_color=theme.CHIP_BLUE_BG)
-            self._st_active_slot_lbl.configure(
-                text=clean, text_color=theme.BLUE_FG
-            )
+            theme.set_cfg(self._st_active_slot_chip, fg_color=theme.CHIP_BLUE_BG)
+            theme.set_cfg(self._st_active_slot_lbl, text=clean, text_color=theme.BLUE_FG)
         else:
-            self._st_active_slot_chip.configure(fg_color=theme.CARD_2)
-            self._st_active_slot_lbl.configure(
-                text="—", text_color=theme.TEXT_DIM
-            )
+            theme.set_cfg(self._st_active_slot_chip, fg_color=theme.CARD_2)
+            theme.set_cfg(self._st_active_slot_lbl, text="—", text_color=theme.TEXT_DIM)
 
     def _st_set_move_status(self, status: str) -> None:
         if not getattr(self, "_st_built", False):
@@ -2682,9 +3174,11 @@ class FarmView(ctk.CTkFrame):
         if clean:
             if len(clean) > 36:
                 clean = clean[:35] + "…"
-            self._st_move_lbl.configure(text=clean, text_color=theme.TEXT)
+            theme.set_cfg(self._st_move_lbl, text=clean, text_color=theme.TEXT)
+            theme.set_cfg(self._st_am_action_lbl, text=clean, text_color=theme.TEXT)
         else:
-            self._st_move_lbl.configure(text="—", text_color=theme.TEXT_DIM)
+            theme.set_cfg(self._st_move_lbl, text="—", text_color=theme.TEXT_DIM)
+            theme.set_cfg(self._st_am_action_lbl, text="—", text_color=theme.TEXT_DIM)
 
     @staticmethod
     def _st_format_duration(seconds: float) -> str:
@@ -2702,8 +3196,9 @@ class FarmView(ctk.CTkFrame):
         start_ts = self.controller.started_at
         if start_ts is None:
             start_ts = now
-        self._st_runtime_lbl.configure(
-            text=self._st_format_duration(now - start_ts)
+        theme.set_cfg(
+            self._st_runtime_lbl,
+            text=self._st_format_duration(now - start_ts),
         )
         try:
             self._runtime_after_id = self.after(1000, self._tick_runtime)
@@ -2740,7 +3235,7 @@ class FarmView(ctk.CTkFrame):
         if start_ts is None:
             start_ts = self._runtime_fallback_start
         elapsed = (time.monotonic() - start_ts) if start_ts is not None else 0.0
-        self._st_runtime_lbl.configure(text=self._st_format_duration(elapsed))
+        theme.set_cfg(self._st_runtime_lbl, text=self._st_format_duration(elapsed))
 
         try:
             self._runtime_after_id = self.after(1000, self._tick_runtime)
@@ -2753,31 +3248,38 @@ class FarmView(ctk.CTkFrame):
         self.controller.reset_stats()
         if not getattr(self, "_st_built", False):
             return
-        self._st_swings_lbl.configure(text="0")
-        self._st_loops_lbl.configure(text="0")
-        self._st_hps_lbl.configure(text="0.0")
-        self._st_kills_lbl.configure(text="0")
-        self._st_casts_lbl.configure(text="0")
-        self._st_catches_lbl.configure(text="0")
+        theme.set_cfg(self._st_swings_lbl, text="0")
+        theme.set_cfg(self._st_loops_lbl, text="0")
+        theme.set_cfg(self._st_hps_lbl, text="0.0")
+        theme.set_cfg(self._st_kills_lbl, text="0")
+        theme.set_cfg(self._st_casts_lbl, text="0")
+        theme.set_cfg(self._st_catches_lbl, text="0")
+        theme.set_cfg(self._st_ores_mined_lbl, text="0")
+        theme.set_cfg(self._st_ores_vis_lbl, text="0")
         if not self._running:
             self._st_set_active_slot("")
             self._st_set_move_status("")
-            self._st_runtime_lbl.configure(text="00:00:00")
+            theme.set_cfg(self._st_runtime_lbl, text="00:00:00")
 
     def _sync_status_group(self) -> None:
-        """Toggle Switch Hit vs Fishing stats group in `self.status_panel` (T7)."""
+        """Toggle Switch Hit / Fishing / Auto Mine stats group in `self.status_panel`."""
         if not getattr(self, "_st_built", False):
             return
-        target_group = "switch_hit" if self._is_switch_hit_active() else "fishing"
+        target_group = self._active_task_value()
+        if target_group not in ("switch_hit", "fishing", "auto_mine"):
+            target_group = "switch_hit"
         if self._st_shown_group == target_group:
             return
         self._st_shown_group = target_group
+        self._st_sh_group.grid_forget()
+        self._st_fi_group.grid_forget()
+        self._st_am_group.grid_forget()
         if target_group == "switch_hit":
-            self._st_fi_group.grid_forget()
             self._st_sh_group.grid(row=0, column=0, sticky="ew")
-        else:
-            self._st_sh_group.grid_forget()
+        elif target_group == "fishing":
             self._st_fi_group.grid(row=0, column=0, sticky="ew")
+        else:
+            self._st_am_group.grid(row=0, column=0, sticky="ew")
 
     # ------------------------------------------------------------------
     # Task switching & config propagation
@@ -2787,12 +3289,16 @@ class FarmView(ctk.CTkFrame):
         if not self.controller.available:
             return
         self.task_seg_var.set(self._task_label())
-        if self._is_switch_hit_active():
-            self.fishing_panel.grid_forget()
-            self.switch_hit_panel.grid(row=0, column=0, sticky="nsew")
-        else:
-            self.switch_hit_panel.grid_forget()
+        val = self._active_task_value()
+        self.switch_hit_panel.grid_forget()
+        self.fishing_panel.grid_forget()
+        self.auto_mine_panel.grid_forget()
+        if val == "fishing":
             self.fishing_panel.grid(row=0, column=0, sticky="nsew")
+        elif val == "auto_mine":
+            self.auto_mine_panel.grid(row=0, column=0, sticky="nsew")
+        else:
+            self.switch_hit_panel.grid(row=0, column=0, sticky="nsew")
         self._sync_status_group()
         self._refresh_start_button_state()
 
@@ -2885,12 +3391,13 @@ class FarmView(ctk.CTkFrame):
             font=(self.font, 13, "bold"),
             text_color=theme.TEXT,
         ).pack(anchor="w")
-        ctk.CTkLabel(
+        self._target_desc_lbl = ctk.CTkLabel(
             left,
-            text="Choose which Roblox window Farm targets and how focus behaves on Start (F6).",
+            text=self._format_target_desc(),
             font=(self.font, 12),
             text_color=theme.TEXT_DIM,
-        ).pack(anchor="w")
+        )
+        self._target_desc_lbl.pack(anchor="w")
 
         ctk.CTkFrame(card, height=1, fg_color=theme.BORDER).pack(fill="x", padx=16)
 
@@ -2989,13 +3496,13 @@ class FarmView(ctk.CTkFrame):
         )
         self.only_focused_cb.pack(side="left")
 
-        # Row C: Auto-focus on Start (F6) checkbox (synced with Safety card)
+        # Row C: Auto-focus on Start checkbox (synced with Safety card)
         row_c = ctk.CTkFrame(target_inner, fg_color="transparent")
         row_c.pack(fill="x", pady=(0, 8))
 
-        ctk.CTkCheckBox(
+        self._auto_focus_cb = ctk.CTkCheckBox(
             row_c,
-            text="Auto focus Roblox window on Start (F6)",
+            text=self._format_auto_focus_label(),
             variable=self._safety_auto_focus_var,
             command=self._safety_on_auto_focus_changed,
             checkbox_width=18,
@@ -3005,7 +3512,8 @@ class FarmView(ctk.CTkFrame):
             hover_color=theme.BLUE_HOVER,
             text_color=theme.TEXT,
             font=(self.font, 12),
-        ).pack(side="left")
+        )
+        self._auto_focus_cb.pack(side="left")
 
         # Row D: Info line
         ctk.CTkLabel(
@@ -3101,41 +3609,72 @@ class FarmView(ctk.CTkFrame):
     # Public / shared hooks for controller messages and T5-T8
     # ------------------------------------------------------------------
 
+    def _format_start_label(self) -> str:
+        lbl = self.controller.get_hotkey_display("farm_toggle")
+        return f"▶ Start  {lbl}" if lbl and lbl != "—" else "▶ Start"
+
+    def _format_stop_label(self) -> str:
+        lbl = self.controller.get_hotkey_display("farm_estop")
+        return f"■ Stop  {lbl}" if lbl and lbl != "—" else "■ Stop"
+
+    def _format_target_desc(self) -> str:
+        lbl = self.controller.get_hotkey_display("farm_toggle")
+        suffix = f" ({lbl})" if lbl and lbl != "—" else ""
+        return f"Choose which Roblox window Farm targets and how focus behaves on Start{suffix}."
+
+    def _format_auto_focus_label(self) -> str:
+        lbl = self.controller.get_hotkey_display("farm_toggle")
+        suffix = f" ({lbl})" if lbl and lbl != "—" else ""
+        return f"Auto focus Roblox window on Start{suffix}"
+
+    def refresh_hotkey_labels(self) -> None:
+        """Refresh all UI labels referencing Farm Start/Stop and Emergency Stop hotkeys."""
+        self._refresh_start_button_state()
+        if hasattr(self, "_target_desc_lbl"):
+            theme.set_cfg(self._target_desc_lbl, text=self._format_target_desc())
+        if hasattr(self, "_auto_focus_cb"):
+            theme.set_cfg(self._auto_focus_cb, text=self._format_auto_focus_label())
+
     def _refresh_start_button_state(self) -> None:
         if not self.controller.available:
             return
         if self._running:
-            self.start_btn.configure(
-                text="■ Stop  F8",
+            theme.set_cfg(
+                self.start_btn,
+                text=self._format_stop_label(),
                 state="normal",
                 fg_color=theme.RED,
                 hover_color=theme.RED_HOVER,
                 text_color="#FFFFFF",
             )
-            self._start_hint_lbl.pack_forget()
+            if self._start_hint_lbl.winfo_manager():
+                self._start_hint_lbl.pack_forget()
             return
 
         blocked = bool(self._start_blocked_reason) and self._is_switch_hit_active()
         if blocked:
-            self.start_btn.configure(
-                text="▶ Start  F6",
+            theme.set_cfg(
+                self.start_btn,
+                text=self._format_start_label(),
                 state="disabled",
                 fg_color=theme.CARD_2,
                 hover_color=theme.CARD_2,
                 text_color=theme.TEXT_DIM,
             )
-            self._start_hint_lbl.configure(text=self._start_blocked_reason or "")
+            theme.set_cfg(self._start_hint_lbl, text=self._start_blocked_reason or "")
             if not self._start_hint_lbl.winfo_manager():
                 self._start_hint_lbl.pack(side="right", padx=(0, 10))
         else:
-            self.start_btn.configure(
-                text="▶ Start  F6",
+            theme.set_cfg(
+                self.start_btn,
+                text=self._format_start_label(),
                 state="normal",
                 fg_color=theme.BLUE,
                 hover_color=theme.BLUE_HOVER,
                 text_color="#FFFFFF",
             )
-            self._start_hint_lbl.pack_forget()
+            if self._start_hint_lbl.winfo_manager():
+                self._start_hint_lbl.pack_forget()
 
     def set_start_blocked(self, reason: str | None) -> None:
         """Allow T5 to block Start with a dim hint when no slots are selected."""
@@ -3149,31 +3688,37 @@ class FarmView(ctk.CTkFrame):
             return
         was_running = self._running
         self._running = bool(running)
-        self.task_seg.configure(state="disabled" if self._running else "normal")
+        theme.set_cfg(self.task_seg, state="disabled" if self._running else "normal")
 
         if self._running:
             if state_label.startswith("Waiting for Roblox focus"):
-                self._status_pill_frame.configure(fg_color=theme.CHIP_LCH_BG)
-                self._status_pill_lbl.configure(
-                    text="● Waiting for focus", text_color=theme.CHIP_LCH_FG
+                theme.set_cfg(self._status_pill_frame, fg_color=theme.CHIP_LCH_BG)
+                theme.set_cfg(
+                    self._status_pill_lbl,
+                    text="● Waiting for focus",
+                    text_color=theme.CHIP_LCH_FG,
                 )
             else:
-                self._status_pill_frame.configure(fg_color=theme.CHIP_RUN_BG)
-                self._status_pill_lbl.configure(
-                    text="● Running", text_color=theme.CHIP_RUN_FG
+                theme.set_cfg(self._status_pill_frame, fg_color=theme.CHIP_RUN_BG)
+                theme.set_cfg(
+                    self._status_pill_lbl,
+                    text="● Running",
+                    text_color=theme.CHIP_RUN_FG,
                 )
             if not was_running:
                 self._start_runtime_timer()
             if getattr(self, "_st_built", False) and state_label:
-                self._st_state_lbl.configure(text=state_label)
+                theme.set_cfg(self._st_state_lbl, text=state_label)
         else:
-            self._status_pill_frame.configure(fg_color=theme.CHIP_IDL_BG)
-            self._status_pill_lbl.configure(
-                text="● Idle", text_color=theme.CHIP_IDL_FG
+            theme.set_cfg(self._status_pill_frame, fg_color=theme.CHIP_IDL_BG)
+            theme.set_cfg(
+                self._status_pill_lbl,
+                text="● Idle",
+                text_color=theme.CHIP_IDL_FG,
             )
             self._stop_runtime_timer()
             if getattr(self, "_st_built", False):
-                self._st_state_lbl.configure(text=state_label or "Idle")
+                theme.set_cfg(self._st_state_lbl, text=state_label or "Idle")
                 self._st_set_active_slot("")
                 self._st_set_move_status("")
 
@@ -3189,8 +3734,9 @@ class FarmView(ctk.CTkFrame):
         if not getattr(self, "_st_built", False):
             return
 
-        self._st_state_lbl.configure(
-            text=state_label or ("Running" if running else "Idle")
+        theme.set_cfg(
+            self._st_state_lbl,
+            text=state_label or ("Running" if running else "Idle"),
         )
 
         # Switch Hit stats
@@ -3203,24 +3749,29 @@ class FarmView(ctk.CTkFrame):
         move_status = str(getattr(st, "move_status", "") or "").strip() if running else ""
 
         self._st_set_active_slot(active_slot)
-        self._st_swings_lbl.configure(text=f"{total_swings:,}")
-        self._st_loops_lbl.configure(text=f"{total_loops:,}")
-        self._st_hps_lbl.configure(text=f"{hits_per_sec:.1f}")
-        if kills > 0 and avg_ttk > 0.0:
-            self._st_kills_lbl.configure(text=f"{kills:,}  ({avg_ttk:.1f}s)")
-        else:
-            self._st_kills_lbl.configure(text=f"{kills:,}")
+        theme.set_cfg(self._st_swings_lbl, text=f"{total_swings:,}")
+        theme.set_cfg(self._st_loops_lbl, text=f"{total_loops:,}")
+        theme.set_cfg(self._st_hps_lbl, text=f"{hits_per_sec:.1f}")
+        kills_txt = f"{kills:,}  ({avg_ttk:.1f}s)" if (kills > 0 and avg_ttk > 0.0) else f"{kills:,}"
+        theme.set_cfg(self._st_kills_lbl, text=kills_txt)
         self._st_set_move_status(move_status)
 
         # Fishing stats
         casts = int(getattr(st, "fishing_loops", 0) or 0)
         catches = int(getattr(st, "fishing_catches", 0) or 0)
-        self._st_casts_lbl.configure(text=f"{casts:,}")
+        theme.set_cfg(self._st_casts_lbl, text=f"{casts:,}")
         if casts > 0:
             pct = round((catches / casts) * 100)
-            self._st_catches_lbl.configure(text=f"{catches:,}  ({pct}%)")
+            catches_txt = f"{catches:,}  ({pct}%)"
         else:
-            self._st_catches_lbl.configure(text=f"{catches:,}")
+            catches_txt = f"{catches:,}"
+        theme.set_cfg(self._st_catches_lbl, text=catches_txt)
+
+        # Auto Mine stats
+        ores_mined = int(getattr(st, "ores_mined", 0) or 0)
+        ores_vis = int(getattr(st, "ores_detected", 0) or 0) if running else 0
+        theme.set_cfg(self._st_ores_mined_lbl, text=f"{ores_mined:,}")
+        theme.set_cfg(self._st_ores_vis_lbl, text=f"{ores_vis:,}")
 
         self._sync_status_group()
 
@@ -3243,6 +3794,21 @@ class FarmView(ctk.CTkFrame):
         else:
             self.app.show_toast(f"Click Fast! not detected ({metrics})", kind="warn")
 
+    def on_mine_test_result(self, found: bool, metrics: str) -> None:
+        if not self.controller.available:
+            return
+        test_btn = getattr(self, "_am_test_btn", None)
+        if test_btn is not None:
+            try:
+                if test_btn.winfo_exists():
+                    test_btn.configure(state="normal", text="Test ore detection now")
+            except Exception:
+                pass
+        if found:
+            self.app.show_toast(f"Ores detected ✓ ({metrics})", kind="ok")
+        else:
+            self.app.show_toast(f"No ores detected ({metrics})", kind="warn")
+
     def on_theme_changed(self) -> None:
         """Theme hook (all widgets in FarmView use adaptive CustomTkinter tokens)."""
         return
@@ -3259,6 +3825,7 @@ class FarmView(ctk.CTkFrame):
                 )
             self._sh_populate()
             self._fi_populate()
+            self._am_populate()
             self._safety_populate()
             self._sync_task_panel()
         finally:

@@ -3,7 +3,9 @@
 Worker threads never touch widgets; they push messages onto self.q, and the
 Tk main loop drains it every 100 ms via root.after.
 """
+from concurrent.futures import ThreadPoolExecutor
 import math
+import os
 import queue
 import re
 import threading
@@ -16,9 +18,33 @@ import customtkinter as ctk
 import launcher
 import roblox_api
 import theme
+from core.hotkey_registry import HOTKEY_ACTION_MAP, HOTKEY_ACTIONS, HotkeyConfig
+from core.keybinds import (
+    KeyConflict,
+    MODIFIER_KEYS,
+    display_binding,
+    format_binding,
+    normalize_binding,
+    tk_event_modifiers,
+    tk_keysym_to_name,
+)
+from core.respawn import RespawnService
+from core.window_manager import get_client_rect_screen, get_foreground_roblox_pid
 from farm_controller import FarmController
 from farm_view import FarmView
 from storage import Account, SavedGame, SavedServer, Storage
+
+_PROFILE_ENABLED = os.environ.get("RMM_PROFILE", "").strip() == "1"
+_PROFILE_THRESHOLD_MS = 16.0
+_MAX_MSGS_PER_TICK = 200
+
+
+def _profile_log(label: str, start_ts: float) -> None:
+    if not _PROFILE_ENABLED:
+        return
+    elapsed_ms = (time.perf_counter() - start_ts) * 1000.0
+    if elapsed_ms > _PROFILE_THRESHOLD_MS:
+        print(f"[RMM_PROFILE] {label}: {elapsed_ms:.1f} ms", flush=True)
 
 LAUNCH_DELAY = 10  # seconds between client starts
 IDLE, LAUNCHING, RUNNING, ERROR, EXPIRED = "Idle", "Launching", "Running", "Error", "Cookie expired"
@@ -156,6 +182,9 @@ class _Tooltip:
         widget.bind("<Enter>", self._schedule, add="+")
         widget.bind("<Leave>", self._hide, add="+")
         widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def set_text(self, text: str) -> None:
+        self._text = text
 
     def _schedule(self, _e=None):
         self._cancel()
@@ -731,17 +760,47 @@ class App:
 
         # Activity log records: list of (timestamp_str, msg, level, acc_id_or_none)
         self._logs: list[tuple[str, str, str, str | None]] = []
-        self._drawer_filter: str = "all"  # "all" | "err"
-        self._drawer_collapsed: bool = False
-        self._active_nav: str = "accounts"
+        self._active_nav: str = ""
 
         # Toast state
         self._toast_frame: ctk.CTkFrame | None = None
         self._toast_after_id: str | None = None
+        self._toast_anim_id: str | None = None
+        self._toast_widgets: dict | None = None
         self._active_menu: FloatingMenu | None = None
 
-        # Row widget references for smooth updates
+        # Row widget references for incremental/smooth updates
         self._row_widgets: dict[str, dict] = {}
+        self._accounts_visible_order: list[str] = []
+        self._accounts_empty_lbl: ctk.CTkLabel | None = None
+        self._accounts_search_after_id: str | None = None
+        self._last_accounts_query: str = ""
+
+        self._friends_row_widgets: dict[int, dict] = {}
+        self._friends_visible_order: list[int] = []
+        self._friends_empty_lbl: ctk.CTkLabel | None = None
+        self._friends_search_after_id: str | None = None
+        self._last_friends_query: str = ""
+
+        self._saved_row_widgets: dict[str, dict] = {}
+        self._saved_visible_order: list[str] = []
+        self._saved_empty_lbl: ctk.CTkLabel | None = None
+
+        self._games_row_widgets: dict[str, dict] = {}
+        self._games_visible_order: list[str] = []
+        self._games_empty_lbl: ctk.CTkLabel | None = None
+
+        # Coalesced UI refresh dirty flags
+        self._dirty_accounts: set[str] = set()
+        self._dirty_full_accounts: bool = False
+        self._dirty_friends: bool = False
+        self._dirty_friends_avatars: set[int] = set()
+        self._dirty_saved: bool = False
+        self._dirty_games: bool = False
+        self._dirty_summary: bool = False
+        self._pending_logs: list[tuple[str, str, str]] = []
+        self._pending_farm_status = None
+        self._in_drain: bool = False
 
         # Join friends state
         self._friends_list: list[dict] = []
@@ -762,20 +821,42 @@ class App:
         _bind_text_context_menus(root)
         root.report_callback_exception = self._report_callback_exception
 
-        self.farm = FarmController(self.post)
+        self.farm = FarmController(self.post, hotkeys_config=self.storage.hotkeys)
+        self.respawn_service = RespawnService(
+            controller=self.farm.get_input_controller(),
+            pause_farm_fn=self.farm.pause_farm_input,
+            resume_farm_fn=self.farm.resume_farm_input,
+        )
+        self._hotkey_conflicts: dict[str, list[KeyConflict]] = self.farm.get_hotkey_conflicts()
+        self._hotkey_conflict_candidates: dict[str, tuple[str, list[KeyConflict]]] = {}
+        self._hotkey_capture_action: str | None = None
+        self._hotkey_capture_press_id: str | None = None
+        self._hotkey_capture_release_id: str | None = None
+        self._hotkey_capture_focus_id: str | None = None
+        self._hotkey_capture_after_id: str | None = None
+        self._hotkey_capture_pending_mod: str | None = None
+        self._hotkey_rows: dict[str, dict] = {}
+        self._hotkey_expanded: set[str] = set()
+        self._last_hop_hotkey_at: dict[str, float] = {}
+        self._pending_farm_retarget_acc_id: str | None = None
+        self._hud_win: tk.Toplevel | None = None
+        self._hud_after_id: str | None = None
 
         self._build()
+        self._refresh_dynamic_hotkey_labels()
         self._refresh_accounts()
         self._sync_friends_account_menu()
-        self._refresh_friends_view()
-        self._refresh_saved_servers_view()
-        self._refresh_games_settings()
+        self._dirty_friends = True
+        self._dirty_saved = True
+        self._dirty_games = True
         self._schedule_game_preview(immediate=True)
         self._fetch_missing_game_names()
         self._fetch_missing_avatars()
 
         self.root.after(100, self._drain_queue)
         self.root.after(30_000, self._tick_sessions)
+        self.root.after(200, theme.prewarm_icons)
+        self.root.after(250, self._check_hotkeys_on_startup)
         threading.Thread(target=self._monitor_clients, daemon=True).start()
 
     def _report_callback_exception(self, exc, val, _tb):
@@ -938,6 +1019,11 @@ class App:
         self._build_activity_view()
         self._build_settings_view()
 
+        # Grid every view once so grid_remove()/grid() preserves options without full reflow
+        for frame in self._views.values():
+            frame.grid(row=0, column=0, sticky="nsew")
+            frame.grid_remove()
+
         self._switch_nav("accounts")
 
     def _build_command_bar(self):
@@ -1016,6 +1102,7 @@ class App:
             inner,
             values=["Auto", "Random", "Lowest", "Same"],
             variable=self.server_seg_var,
+            command=self._on_server_mode_changed,
             height=34,
             corner_radius=8,
             fg_color=theme.CARD_2,
@@ -1088,7 +1175,7 @@ class App:
             font=(self.font, 12),
         )
         self.search_entry.pack(side="left", padx=(16, 0))
-        self.search_entry.bind("<KeyRelease>", lambda _e: self._refresh_accounts())
+        self.search_entry.bind("<KeyRelease>", self._on_accounts_search_key)
 
         self.btn_add = ctk.CTkButton(
             toolbar,
@@ -1121,6 +1208,7 @@ class App:
             command=self.rejoin,
         )
         self.btn_rejoin.pack(side="right", padx=(0, 8))
+        self._rejoin_tooltip = _Tooltip(self.btn_rejoin, "Rejoin last server", self.font)
 
         self.btn_hop = ctk.CTkButton(
             toolbar,
@@ -1138,6 +1226,7 @@ class App:
             command=self.hop_server,
         )
         self.btn_hop.pack(side="right", padx=(0, 8))
+        self._hop_tooltip = _Tooltip(self.btn_hop, "Hop selected", self.font)
 
         # Accounts Card (Header + Scrollable rows)
         list_card = ctk.CTkFrame(
@@ -1147,7 +1236,7 @@ class App:
             border_width=1,
             corner_radius=12,
         )
-        list_card.grid(row=1, column=0, sticky="nsew", padx=20)
+        list_card.grid(row=1, column=0, sticky="nsew", padx=20, pady=(0, 16))
         list_card.grid_columnconfigure(0, weight=1)
         list_card.grid_rowconfigure(2, weight=1)
 
@@ -1189,76 +1278,7 @@ class App:
         )
         self.accounts_scroll.grid(row=2, column=0, sticky="nsew", padx=4, pady=4)
         self.accounts_scroll.grid_columnconfigure(0, weight=1)
-
-        # Collapsible Activity Drawer (Idea #8)
-        self.drawer_card = ctk.CTkFrame(
-            view,
-            fg_color=theme.CARD,
-            border_color=theme.BORDER,
-            border_width=1,
-            corner_radius=12,
-        )
-        self.drawer_card.grid(row=2, column=0, sticky="ew", padx=20, pady=(12, 16))
-
-        drawer_hdr = ctk.CTkFrame(self.drawer_card, fg_color="transparent")
-        drawer_hdr.pack(fill="x", padx=14, pady=8)
-
-        ctk.CTkLabel(
-            drawer_hdr, text="Activity", font=(self.font, 13, "bold"), text_color=theme.TEXT
-        ).pack(side="left")
-        ctk.CTkLabel(
-            drawer_hdr, text=" · latest", font=(self.font, 12), text_color=theme.TEXT_DIM
-        ).pack(side="left")
-
-        self.btn_drawer_toggle = ctk.CTkButton(
-            drawer_hdr,
-            text=" collapse",
-            image=theme.make_icon("chevron_down", theme.TEXT_DIM, size=13),
-            compound="left",
-            width=82,
-            height=24,
-            corner_radius=6,
-            fg_color="transparent",
-            hover_color=theme.CARD_2,
-            text_color=theme.TEXT_DIM,
-            font=(self.font, 12),
-            command=self._toggle_drawer,
-        )
-        self.btn_drawer_toggle.pack(side="right")
-
-        self.btn_filter_err = ctk.CTkButton(
-            drawer_hdr,
-            text="Errors",
-            width=56,
-            height=24,
-            corner_radius=6,
-            fg_color="transparent",
-            hover_color=theme.CARD_2,
-            text_color=theme.TEXT_DIM,
-            font=(self.font, 12),
-            command=lambda: self._set_drawer_filter("err"),
-        )
-        self.btn_filter_err.pack(side="right", padx=(0, 4))
-
-        self.btn_filter_all = ctk.CTkButton(
-            drawer_hdr,
-            text="All",
-            width=44,
-            height=24,
-            corner_radius=6,
-            fg_color=theme.CARD_2,
-            hover_color=theme.HOVER,
-            text_color=theme.TEXT,
-            font=(self.font, 12, "bold"),
-            command=lambda: self._set_drawer_filter("all"),
-        )
-        self.btn_filter_all.pack(side="right", padx=(0, 4))
-
-        self.drawer_divider = ctk.CTkFrame(self.drawer_card, height=1, fg_color=theme.BORDER)
-        self.drawer_divider.pack(fill="x")
-
-        self.drawer_body = ctk.CTkFrame(self.drawer_card, fg_color="transparent")
-        self.drawer_body.pack(fill="x", padx=14, pady=(6, 10))
+        theme.enable_smooth_scroll(self.accounts_scroll)
 
     def _build_friends_view(self):
         view = ctk.CTkFrame(self.views_container, fg_color="transparent")
@@ -1335,7 +1355,7 @@ class App:
             font=(self.font, 12),
         )
         self.friends_search_entry.pack(side="left", padx=(0, 12))
-        self.friends_search_entry.bind("<KeyRelease>", lambda _e: self._refresh_friends_view())
+        self.friends_search_entry.bind("<KeyRelease>", self._on_friends_search_key)
 
         self.friends_ingame_only_var = tk.BooleanVar(value=True)
         ctk.CTkCheckBox(
@@ -1376,6 +1396,7 @@ class App:
         self.friends_scroll = ctk.CTkScrollableFrame(card, fg_color="transparent", corner_radius=0)
         self.friends_scroll.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
         self.friends_scroll.grid_columnconfigure(0, weight=1)
+        theme.enable_smooth_scroll(self.friends_scroll)
 
     def _build_saved_servers_view(self):
         view = ctk.CTkFrame(self.views_container, fg_color="transparent")
@@ -1416,6 +1437,7 @@ class App:
         self.saved_scroll = ctk.CTkScrollableFrame(card, fg_color="transparent", corner_radius=0)
         self.saved_scroll.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
         self.saved_scroll.grid_columnconfigure(0, weight=1)
+        theme.enable_smooth_scroll(self.saved_scroll)
 
     def _build_activity_view(self):
         view = ctk.CTkFrame(self.views_container, fg_color="transparent")
@@ -1486,6 +1508,11 @@ class App:
         scroll = ctk.CTkScrollableFrame(view, fg_color="transparent", corner_radius=0)
         scroll.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 12))
         scroll.grid_columnconfigure(0, weight=1)
+        theme.enable_smooth_scroll(scroll)
+
+        # Main Card 0: Hotkey Config Center (top of Settings)
+        hotkey_card = self._build_hotkey_config_card(scroll)
+        hotkey_card.grid(row=0, column=0, sticky="ew", padx=6, pady=(0, 12))
 
         # Games Config Card
         games_card = ctk.CTkFrame(
@@ -1495,7 +1522,7 @@ class App:
             border_width=1,
             corner_radius=12,
         )
-        games_card.grid(row=0, column=0, sticky="ew", padx=6, pady=(0, 12))
+        games_card.grid(row=1, column=0, sticky="ew", padx=6, pady=(0, 12))
 
         g_hdr = ctk.CTkFrame(games_card, fg_color="transparent")
         g_hdr.pack(fill="x", padx=16, pady=(14, 10))
@@ -1530,7 +1557,7 @@ class App:
         self.games_list_frame.pack(fill="x", padx=12, pady=(8, 12))
 
         # Farm Target Window Card
-        next_row = 1
+        next_row = 2
         if "farm" in self._views:
             farm_target_card = self._views["farm"].build_target_card(scroll)
             if farm_target_card is not None:
@@ -1646,48 +1673,1208 @@ class App:
             command=self.close_all,
         ).pack(side="right")
 
-    def _switch_nav(self, key: str):
-        self._active_nav = key
-        for k, frame in self._views.items():
-            if k == key:
-                frame.grid(row=0, column=0, sticky="nsew")
+    # ---------- Hotkey Config Center (Settings Card) ----------
+    def _build_hotkey_config_card(self, parent: tk.Misc) -> ctk.CTkFrame:
+        card = ctk.CTkFrame(
+            parent,
+            fg_color=theme.CARD,
+            border_color=theme.BORDER,
+            border_width=1,
+            corner_radius=12,
+        )
+        self._hotkey_card = card
+        self._hotkey_rows = {}
+
+        # Header
+        hdr = ctk.CTkFrame(card, fg_color="transparent")
+        hdr.pack(fill="x", padx=16, pady=(14, 10))
+        hdr_left = ctk.CTkFrame(hdr, fg_color="transparent")
+        hdr_left.pack(side="left", fill="x", expand=True)
+        ctk.CTkLabel(
+            hdr_left,
+            text="⌨  Hotkey Config",
+            font=(self.font, 14, "bold"),
+            text_color=theme.TEXT,
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            hdr_left,
+            text="Global keyboard shortcuts. Click a key to rebind; Esc cancels, Backspace unbinds.",
+            font=(self.font, 12),
+            text_color=theme.TEXT_DIM,
+        ).pack(anchor="w")
+
+        ctk.CTkButton(
+            hdr,
+            text="Reset all",
+            height=32,
+            width=90,
+            corner_radius=8,
+            fg_color=theme.CARD_2,
+            hover_color=theme.HOVER,
+            border_width=1,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT,
+            font=(self.font, 12, "bold"),
+            command=self._reset_all_hotkeys,
+        ).pack(side="right")
+
+        ctk.CTkFrame(card, height=1, fg_color=theme.BORDER).pack(fill="x", padx=16)
+
+        # Table header
+        col_hdr = ctk.CTkFrame(card, fg_color="transparent")
+        col_hdr.pack(fill="x", padx=16, pady=(8, 4))
+        self._configure_hotkey_row_grid(col_hdr)
+        for col_idx, title in enumerate(("ACTION", "KEY", "TRIGGER", "SCOPE", "ON", "")):
+            if not title:
+                continue
+            ctk.CTkLabel(
+                col_hdr,
+                text=title,
+                font=(self.font, 10, "bold"),
+                text_color=theme.TEXT_DIM,
+                anchor="w",
+            ).grid(row=0, column=col_idx, sticky="w", padx=(0, 8))
+
+        ctk.CTkFrame(card, height=1, fg_color=theme.BORDER).pack(fill="x", padx=16)
+
+        # Action rows
+        rows_container = ctk.CTkFrame(card, fg_color="transparent")
+        rows_container.pack(fill="x", padx=16, pady=(4, 8))
+
+        for idx, adef in enumerate(HOTKEY_ACTIONS):
+            if idx > 0:
+                ctk.CTkFrame(rows_container, height=1, fg_color=theme.BORDER).pack(fill="x")
+            self._build_hotkey_action_row(rows_container, adef)
+
+        # Consolidated conflict warning banner (packed dynamically when conflicts exist)
+        self._hotkey_conflict_banner = ctk.CTkFrame(
+            card,
+            fg_color=theme.CHIP_ERR_BG,
+            border_color=theme.RED,
+            border_width=1,
+            corner_radius=8,
+        )
+        self._hotkey_conflict_lbl = ctk.CTkLabel(
+            self._hotkey_conflict_banner,
+            text="",
+            font=(self.font, 12, "bold"),
+            text_color=theme.CHIP_ERR_FG,
+            anchor="w",
+            justify="left",
+            wraplength=760,
+        )
+        self._hotkey_conflict_lbl.pack(fill="x", padx=12, pady=8)
+
+        self._refresh_hotkey_card_ui()
+        return card
+
+    @staticmethod
+    def _configure_hotkey_row_grid(frame: ctk.CTkFrame) -> None:
+        frame.grid_columnconfigure(0, weight=1, minsize=170)
+        frame.grid_columnconfigure(1, minsize=186)
+        frame.grid_columnconfigure(2, minsize=136)
+        frame.grid_columnconfigure(3, minsize=112)
+        frame.grid_columnconfigure(4, minsize=62)
+        frame.grid_columnconfigure(5, minsize=30)
+
+    def _build_hotkey_action_row(self, parent: tk.Misc, adef) -> None:
+        aid = adef.id
+        binding = self.storage.hotkeys.get(aid)
+        has_options = aid in ("respawn", "hop_server", "rejoin")
+
+        outer = ctk.CTkFrame(parent, fg_color="transparent")
+        outer.pack(fill="x", pady=4)
+
+        row = ctk.CTkFrame(outer, fg_color="transparent")
+        row.pack(fill="x", pady=4)
+        self._configure_hotkey_row_grid(row)
+
+        # Col 0: Icon + Action label
+        act_lbl = ctk.CTkLabel(
+            row,
+            text=f"{adef.icon}  {adef.label}",
+            font=(self.font, 13, "bold" if aid == "hop_server" else "normal"),
+            text_color=theme.TEXT,
+            anchor="w",
+        )
+        act_lbl.grid(row=0, column=0, sticky="w", padx=(0, 8))
+
+        # Col 1: Key chip button + edit icon cue
+        key_wrap = ctk.CTkFrame(row, fg_color="transparent")
+        key_wrap.grid(row=0, column=1, sticky="w", padx=(0, 8))
+        key_btn = ctk.CTkButton(
+            key_wrap,
+            text=display_binding(binding.key),
+            height=30,
+            width=128,
+            corner_radius=8,
+            fg_color=theme.CHIP_BLUE_BG,
+            hover_color=theme.HOVER,
+            border_width=1,
+            border_color=theme.BLUE,
+            text_color=theme.BLUE_FG,
+            font=(self.font, 12, "bold"),
+            command=lambda a=aid: self._toggle_hotkey_capture(a),
+        )
+        key_btn.pack(side="left", padx=(0, 4))
+
+        edit_btn = ctk.CTkButton(
+            key_wrap,
+            text="✎",
+            height=30,
+            width=30,
+            corner_radius=8,
+            fg_color="transparent",
+            hover_color=theme.HOVER,
+            text_color=theme.TEXT_DIM,
+            font=(self.font, 13),
+            command=lambda a=aid: self._toggle_hotkey_capture(a),
+        )
+        edit_btn.pack(side="left")
+
+        # Col 2: Trigger (Press / Tap alone / Double-press checkbox)
+        double_var: tk.BooleanVar | None = None
+        if adef.supports_double_press:
+            double_var = tk.BooleanVar(value=bool(binding.double_press))
+            ctk.CTkCheckBox(
+                row,
+                text="Double-press",
+                variable=double_var,
+                command=lambda a=aid: self._on_hotkey_double_press_toggled(a),
+                checkbox_width=16,
+                checkbox_height=16,
+                corner_radius=4,
+                fg_color=theme.BLUE,
+                hover_color=theme.BLUE_HOVER,
+                text_color=theme.TEXT,
+                font=(self.font, 12),
+            ).grid(row=0, column=2, sticky="w", padx=(0, 8))
+        else:
+            trig_txt = "Tap alone" if adef.trigger == "tap" else "Press"
+            ctk.CTkLabel(
+                row,
+                text=trig_txt,
+                font=(self.font, 12),
+                text_color=theme.TEXT_DIM,
+                anchor="w",
+            ).grid(row=0, column=2, sticky="w", padx=(0, 8))
+
+        # Col 3: Scope pill
+        is_global = adef.scope == "global"
+        scope_pill = ctk.CTkFrame(
+            row,
+            fg_color=theme.CHIP_IDL_BG if is_global else theme.CHIP_PURPLE_BG,
+            corner_radius=999,
+        )
+        scope_pill.grid(row=0, column=3, sticky="w", padx=(0, 8))
+        ctk.CTkLabel(
+            scope_pill,
+            text="Global" if is_global else "Roblox focused",
+            font=(self.font, 11, "bold"),
+            text_color=theme.CHIP_IDL_FG if is_global else theme.PURPLE_FG,
+            padx=9,
+            pady=2,
+        ).pack()
+
+        # Col 4: Enable switch (or lock icon for Emergency Stop)
+        enabled_var: tk.BooleanVar | None = None
+        switch: ctk.CTkSwitch | None = None
+        if adef.can_disable:
+            enabled_var = tk.BooleanVar(value=bool(binding.enabled))
+            switch = ctk.CTkSwitch(
+                row,
+                text="",
+                width=42,
+                variable=enabled_var,
+                command=lambda a=aid: self._on_hotkey_enabled_toggled(a),
+                progress_color=theme.BLUE,
+                button_color="#FFFFFF",
+                button_hover_color="#F3F4F6",
+                fg_color=theme.BORDER,
+            )
+            switch.grid(row=0, column=4, sticky="w", padx=(0, 4))
+        else:
+            lock_lbl = ctk.CTkLabel(
+                row,
+                text="🔒",
+                font=(self.font, 13),
+                text_color=theme.TEXT_DIM,
+                width=42,
+                anchor="center",
+            )
+            lock_lbl.grid(row=0, column=4, sticky="w", padx=(0, 4))
+            _Tooltip(lock_lbl, "Emergency Stop is always enabled for safety.", self.font)
+
+        # Col 5: Optional expandable options button
+        exp_btn: ctk.CTkButton | None = None
+        opts_frame: ctk.CTkFrame | None = None
+        extra_widgets: dict[str, object] = {}
+        if has_options:
+            exp_btn = ctk.CTkButton(
+                row,
+                text="▸",
+                width=26,
+                height=26,
+                corner_radius=6,
+                fg_color="transparent",
+                hover_color=theme.HOVER,
+                text_color=theme.TEXT_DIM,
+                font=(self.font, 13, "bold"),
+                command=lambda a=aid: self._toggle_hotkey_options(a),
+            )
+            exp_btn.grid(row=0, column=5, sticky="e")
+
+            opts_frame = ctk.CTkFrame(
+                outer,
+                fg_color=theme.CARD_2,
+                corner_radius=8,
+            )
+            extra_widgets = self._populate_hotkey_options_panel(opts_frame, aid, binding)
+
+        self._hotkey_rows[aid] = {
+            "def": adef,
+            "key_btn": key_btn,
+            "edit_btn": edit_btn,
+            "double_var": double_var,
+            "enabled_var": enabled_var,
+            "switch": switch,
+            "exp_btn": exp_btn,
+            "opts_frame": opts_frame,
+            "extra": extra_widgets,
+        }
+
+    def _populate_hotkey_options_panel(
+        self,
+        panel: ctk.CTkFrame,
+        action_id: str,
+        binding,
+    ) -> dict[str, object]:
+        extra: dict[str, object] = {}
+        inner = ctk.CTkFrame(panel, fg_color="transparent")
+        inner.pack(fill="x", padx=12, pady=8)
+
+        def _add_num_input(
+            parent_f: tk.Misc,
+            label: str,
+            var: tk.StringVar,
+            unit: str,
+            commit_cb,
+            width: int = 58,
+        ) -> None:
+            blk = ctk.CTkFrame(parent_f, fg_color="transparent")
+            blk.pack(side="left", padx=(0, 16))
+            ctk.CTkLabel(
+                blk, text=label, font=(self.font, 12), text_color=theme.TEXT_DIM
+            ).pack(side="left", padx=(0, 6))
+            ent = ctk.CTkEntry(
+                blk,
+                textvariable=var,
+                width=width,
+                height=28,
+                corner_radius=6,
+                fg_color=theme.CARD,
+                border_color=theme.BORDER,
+                text_color=theme.TEXT,
+                font=(self.font, 12),
+                justify="center",
+            )
+            ent.pack(side="left")
+            ent.bind("<Return>", commit_cb)
+            ent.bind("<FocusOut>", commit_cb)
+            ctk.CTkLabel(
+                blk, text=unit, font=(self.font, 12), text_color=theme.TEXT_DIM
+            ).pack(side="left", padx=(4, 0))
+
+        if action_id == "respawn":
+            opts = binding.options
+            menu_var = tk.StringVar(value=str(int(opts.get("menu_delay_ms", 120))))
+            confirm_var = tk.StringVar(value=str(int(opts.get("confirm_delay_ms", 80))))
+            cd_var = tk.StringVar(value=f"{float(opts.get('cooldown_sec', 1.0)):.1f}")
+            cb = lambda _e=None: self._commit_hotkey_options("respawn")
+            _add_num_input(inner, "Menu delay", menu_var, "ms", cb)
+            _add_num_input(inner, "Confirm delay", confirm_var, "ms", cb)
+            _add_num_input(inner, "Cooldown", cd_var, "s", cb)
+            extra.update({"menu_var": menu_var, "confirm_var": confirm_var, "cd_var": cd_var})
+
+            shift_tip = ctk.CTkLabel(
+                panel,
+                text="Tip: disable Shift Lock in Roblox settings or pick another key. If Esc menu is open, Esc closes it instead.",
+                font=(self.font, 11),
+                text_color=theme.TEXT_DIM,
+                anchor="w",
+            )
+            shift_tip.pack(fill="x", padx=12, pady=(0, 8))
+            extra["shift_tip"] = shift_tip
+
+        elif action_id in ("hop_server", "rejoin"):
+            opts = binding.options
+            target_lbl_map = {"focused": "Focused window", "selected": "Selected / running"}
+            cur_target = str(opts.get("target", "focused"))
+            target_var = tk.StringVar(value=target_lbl_map.get(cur_target, "Focused window"))
+
+            ctk.CTkLabel(
+                inner,
+                text="Hop target" if action_id == "hop_server" else "Rejoin target",
+                font=(self.font, 12),
+                text_color=theme.TEXT_DIM,
+            ).pack(side="left", padx=(0, 6))
+            ctk.CTkOptionMenu(
+                inner,
+                values=["Focused window", "Selected / running"],
+                variable=target_var,
+                command=lambda _choice, a=action_id: self._commit_hotkey_options(a),
+                width=165,
+                height=28,
+                corner_radius=6,
+                fg_color=theme.CARD,
+                button_color=theme.HOVER,
+                button_hover_color=theme.BORDER,
+                dropdown_fg_color=theme.CARD,
+                dropdown_hover_color=theme.HOVER,
+                dropdown_text_color=theme.TEXT,
+                text_color=theme.TEXT,
+                font=(self.font, 12),
+            ).pack(side="left", padx=(0, 18))
+
+            cd_var = tk.StringVar(value=f"{float(opts.get('cooldown_sec', 4.0)):.0f}")
+            _add_num_input(
+                inner,
+                "Cooldown",
+                cd_var,
+                "s",
+                lambda _e=None, a=action_id: self._commit_hotkey_options(a),
+            )
+            extra.update({"target_var": target_var, "cd_var": cd_var})
+
+        return extra
+
+    def _toggle_hotkey_options(self, action_id: str) -> None:
+        row_info = self._hotkey_rows.get(action_id)
+        if not row_info or row_info["opts_frame"] is None:
+            return
+        if action_id in self._hotkey_expanded:
+            self._hotkey_expanded.discard(action_id)
+            row_info["opts_frame"].pack_forget()
+            row_info["exp_btn"].configure(text="▸")
+        else:
+            self._hotkey_expanded.add(action_id)
+            row_info["opts_frame"].pack(fill="x", padx=(16, 4), pady=(2, 6))
+            row_info["exp_btn"].configure(text="▾")
+
+    def _commit_hotkey_options(self, action_id: str) -> None:
+        row_info = self._hotkey_rows.get(action_id)
+        if not row_info:
+            return
+        b = self.storage.hotkeys.get(action_id)
+        extra = row_info["extra"]
+        changed = False
+
+        if action_id == "respawn":
+            opts = b.options
+            try:
+                menu_ms = max(30, min(1000, int(extra["menu_var"].get().strip())))
+            except ValueError:
+                menu_ms = int(opts.get("menu_delay_ms", 120))
+            try:
+                confirm_ms = max(30, min(1000, int(extra["confirm_var"].get().strip())))
+            except ValueError:
+                confirm_ms = int(opts.get("confirm_delay_ms", 80))
+            try:
+                cd = round(max(0.3, min(10.0, float(extra["cd_var"].get().strip()))), 2)
+            except ValueError:
+                cd = float(opts.get("cooldown_sec", 1.0))
+            extra["menu_var"].set(str(menu_ms))
+            extra["confirm_var"].set(str(confirm_ms))
+            extra["cd_var"].set(f"{cd:.1f}")
+            if (
+                menu_ms != opts.get("menu_delay_ms")
+                or confirm_ms != opts.get("confirm_delay_ms")
+                or cd != opts.get("cooldown_sec")
+            ):
+                opts["menu_delay_ms"] = menu_ms
+                opts["confirm_delay_ms"] = confirm_ms
+                opts["cooldown_sec"] = cd
+                changed = True
+
+        elif action_id in ("hop_server", "rejoin"):
+            opts = b.options
+            raw_t = extra["target_var"].get()
+            target_val = "selected" if "Selected" in raw_t else "focused"
+            try:
+                cd = round(max(2.0, min(60.0, float(extra["cd_var"].get().strip()))), 1)
+            except ValueError:
+                cd = float(opts.get("cooldown_sec", 4.0))
+            extra["cd_var"].set(f"{cd:.0f}" if cd == int(cd) else f"{cd:.1f}")
+            if target_val != opts.get("target") or cd != opts.get("cooldown_sec"):
+                opts["target"] = target_val
+                opts["cooldown_sec"] = cd
+                changed = True
+
+        if changed:
+            try:
+                self.storage.save()
+            except Exception as exc:
+                self._append_log(f"[Hotkey] Could not save options: {exc}")
+            self._sync_hotkeys_to_controller(emit_conflicts=False)
+
+    def _sync_hotkeys_to_controller(self, *, emit_conflicts: bool = False) -> None:
+        conflicts = self.farm.update_hotkeys(self.storage.hotkeys, emit_conflicts=emit_conflicts)
+        self._hotkey_conflicts = conflicts
+        # Re-apply temporary disarms for any unresolved candidate errors still shown on screen
+        for cand_aid in list(self._hotkey_conflict_candidates.keys()):
+            self.farm.disable_hotkey_for_conflict(cand_aid)
+        self._refresh_hotkey_card_ui()
+        self._refresh_dynamic_hotkey_labels()
+
+    def _refresh_hotkey_card_ui(self) -> None:
+        if not hasattr(self, "_hotkey_card") or not self._hotkey_rows:
+            return
+
+        banner_lines: list[str] = []
+        any_conflict = False
+
+        for adef in HOTKEY_ACTIONS:
+            aid = adef.id
+            row_info = self._hotkey_rows.get(aid)
+            if not row_info:
+                continue
+            b = self.storage.hotkeys.get(aid)
+            key_btn = row_info["key_btn"]
+            enabled_var = row_info["enabled_var"]
+            switch = row_info["switch"]
+            double_var = row_info["double_var"]
+
+            if double_var is not None:
+                double_var.set(bool(b.double_press))
+
+            # Determine active conflict (either from unsaved candidate or saved conflict)
+            cand_entry = self._hotkey_conflict_candidates.get(aid)
+            saved_conflicts = self._hotkey_conflicts.get(aid, [])
+            if cand_entry is not None:
+                shown_key, row_conflicts = cand_entry
             else:
-                frame.grid_forget()
-        for k, btn in self._nav_buttons.items():
-            is_active = k == key
-            ico_name = self._nav_icon_names.get(k, "dot")
-            btn.configure(
+                shown_key, row_conflicts = b.key, saved_conflicts
+
+            is_capturing = self._hotkey_capture_action == aid
+            if is_capturing:
+                if self._hotkey_capture_pending_mod:
+                    preview = f"{display_binding(self._hotkey_capture_pending_mod)} + …"
+                else:
+                    preview = "Press keys… (Esc)"
+                theme.set_cfg(
+                    key_btn,
+                    text=preview,
+                    width=148,
+                    fg_color=theme.BLUE,
+                    hover_color=theme.BLUE_HOVER,
+                    border_color=theme.BLUE,
+                    text_color="#FFFFFF",
+                )
+            elif row_conflicts:
+                any_conflict = True
+                theme.set_cfg(
+                    key_btn,
+                    text=display_binding(shown_key),
+                    width=128,
+                    fg_color=theme.CHIP_ERR_BG,
+                    hover_color=theme.CHIP_ERR_BG,
+                    border_color=theme.RED,
+                    text_color=theme.CHIP_ERR_FG,
+                )
+                sources = "; ".join(c.source_label for c in row_conflicts)
+                banner_lines.append(
+                    f'⚠ {adef.label} ("{display_binding(shown_key)}"): {sources}.'
+                )
+            elif not b.key or (adef.can_disable and not b.enabled):
+                idle_txt = f"{display_binding(b.key)} (OFF)" if b.key else "—"
+                theme.set_cfg(
+                    key_btn,
+                    text=idle_txt,
+                    width=128,
+                    fg_color=theme.CHIP_IDL_BG,
+                    hover_color=theme.HOVER,
+                    border_color=theme.BORDER,
+                    text_color=theme.CHIP_IDL_FG,
+                )
+            else:
+                theme.set_cfg(
+                    key_btn,
+                    text=display_binding(b.key),
+                    width=128,
+                    fg_color=theme.CHIP_BLUE_BG,
+                    hover_color=theme.HOVER,
+                    border_color=theme.BLUE,
+                    text_color=theme.BLUE_FG,
+                )
+
+            if enabled_var is not None and switch is not None:
+                if row_conflicts:
+                    enabled_var.set(False)
+                    theme.set_cfg(switch, state="disabled")
+                else:
+                    enabled_var.set(bool(b.enabled))
+                    theme.set_cfg(switch, state="normal")
+
+        if any_conflict and banner_lines:
+            banner_lines.append("Conflicting hotkey(s) are DISABLED until changed.")
+            self._hotkey_conflict_lbl.configure(text="\n".join(banner_lines))
+            if not self._hotkey_conflict_banner.winfo_manager():
+                self._hotkey_conflict_banner.pack(fill="x", padx=16, pady=(4, 12))
+            if not self._hotkey_capture_action:
+                theme.set_cfg(self._hotkey_card, border_color=theme.RED)
+        else:
+            if self._hotkey_conflict_banner.winfo_manager():
+                self._hotkey_conflict_banner.pack_forget()
+            if self._hotkey_capture_action:
+                theme.set_cfg(self._hotkey_card, border_color=theme.BLUE)
+            else:
+                theme.set_cfg(self._hotkey_card, border_color=theme.BORDER)
+
+    def _refresh_dynamic_hotkey_labels(self) -> None:
+        if "farm" in self._views and hasattr(self._views["farm"], "refresh_hotkey_labels"):
+            self._views["farm"].refresh_hotkey_labels()
+        if hasattr(self, "_hop_tooltip"):
+            b = self.storage.hotkeys.get("hop_server")
+            if b.enabled and b.key and "hop_server" not in self._hotkey_conflicts:
+                self._hop_tooltip.set_text(f"Hop selected ({display_binding(b.key)} in game)")
+            else:
+                self._hop_tooltip.set_text("Hop selected")
+        if hasattr(self, "_rejoin_tooltip"):
+            b = self.storage.hotkeys.get("rejoin")
+            if b.enabled and b.key and "rejoin" not in self._hotkey_conflicts:
+                self._rejoin_tooltip.set_text(f"Rejoin ({display_binding(b.key)} in game)")
+            else:
+                self._rejoin_tooltip.set_text("Rejoin last server")
+
+    def _on_hotkey_enabled_toggled(self, action_id: str) -> None:
+        adef = HOTKEY_ACTION_MAP[action_id]
+        row_info = self._hotkey_rows.get(action_id)
+        if not row_info or row_info["enabled_var"] is None:
+            return
+        if action_id in self._hotkey_conflict_candidates or action_id in self._hotkey_conflicts:
+            row_info["enabled_var"].set(False)
+            return
+        b = self.storage.hotkeys.get(action_id)
+        new_en = bool(row_info["enabled_var"].get())
+        if new_en and not b.key:
+            row_info["enabled_var"].set(False)
+            self.show_toast(f"Assign a key for {adef.label} first.", kind="info")
+            return
+        b.enabled = new_en
+        try:
+            self.storage.save()
+        except Exception as exc:
+            self._append_log(f"[Hotkey] Could not save hotkey toggle: {exc}")
+        self._sync_hotkeys_to_controller(emit_conflicts=False)
+        state_txt = f"enabled ({display_binding(b.key)})" if b.enabled else "disabled"
+        self.show_toast(f"{adef.label} {state_txt}", kind="ok" if b.enabled else "info")
+
+    def _on_hotkey_double_press_toggled(self, action_id: str) -> None:
+        row_info = self._hotkey_rows.get(action_id)
+        if not row_info or row_info["double_var"] is None:
+            return
+        b = self.storage.hotkeys.get(action_id)
+        b.double_press = bool(row_info["double_var"].get())
+        try:
+            self.storage.save()
+        except Exception as exc:
+            self._append_log(f"[Hotkey] Could not save double-press setting: {exc}")
+        self._sync_hotkeys_to_controller(emit_conflicts=False)
+
+    def _toggle_hotkey_capture(self, action_id: str) -> None:
+        if self._hotkey_capture_action == action_id:
+            self._cancel_hotkey_capture()
+        else:
+            self._start_hotkey_capture(action_id)
+
+    def _start_hotkey_capture(self, action_id: str) -> None:
+        if self._hotkey_capture_action is not None:
+            self._end_hotkey_capture(restore_suppressed=False)
+        self._hotkey_capture_action = action_id
+        self._hotkey_capture_pending_mod = None
+        self.farm.set_hotkey_capture_suppressed(True)
+        try:
+            self.root.focus_set()
+        except Exception:
+            pass
+        self._hotkey_capture_press_id = self.root.bind(
+            "<KeyPress>", self._on_hotkey_capture_keypress, add="+"
+        )
+        self._hotkey_capture_release_id = self.root.bind(
+            "<KeyRelease>", self._on_hotkey_capture_keyrelease, add="+"
+        )
+        self._hotkey_capture_focus_id = self.root.bind(
+            "<FocusOut>", self._on_hotkey_capture_focus_out, add="+"
+        )
+        self._hotkey_capture_after_id = self.root.after(10_000, self._cancel_hotkey_capture)
+        self._refresh_hotkey_card_ui()
+
+    def _on_hotkey_capture_focus_out(self, event) -> None:
+        """Cancel capture if the entire Manager window loses focus (e.g. user Alt+Tabs away)."""
+        if self._hotkey_capture_action is None:
+            return
+        if getattr(event, "widget", None) is self.root:
+            self._cancel_hotkey_capture()
+
+    def _end_hotkey_capture(self, *, restore_suppressed: bool = True) -> None:
+        self._hotkey_capture_action = None
+        self._hotkey_capture_pending_mod = None
+        if self._hotkey_capture_after_id is not None:
+            try:
+                self.root.after_cancel(self._hotkey_capture_after_id)
+            except Exception:
+                pass
+            self._hotkey_capture_after_id = None
+        if self._hotkey_capture_press_id is not None:
+            try:
+                self.root.unbind("<KeyPress>", self._hotkey_capture_press_id)
+            except Exception:
+                pass
+            self._hotkey_capture_press_id = None
+        if self._hotkey_capture_release_id is not None:
+            try:
+                self.root.unbind("<KeyRelease>", self._hotkey_capture_release_id)
+            except Exception:
+                pass
+            self._hotkey_capture_release_id = None
+        if self._hotkey_capture_focus_id is not None:
+            try:
+                self.root.unbind("<FocusOut>", self._hotkey_capture_focus_id)
+            except Exception:
+                pass
+            self._hotkey_capture_focus_id = None
+        if restore_suppressed:
+            self.root.after(150, lambda: self.farm.set_hotkey_capture_suppressed(False))
+        self._refresh_hotkey_card_ui()
+
+    def _cancel_hotkey_capture(self) -> None:
+        if self._hotkey_capture_action is None:
+            return
+        self._end_hotkey_capture(restore_suppressed=True)
+
+    def _on_hotkey_capture_keypress(self, event) -> str:
+        aid = self._hotkey_capture_action
+        if aid is None:
+            return ""
+        adef = HOTKEY_ACTION_MAP[aid]
+        key_name = tk_keysym_to_name(event)
+        mods = set(tk_event_modifiers(event))
+        if self._hotkey_capture_pending_mod and self._hotkey_capture_pending_mod != key_name:
+            mods.add(self._hotkey_capture_pending_mod)
+        if key_name:
+            mods.discard(key_name)
+
+        if not key_name:
+            return "break"
+
+        # Esc (without modifiers) cancels capture
+        if key_name == "esc" and not mods:
+            self._cancel_hotkey_capture()
+            return "break"
+
+        # Backspace / Delete (without modifiers) unbinds the action
+        if key_name in ("backspace", "delete") and not mods:
+            self._end_hotkey_capture(restore_suppressed=True)
+            self._apply_hotkey_candidate(aid, "")
+            return "break"
+
+        # For chord-capable actions, holding a modifier starts a chord preview;
+        # releasing it without another key binds the bare modifier.
+        if key_name in MODIFIER_KEYS and adef.allow_chord and not mods:
+            self._hotkey_capture_pending_mod = key_name
+            self._refresh_hotkey_card_ui()
+            return "break"
+
+        candidate = format_binding(mods, key_name)
+        self._end_hotkey_capture(restore_suppressed=True)
+        self._apply_hotkey_candidate(aid, candidate)
+        return "break"
+
+    def _on_hotkey_capture_keyrelease(self, event) -> str:
+        aid = self._hotkey_capture_action
+        if aid is None or self._hotkey_capture_pending_mod is None:
+            return ""
+        key_name = tk_keysym_to_name(event)
+        if key_name == self._hotkey_capture_pending_mod:
+            candidate = key_name
+            self._end_hotkey_capture(restore_suppressed=True)
+            self._apply_hotkey_candidate(aid, candidate)
+            return "break"
+        return ""
+
+    def _apply_hotkey_candidate(self, action_id: str, candidate: str) -> None:
+        adef = HOTKEY_ACTION_MAP[action_id]
+        norm = normalize_binding(candidate)
+
+        # Unbind request
+        if not norm:
+            if not adef.can_disable:
+                conflicts = self.farm.check_hotkey_conflict(action_id, "")
+                self._hotkey_conflict_candidates[action_id] = ("", conflicts)
+                self._refresh_hotkey_card_ui()
+                self.show_toast(f"{adef.label} cannot be unbound.", kind="warn")
+                return
+            self._hotkey_conflict_candidates.pop(action_id, None)
+            b = self.storage.hotkeys.get(action_id)
+            b.key = ""
+            b.enabled = False
+            try:
+                self.storage.save()
+            except Exception as exc:
+                self._append_log(f"[Hotkey] Could not save unbound hotkey: {exc}")
+            self._sync_hotkeys_to_controller(emit_conflicts=False)
+            self.show_toast(f"{adef.label} unbound", kind="info")
+            return
+
+        conflicts = self.farm.check_hotkey_conflict(action_id, norm)
+        if conflicts:
+            # Show red chip + banner, do NOT persist, disarm conflicting action(s)
+            self._hotkey_conflict_candidates[action_id] = (norm, conflicts)
+            self.farm.disable_hotkey_for_conflict(action_id)
+            self._refresh_hotkey_card_ui()
+            sources = "; ".join(c.source_label for c in conflicts)
+            self.show_toast(
+                f'"{display_binding(norm)}" conflicts with {conflicts[0].source_label}. Choose another key.',
+                kind="warn",
+                duration_ms=5000,
+            )
+            self._append_log(
+                f"[Hotkey] Blocked '{display_binding(norm)}' for {adef.label}: {sources}"
+            )
+            return
+
+        # Valid binding: clear candidate error, auto-enable, save, and re-arm live
+        self._hotkey_conflict_candidates.pop(action_id, None)
+        b = self.storage.hotkeys.get(action_id)
+        b.key = norm
+        b.enabled = True
+        try:
+            self.storage.save()
+        except Exception as exc:
+            self._append_log(f"[Hotkey] Could not save hotkey: {exc}")
+        self._sync_hotkeys_to_controller(emit_conflicts=False)
+        self.show_toast(f"{adef.label} set to {display_binding(norm)}", kind="ok")
+        self._append_log(f"[Hotkey] {adef.label} bound to {display_binding(norm)} (enabled).")
+
+    def _reset_all_hotkeys(self, *, confirm: bool = True) -> None:
+        if self._hotkey_capture_action is not None:
+            self._cancel_hotkey_capture()
+        if confirm and not messagebox.askyesno(
+            "Reset Hotkeys",
+            "Reset all hotkeys and timing options to their default values?",
+            parent=self.root,
+        ):
+            return
+        self._hotkey_conflict_candidates.clear()
+        self.storage.hotkeys = HotkeyConfig.defaults()
+        try:
+            self.storage.save()
+        except Exception as exc:
+            self._append_log(f"[Hotkey] Could not save default hotkeys: {exc}")
+        self._sync_hotkeys_to_controller(emit_conflicts=False)
+        # Sync option panel inputs back to defaults
+        for aid, row_info in self._hotkey_rows.items():
+            extra = row_info["extra"]
+            b = self.storage.hotkeys.get(aid)
+            if aid == "respawn" and extra:
+                extra["menu_var"].set(str(b.options.get("menu_delay_ms", 120)))
+                extra["confirm_var"].set(str(b.options.get("confirm_delay_ms", 80)))
+                extra["cd_var"].set(f"{float(b.options.get('cooldown_sec', 1.0)):.1f}")
+            elif aid in ("hop_server", "rejoin") and extra:
+                extra["target_var"].set("Focused window")
+                extra["cd_var"].set(f"{float(b.options.get('cooldown_sec', 4.0)):.0f}")
+        self.show_toast("All hotkeys reset to defaults", kind="ok")
+        self._append_log("[Hotkey] Reset all hotkeys to defaults.")
+
+    def _check_hotkeys_on_startup(self) -> None:
+        if self._hotkey_capture_action is not None or self._hotkey_conflict_candidates:
+            return
+        conflicts = self.farm.update_hotkeys(self.storage.hotkeys, emit_conflicts=False)
+        self._hotkey_conflicts = conflicts
+        self._refresh_hotkey_card_ui()
+        self._refresh_dynamic_hotkey_labels()
+        if conflicts:
+            first_aid = next(iter(conflicts))
+            adef = HOTKEY_ACTION_MAP.get(first_aid)
+            lbl = adef.label if adef else first_aid
+            key_txt = display_binding(self.storage.hotkeys.get(first_aid).key)
+            first_src = conflicts[first_aid][0].source_label
+            self.show_toast(
+                f"{lbl} hotkey disabled: {key_txt} overlaps with {first_src}",
+                kind="warn",
+                duration_ms=6000,
+            )
+            for aid, cs in conflicts.items():
+                a_lbl = HOTKEY_ACTION_MAP[aid].label if aid in HOTKEY_ACTION_MAP else aid
+                sources = "; ".join(c.source_label for c in cs)
+                self._append_log(
+                    f"[Hotkey] Warning: {a_lbl} disabled on startup due to overlap: {sources}"
+                )
+
+    def show_ingame_hud(
+        self,
+        message: str,
+        *,
+        kind: str = "info",
+        duration_ms: int = 2400,
+    ) -> None:
+        """Display a non-focus-stealing topmost HUD pill over the active Roblox window."""
+        try:
+            import ctypes
+
+            u32 = ctypes.windll.user32
+            fg_hwnd = int(u32.GetForegroundWindow() or 0)
+
+            if self._hud_after_id is not None:
+                try:
+                    self.root.after_cancel(self._hud_after_id)
+                except Exception:
+                    pass
+                self._hud_after_id = None
+            if self._hud_win is not None:
+                try:
+                    self._hud_win.destroy()
+                except Exception:
+                    pass
+                self._hud_win = None
+
+            accent_map = {
+                "ok": "#22C55E",
+                "warn": "#F59E0B",
+                "err": "#EF4444",
+                "hop": "#8B5CF6",
+                "info": "#3B82F6",
+            }
+            accent = accent_map.get(kind, "#3B82F6")
+
+            hud = tk.Toplevel(self.root)
+            hud.withdraw()
+            hud.overrideredirect(True)
+            border = tk.Frame(hud, bg=accent, padx=2, pady=2)
+            border.pack(fill="both", expand=True)
+            body = tk.Frame(border, bg="#14171C", padx=14, pady=7)
+            body.pack(fill="both", expand=True)
+            tk.Label(
+                body,
+                text=message,
+                bg="#14171C",
+                fg="#F3F4F6",
+                font=(self.font, 11, "bold"),
+            ).pack()
+
+            hud.update_idletasks()
+            w = max(180, hud.winfo_reqwidth())
+            h = max(34, hud.winfo_reqheight())
+
+            x = (self.root.winfo_screenwidth() - w) // 2
+            y = 56
+            if fg_hwnd:
+                rect = get_client_rect_screen(fg_hwnd)
+                if rect.is_valid():
+                    x = rect.x + max(0, (rect.width - w) // 2)
+                    y = rect.y + 48
+
+            top_hwnd = int(u32.GetParent(hud.winfo_id()) or hud.winfo_id())
+            GWL_EXSTYLE = -20
+            WS_EX_TOPMOST = 0x00000008
+            WS_EX_TRANSPARENT = 0x00000020
+            WS_EX_TOOLWINDOW = 0x00000080
+            WS_EX_NOACTIVATE = 0x08000000
+            SW_SHOWNOACTIVATE = 4
+            SWP_NOACTIVATE = 0x0010
+            SWP_SHOWWINDOW = 0x0040
+
+            get_long = getattr(u32, "GetWindowLongPtrW", u32.GetWindowLongW)
+            set_long = getattr(u32, "SetWindowLongPtrW", u32.SetWindowLongW)
+            cur_ex = int(get_long(top_hwnd, GWL_EXSTYLE))
+            set_long(
+                top_hwnd,
+                GWL_EXSTYLE,
+                cur_ex | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            )
+            hud.geometry(f"{w}x{h}+{max(8, x)}+{max(8, y)}")
+            u32.ShowWindow(top_hwnd, SW_SHOWNOACTIVATE)
+            u32.SetWindowPos(top_hwnd, -1, max(8, x), max(8, y), w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW)
+
+            self._hud_win = hud
+            self._hud_after_id = self.root.after(max(600, int(duration_ms)), self._hide_ingame_hud)
+        except Exception:
+            pass
+
+    def _hide_ingame_hud(self) -> None:
+        self._hud_after_id = None
+        if self._hud_win is not None:
+            try:
+                self._hud_win.destroy()
+            except Exception:
+                pass
+            self._hud_win = None
+
+    def _account_for_pid(self, pid: int) -> Account | None:
+        with self._pids_lock:
+            acc_id = next((aid for aid, p in self.pids.items() if p == pid), None)
+        return self._find(acc_id) if acc_id else None
+
+    def _adopt_foreground_client(
+        self,
+        acc: Account,
+        fg_pid: int,
+        log_session: dict[str, object] | None,
+    ) -> None:
+        """Associate an untracked foreground Roblox PID and active server info with `acc`."""
+        changed_ui = False
+        with self._pids_lock:
+            owned_by_other = any(p == fg_pid and aid != acc.id for aid, p in self.pids.items())
+            cur_pid = self.pids.get(acc.id)
+            if not owned_by_other and (cur_pid is None or not launcher.is_pid_running(cur_pid)):
+                self.pids[acc.id] = fg_pid
+                changed_ui = True
+        if changed_ui and self.status.get(acc.id) != LAUNCHING:
+            self.status[acc.id] = RUNNING
+            self._dirty_accounts.add(acc.id)
+            self._dirty_summary = True
+        if log_session:
+            jid = log_session.get("job_id")
+            pid_val = log_session.get("place_id")
+            if jid and not self.job_ids.get(acc.id):
+                self.job_ids[acc.id] = str(jid)
+            if pid_val and not self.place_ids.get(acc.id):
+                self.place_ids[acc.id] = str(pid_val)
+
+    def _resolve_focused_account(
+        self,
+        fg_pid: int,
+        log_session: dict[str, object] | None,
+    ) -> Account | None:
+        """Resolve which Account owns `fg_pid`, self-healing PID tracking via Roblox logs or single-client fallback."""
+        acc = self._account_for_pid(fg_pid)
+        if acc is not None:
+            self._adopt_foreground_client(acc, fg_pid, log_session)
+            return acc
+
+        with self._pids_lock:
+            tracked_pids = dict(self.pids)
+
+        # 1. Match active Roblox Player log userId against saved accounts
+        if log_session and log_session.get("user_id"):
+            log_uid = log_session["user_id"]
+            matched = next((a for a in self.storage.accounts if a.user_id == log_uid), None)
+            if matched is not None:
+                self._adopt_foreground_client(matched, fg_pid, log_session)
+                return matched
+
+        # 2. Single running account when only 1 Roblox game process is alive
+        running_accs = [a for a in self.storage.accounts if self.status.get(a.id) == RUNNING]
+        if len(running_accs) == 1 and len(launcher.get_player_pids()) <= 1:
+            self._adopt_foreground_client(running_accs[0], fg_pid, log_session)
+            return running_accs[0]
+
+        # 3. Single checked/selected account not currently tracked under another live PID
+        selected = self._selected_accounts()
+        if len(selected) == 1:
+            sel_pid = tracked_pids.get(selected[0].id)
+            if sel_pid is None or not launcher.is_pid_running(sel_pid):
+                self._adopt_foreground_client(selected[0], fg_pid, log_session)
+                return selected[0]
+
+        # 4. Single configured account in total
+        if len(self.storage.accounts) == 1:
+            self._adopt_foreground_client(self.storage.accounts[0], fg_pid, log_session)
+            return self.storage.accounts[0]
+
+        return None
+
+    def _hotkey_hop(self, action_id: str, phase: str) -> None:
+        b = self.storage.hotkeys.get(action_id)
+        if not b.enabled or not b.key or action_id in self._hotkey_conflicts:
+            return
+
+        fg_pid = get_foreground_roblox_pid()
+        if fg_pid is None:
+            return
+
+        verb = "hop" if action_id == "hop_server" else "rejoin"
+        adef = HOTKEY_ACTION_MAP[action_id]
+        key_lbl = display_binding(b.key)
+
+        if phase == "armed":
+            msg = f"⇄ Press {key_lbl} again to {verb}"
+            self.show_toast(msg, kind="info", duration_ms=1500)
+            self.show_ingame_hud(msg, kind="hop", duration_ms=1400)
+            return
+
+        cooldown = float(b.options.get("cooldown_sec", 4.0))
+        now = time.monotonic()
+        last_at = self._last_hop_hotkey_at.get(action_id)
+        if last_at is not None and (now - last_at) < cooldown:
+            rem = int(math.ceil(cooldown - (now - last_at)))
+            msg = f"{adef.label} cooldown ({rem}s remaining)"
+            self.show_toast(msg, kind="warn")
+            self.show_ingame_hud(f"⏳ {msg}", kind="warn", duration_ms=1800)
+            return
+
+        if self.busy:
+            msg = "Busy — launch or hop already in progress."
+            self.show_toast(msg, kind="warn")
+            self.show_ingame_hud(f"⏳ {msg}", kind="warn", duration_ms=2000)
+            return
+
+        if not self.storage.accounts:
+            msg = "Add an account in Manager first."
+            self.show_toast(msg, kind="warn")
+            self.show_ingame_hud(f"⚠ {msg}", kind="warn", duration_ms=2400)
+            return
+
+        log_session = launcher.detect_latest_roblox_session()
+        target_mode = str(b.options.get("target", "focused"))
+
+        if target_mode == "focused":
+            acc = self._resolve_focused_account(fg_pid, log_session)
+            if acc is None:
+                msg = "Could not match this Roblox window to an account. Select an account first."
+                self.show_toast(msg, kind="warn")
+                self.show_ingame_hud(f"⚠ {msg}", kind="warn", duration_ms=2800)
+                self._append_log(
+                    f"[Hotkey] {adef.label} ignored: foreground Roblox PID {fg_pid} could not be matched to an account."
+                )
+                return
+            accs = [acc]
+        else:
+            accs = self._target_accounts()
+            if not accs:
+                msg = "Add an account first."
+                self.show_toast(msg, kind="warn")
+                self.show_ingame_hud(f"⚠ {msg}", kind="warn", duration_ms=2200)
+                return
+            if len(accs) == 1:
+                self._adopt_foreground_client(accs[0], fg_pid, log_session)
+
+        # Ensure a valid Place ID is set without popping a modal messagebox behind Roblox
+        place_id = launcher.parse_place_id(self.place_var.get())
+        if not place_id:
+            place_id = (
+                self.place_ids.get(accs[0].id)
+                or (str(log_session["place_id"]) if log_session and log_session.get("place_id") else "")
+                or launcher.parse_place_id(self.storage.active_place_id or "")
+                or (self.storage.saved_games[0].place_id if self.storage.saved_games else "")
+                or (self.storage.recent_places[0] if self.storage.recent_places else "")
+            )
+            if place_id:
+                self.place_var.set(place_id)
+        if not place_id:
+            msg = "No game selected — select a game in Manager first."
+            self.show_toast(msg, kind="warn")
+            self.show_ingame_hud(f"⚠ {msg}", kind="warn", duration_ms=2600)
+            return
+
+        with self._pids_lock:
+            running_count = len(self.pids)
+        if self.farm.is_running():
+            farm_pid = self.farm.get_target_pid()
+            if target_mode != "focused" or farm_pid is None or farm_pid == fg_pid or running_count <= 1:
+                self.farm.stop()
+                self._append_log(f"[Hotkey] Stopped farm before {verb}.")
+
+        self._last_hop_hotkey_at[action_id] = now
+        self._start_launch(accs, action=verb)
+
+        if len(accs) == 1:
+            acc_name = accs[0].label or accs[0].username or accs[0].id
+            msg = (
+                f"Hopping {acc_name} to a new server…"
+                if verb == "hop"
+                else f"Rejoining {acc_name}…"
+            )
+        else:
+            msg = (
+                f"Hopping {len(accs)} account(s) to a new server…"
+                if verb == "hop"
+                else f"Rejoining {len(accs)} account(s)…"
+            )
+        self.show_toast(msg, kind="info")
+        self.show_ingame_hud(f"⇄ {msg}", kind="hop", duration_ms=3200)
+
+    def _style_nav_item(self, key: str, is_active: bool) -> None:
+        btn = self._nav_buttons.get(key)
+        if btn is not None:
+            ico_name = self._nav_icon_names.get(key, "dot")
+            theme.set_cfg(
+                btn,
                 fg_color=theme.CARD_2 if is_active else "transparent",
                 text_color=theme.TEXT if is_active else theme.TEXT_DIM,
                 image=theme.make_icon(ico_name, theme.BLUE_FG if is_active else theme.TEXT_DIM, size=16),
             )
-            if k in self._nav_badges:
-                self._nav_badges[k].configure(
-                    fg_color=theme.CARD_2 if is_active else theme.SIDE,
-                    text_color=theme.TEXT if is_active else theme.TEXT_DIM,
-                )
-        if hasattr(self, "_nav_farm_dot"):
-            self._nav_farm_dot.configure(
-                fg_color=theme.CARD_2 if key == "farm" else theme.SIDE
+        badge = self._nav_badges.get(key)
+        if badge is not None:
+            theme.set_cfg(
+                badge,
+                fg_color=theme.CARD_2 if is_active else theme.SIDE,
+                text_color=theme.TEXT if is_active else theme.TEXT_DIM,
             )
-        if key in ("farm", "settings") and "farm" in self._views:
-            self._views["farm"].refresh_targets()
-        elif key == "friends":
-            self._sync_friends_account_menu()
-            self._update_friends_target_hint()
-            if not self._friends_loaded_once and not self._friends_loading and self.storage.accounts:
-                self.refresh_friends()
+        if key == "farm" and hasattr(self, "_nav_farm_dot"):
+            theme.set_cfg(
+                self._nav_farm_dot,
+                fg_color=theme.CARD_2 if is_active else theme.SIDE,
+            )
+
+    def _switch_nav(self, key: str):
+        if key == self._active_nav:
+            return
+        if self._hotkey_capture_action is not None:
+            self._cancel_hotkey_capture()
+        t0 = time.perf_counter() if _PROFILE_ENABLED else 0.0
+        prev = self._active_nav
+        self._active_nav = key
+
+        if prev and prev in self._views:
+            self._views[prev].grid_remove()
+            self._style_nav_item(prev, False)
+
+        new_frame = self._views.get(key)
+        if new_frame is not None:
+            new_frame.grid()
+        self._style_nav_item(key, True)
+
+        # Flush lazy dirty lists for the newly revealed tab
+        if key == "friends" and self._dirty_friends:
+            self._dirty_friends = False
+            self._dirty_friends_avatars.clear()
+            self._refresh_friends_view()
+        elif key == "saved" and self._dirty_saved:
+            self._dirty_saved = False
+            self._refresh_saved_servers_view()
+        elif key == "settings" and self._dirty_games:
+            self._dirty_games = False
+            self._refresh_games_settings()
+
+        # Defer non-visual work so the new view paints immediately
+        def _post_switch(target_key: str = key) -> None:
+            if self._active_nav != target_key:
+                return
+            if target_key in ("farm", "settings") and "farm" in self._views:
+                self._views["farm"].refresh_targets()
+            elif target_key == "friends":
+                self._sync_friends_account_menu()
+                self._update_friends_target_hint()
+                if not self._friends_loaded_once and not self._friends_loading and self.storage.accounts:
+                    self.refresh_friends()
+
+        self.root.after_idle(_post_switch)
+        _profile_log(f"_switch_nav({key})", t0)
 
     def set_farm_running(self, running: bool) -> None:
         if not hasattr(self, "_nav_farm_dot"):
             return
         if running:
-            self._nav_farm_dot.configure(
-                fg_color=theme.CARD_2 if self._active_nav == "farm" else theme.SIDE
+            theme.set_cfg(
+                self._nav_farm_dot,
+                fg_color=theme.CARD_2 if self._active_nav == "farm" else theme.SIDE,
             )
-            self._nav_farm_dot.place(relx=0.92, rely=0.5, anchor="e")
+            if not self._nav_farm_dot.winfo_manager():
+                self._nav_farm_dot.place(relx=0.92, rely=0.5, anchor="e")
         else:
-            self._nav_farm_dot.place_forget()
+            if self._nav_farm_dot.winfo_manager():
+                self._nav_farm_dot.place_forget()
 
     # ---------- theme ----------
     def _on_theme_selected(self, choice: str):
@@ -1696,6 +2883,7 @@ class App:
             self.toggle_theme()
 
     def toggle_theme(self):
+        t0 = time.perf_counter() if _PROFILE_ENABLED else 0.0
         self.storage.theme = "light" if self.storage.theme == "dark" else "dark"
         try:
             self.storage.save()
@@ -1711,6 +2899,8 @@ class App:
         self._style_log_tags()
         if "farm" in self._views:
             self._views["farm"].on_theme_changed()
+        self.root.update_idletasks()
+        _profile_log("toggle_theme", t0)
 
     def _style_log_tags(self):
         self.full_log_box.tag_configure("time", foreground=theme.resolve(theme.TIME_TEXT))
@@ -1720,21 +2910,97 @@ class App:
         self.full_log_box.tag_configure("info", foreground=theme.resolve(theme.TEXT_DIM))
 
     # ---------- toast notifications (Idea #9) ----------
-    def show_toast(self, message: str, kind: str = "ok", duration_ms: int = 4000):
-        if not self.root.winfo_exists():
-            return
+    def _ensure_toast_frame(self) -> ctk.CTkFrame:
+        if self._toast_frame is not None and self._toast_frame.winfo_exists():
+            return self._toast_frame
+        toast = ctk.CTkFrame(
+            self.root,
+            height=40,
+            fg_color=theme.CARD_2,
+            border_color=theme.BORDER,
+            border_width=1,
+            corner_radius=10,
+        )
+        bar = ctk.CTkFrame(toast, width=4, height=22, fg_color=theme.BLUE, corner_radius=2)
+        bar.pack(side="left", padx=(6, 0), pady=8)
+        icon_lbl = ctk.CTkLabel(
+            toast,
+            text="",
+            image=theme.make_icon("toast_info", theme.BLUE, size=16),
+        )
+        icon_lbl.pack(side="left", padx=(10, 4), pady=8)
+        msg_lbl = ctk.CTkLabel(
+            toast,
+            text="",
+            font=(self.font, 12, "bold"),
+            text_color=theme.TEXT,
+        )
+        msg_lbl.pack(side="left", padx=(2, 10), pady=8)
+        ctk.CTkButton(
+            toast,
+            text="",
+            image=theme.make_icon("close", theme.TEXT_DIM, size=12),
+            width=22,
+            height=22,
+            corner_radius=6,
+            fg_color="transparent",
+            hover_color=theme.HOVER,
+            command=self._dismiss_toast,
+        ).pack(side="right", padx=(0, 8), pady=8)
+
+        self._toast_frame = toast
+        self._toast_widgets = {"bar": bar, "icon": icon_lbl, "msg": msg_lbl}
+        return toast
+
+    def _cancel_toast_timers(self) -> None:
         if self._toast_after_id is not None:
             try:
                 self.root.after_cancel(self._toast_after_id)
             except Exception:
                 pass
             self._toast_after_id = None
-        if self._toast_frame is not None:
+        if self._toast_anim_id is not None:
             try:
-                self._toast_frame.destroy()
+                self.root.after_cancel(self._toast_anim_id)
             except Exception:
                 pass
-            self._toast_frame = None
+            self._toast_anim_id = None
+
+    def _animate_toast(
+        self,
+        start_rely: float,
+        end_rely: float,
+        steps: int,
+        ease_out: bool,
+        on_done=None,
+    ) -> None:
+        step_idx = 0
+
+        def _tick() -> None:
+            nonlocal step_idx
+            self._toast_anim_id = None
+            if (
+                not self.root.winfo_exists()
+                or self._toast_frame is None
+                or not self._toast_frame.winfo_exists()
+            ):
+                return
+            step_idx += 1
+            t = min(1.0, step_idx / max(1, steps))
+            eased = (1.0 - (1.0 - t) ** 3) if ease_out else (t * t)
+            rely = start_rely + (end_rely - start_rely) * eased
+            self._toast_frame.place(relx=0.982, rely=rely, anchor="se")
+            if step_idx < steps:
+                self._toast_anim_id = self.root.after(16, _tick)
+            elif on_done is not None:
+                on_done()
+
+        _tick()
+
+    def show_toast(self, message: str, kind: str = "ok", duration_ms: int = 4000):
+        if not self.root.winfo_exists():
+            return
+        self._cancel_toast_timers()
 
         accent_map = {
             "ok": theme.GREEN,
@@ -1751,53 +3017,38 @@ class App:
         accent = accent_map.get(kind, theme.BLUE)
         icon_name = icon_map.get(kind, "toast_info")
 
-        toast = ctk.CTkFrame(
-            self.root,
-            height=40,
-            fg_color=theme.CARD_2,
-            border_color=theme.BORDER,
-            border_width=1,
-            corner_radius=10,
-        )
-        ctk.CTkFrame(toast, width=4, height=22, fg_color=accent, corner_radius=2).pack(
-            side="left", padx=(6, 0), pady=8
-        )
-        ctk.CTkLabel(
-            toast,
-            text="",
+        toast = self._ensure_toast_frame()
+        assert self._toast_widgets is not None
+        theme.set_cfg(self._toast_widgets["bar"], fg_color=accent)
+        theme.set_cfg(
+            self._toast_widgets["icon"],
             image=theme.make_icon(icon_name, accent, size=16),
-        ).pack(side="left", padx=(10, 4), pady=8)
-        ctk.CTkLabel(
-            toast,
-            text=message,
-            font=(self.font, 12, "bold"),
-            text_color=theme.TEXT,
-        ).pack(side="left", padx=(2, 10), pady=8)
-        ctk.CTkButton(
-            toast,
-            text="",
-            image=theme.make_icon("close", theme.TEXT_DIM, size=12),
-            width=22,
-            height=22,
-            corner_radius=6,
-            fg_color="transparent",
-            hover_color=theme.HOVER,
-            command=self._dismiss_toast,
-        ).pack(side="right", padx=(0, 8), pady=8)
+        )
+        theme.set_cfg(self._toast_widgets["msg"], text=message)
 
-        toast.place(relx=0.982, rely=0.972, anchor="se")
+        already_visible = bool(toast.winfo_manager())
         toast.lift()
-        self._toast_frame = toast
+        if already_visible:
+            toast.place(relx=0.982, rely=0.972, anchor="se")
+        else:
+            self._animate_toast(start_rely=1.06, end_rely=0.972, steps=9, ease_out=True)
+
         self._toast_after_id = self.root.after(duration_ms, self._dismiss_toast)
 
     def _dismiss_toast(self):
-        self._toast_after_id = None
-        if self._toast_frame is not None:
-            try:
-                self._toast_frame.destroy()
-            except Exception:
-                pass
-            self._toast_frame = None
+        self._cancel_toast_timers()
+        if (
+            self._toast_frame is None
+            or not self._toast_frame.winfo_exists()
+            or not self._toast_frame.winfo_manager()
+        ):
+            return
+
+        def _hide() -> None:
+            if self._toast_frame is not None and self._toast_frame.winfo_exists():
+                self._toast_frame.place_forget()
+
+        self._animate_toast(start_rely=0.972, end_rely=1.08, steps=8, ease_out=False, on_done=_hide)
 
     # ---------- game preview & saved games ----------
     def _game_display_name(self, place_id: str) -> str:
@@ -1880,99 +3131,162 @@ class App:
             self.storage.save()
         except Exception:
             pass
-        self.game_name_lbl.configure(text=self._game_display_name(place_id) or "No game selected")
+        theme.set_cfg(self.game_name_lbl, text=self._game_display_name(place_id) or "No game selected")
         self.place_var.set(place_id)
-        self._refresh_games_settings()
+        if self._active_nav == "settings":
+            self._refresh_games_settings()
+        else:
+            self._dirty_games = True
+
+    def _build_game_row(self, game: SavedGame) -> dict:
+        row = ctk.CTkFrame(
+            self.games_list_frame,
+            fg_color="transparent",
+            corner_radius=8,
+        )
+
+        left = ctk.CTkFrame(row, fg_color="transparent")
+        left.pack(side="left", fill="x", expand=True, padx=12, pady=8)
+        name_lbl = ctk.CTkLabel(
+            left, text=game.name, font=(self.font, 13, "bold"), text_color=theme.TEXT
+        )
+        name_lbl.pack(anchor="w")
+        pid_lbl = ctk.CTkLabel(
+            left, text=f"Place {game.place_id}", font=("Consolas", 11), text_color=theme.TEXT_DIM
+        )
+        pid_lbl.pack(anchor="w")
+
+        right = ctk.CTkFrame(row, fg_color="transparent")
+        right.pack(side="right", padx=10, pady=8)
+
+        # Pack fixed edit/delete buttons on the right; swap active_pill/use_btn on the left
+        del_b = ctk.CTkButton(
+            right,
+            text="",
+            image=theme.make_icon("trash", theme.CHIP_ERR_FG, size=14),
+            width=28,
+            height=28,
+            corner_radius=8,
+            fg_color="transparent",
+            hover_color=theme.CHIP_ERR_BG,
+            border_width=1,
+            border_color=theme.BORDER,
+        )
+        del_b.pack(side="right", padx=(2, 0))
+        _Tooltip(del_b, "Remove game", self.font)
+
+        edit_b = ctk.CTkButton(
+            right,
+            text="",
+            image=theme.make_icon("edit", theme.CHIP_LCH_FG, size=14),
+            width=28,
+            height=28,
+            corner_radius=8,
+            fg_color="transparent",
+            hover_color=theme.CHIP_LCH_BG,
+            border_width=1,
+            border_color=theme.BORDER,
+        )
+        edit_b.pack(side="right", padx=2)
+        _Tooltip(edit_b, "Edit game", self.font)
+
+        active_pill = ctk.CTkFrame(right, fg_color=theme.CHIP_RUN_BG, corner_radius=999)
+        ctk.CTkLabel(
+            active_pill, text="●  Active", font=(self.font, 11, "bold"), text_color=theme.CHIP_RUN_FG
+        ).pack(padx=10, pady=3)
+
+        use_btn = ctk.CTkButton(
+            right,
+            text="Use",
+            width=56,
+            height=28,
+            corner_radius=8,
+            fg_color=theme.CARD,
+            hover_color=theme.HOVER,
+            border_width=1,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT,
+            font=(self.font, 12, "bold"),
+        )
+
+        refs = {
+            "row": row,
+            "name_lbl": name_lbl,
+            "pid_lbl": pid_lbl,
+            "active_pill": active_pill,
+            "use_btn": use_btn,
+            "edit_b": edit_b,
+            "del_b": del_b,
+            "is_active": None,
+            "game": game,
+        }
+        use_btn.configure(command=lambda r=refs: self.select_game(r["game"].place_id))
+        edit_b.configure(command=lambda r=refs: self.edit_game(r["game"]))
+        del_b.configure(command=lambda r=refs: self.remove_game(r["game"]))
+        self._games_row_widgets[game.place_id] = refs
+        return refs
 
     def _refresh_games_settings(self):
         if not hasattr(self, "games_list_frame"):
             return
-        for child in self.games_list_frame.winfo_children():
-            child.destroy()
+        self._dirty_games = False
+
+        valid_pids = {g.place_id for g in self.storage.saved_games}
+        for pid in [k for k in list(self._games_row_widgets.keys()) if k not in valid_pids]:
+            refs = self._games_row_widgets.pop(pid, None)
+            if refs is not None:
+                try:
+                    refs["row"].destroy()
+                except Exception:
+                    pass
 
         if not self.storage.saved_games:
-            ctk.CTkLabel(
-                self.games_list_frame,
-                text="No games configured yet — click '+ Add game' to add your first game.",
-                font=(self.font, 12),
-                text_color=theme.TEXT_DIM,
-            ).pack(anchor="w", padx=8, pady=12)
+            for refs in self._games_row_widgets.values():
+                refs["row"].pack_forget()
+            self._games_visible_order = []
+            if self._games_empty_lbl is None:
+                self._games_empty_lbl = ctk.CTkLabel(
+                    self.games_list_frame,
+                    text="No games configured yet — click '+ Add game' to add your first game.",
+                    font=(self.font, 12),
+                    text_color=theme.TEXT_DIM,
+                )
+            self._games_empty_lbl.pack(anchor="w", padx=8, pady=12)
             return
+
+        if self._games_empty_lbl is not None:
+            self._games_empty_lbl.pack_forget()
+
+        new_order = [g.place_id for g in self.storage.saved_games]
+        order_changed = new_order != self._games_visible_order
+        for g in self.storage.saved_games:
+            if g.place_id not in self._games_row_widgets:
+                self._build_game_row(g)
+                order_changed = True
+
+        if order_changed:
+            for refs in self._games_row_widgets.values():
+                refs["row"].pack_forget()
+            for pid in new_order:
+                self._games_row_widgets[pid]["row"].pack(fill="x", pady=2)
+            self._games_visible_order = new_order
 
         active_pid = self.place_var.get().strip()
         for g in self.storage.saved_games:
+            refs = self._games_row_widgets[g.place_id]
+            refs["game"] = g
             is_active = g.place_id == active_pid
-            row = ctk.CTkFrame(
-                self.games_list_frame,
-                fg_color=theme.CARD_2 if is_active else "transparent",
-                corner_radius=8,
-            )
-            row.pack(fill="x", pady=2)
-
-            left = ctk.CTkFrame(row, fg_color="transparent")
-            left.pack(side="left", fill="x", expand=True, padx=12, pady=8)
-            ctk.CTkLabel(
-                left, text=g.name, font=(self.font, 13, "bold"), text_color=theme.TEXT
-            ).pack(anchor="w")
-            ctk.CTkLabel(
-                left, text=f"Place {g.place_id}", font=("Consolas", 11), text_color=theme.TEXT_DIM
-            ).pack(anchor="w")
-
-            right = ctk.CTkFrame(row, fg_color="transparent")
-            right.pack(side="right", padx=10, pady=8)
-            if is_active:
-                pill = ctk.CTkFrame(right, fg_color=theme.CHIP_RUN_BG, corner_radius=999)
-                pill.pack(side="left", padx=(0, 6))
-                ctk.CTkLabel(
-                    pill, text="●  Active", font=(self.font, 11, "bold"), text_color=theme.CHIP_RUN_FG
-                ).pack(padx=10, pady=3)
-            else:
-                ctk.CTkButton(
-                    right,
-                    text="Use",
-                    width=56,
-                    height=28,
-                    corner_radius=8,
-                    fg_color=theme.CARD,
-                    hover_color=theme.HOVER,
-                    border_width=1,
-                    border_color=theme.BORDER,
-                    text_color=theme.TEXT,
-                    font=(self.font, 12, "bold"),
-                    command=lambda pid=g.place_id: self.select_game(pid),
-                ).pack(side="left", padx=(0, 6))
-
-            edit_b = ctk.CTkButton(
-                right,
-                text="",
-                image=theme.make_icon("edit", theme.CHIP_LCH_FG, size=14),
-                width=28,
-                height=28,
-                corner_radius=8,
-                fg_color="transparent",
-                hover_color=theme.CHIP_LCH_BG,
-                border_width=1,
-                border_color=theme.BORDER,
-                command=lambda game=g: self.edit_game(game),
-            )
-            edit_b.pack(side="left", padx=2)
-            _Tooltip(edit_b, "Edit game", self.font)
-
-            del_b = ctk.CTkButton(
-                right,
-                text="",
-                image=theme.make_icon("trash", theme.CHIP_ERR_FG, size=14),
-                width=28,
-                height=28,
-                corner_radius=8,
-                fg_color="transparent",
-                hover_color=theme.CHIP_ERR_BG,
-                border_width=1,
-                border_color=theme.BORDER,
-                command=lambda game=g: self.remove_game(game),
-            )
-            del_b.pack(side="left", padx=(2, 0))
-            _Tooltip(del_b, "Remove game", self.font)
+            theme.set_cfg(refs["row"], fg_color=theme.CARD_2 if is_active else "transparent")
+            theme.set_cfg(refs["name_lbl"], text=g.name)
+            theme.set_cfg(refs["pid_lbl"], text=f"Place {g.place_id}")
+            if refs["is_active"] != is_active:
+                if is_active:
+                    refs["use_btn"].pack_forget()
+                    refs["active_pill"].pack(side="left", padx=(0, 6))
+                else:
+                    refs["active_pill"].pack_forget()
+                    refs["use_btn"].pack(side="left", padx=(0, 6))
+                refs["is_active"] = is_active
 
     def add_game(self):
         dlg = GameDialog(self.root, self.font)
@@ -2214,12 +3528,67 @@ class App:
             return theme.CHIP_ERR_BG, theme.CHIP_ERR_FG, "●  Error"
         return theme.CHIP_IDL_BG, theme.CHIP_IDL_FG, "●  Idle"
 
+    def _on_accounts_search_key(self, _event=None):
+        q = self.search_entry.get().strip().lower() if hasattr(self, "search_entry") else ""
+        if q == self._last_accounts_query:
+            if self._accounts_search_after_id is not None:
+                try:
+                    self.root.after_cancel(self._accounts_search_after_id)
+                except Exception:
+                    pass
+                self._accounts_search_after_id = None
+            return
+        if self._accounts_search_after_id is not None:
+            try:
+                self.root.after_cancel(self._accounts_search_after_id)
+            except Exception:
+                pass
+        self._accounts_search_after_id = self.root.after(150, self._apply_accounts_search)
+
+    def _apply_accounts_search(self):
+        self._accounts_search_after_id = None
+        q = self.search_entry.get().strip().lower() if hasattr(self, "search_entry") else ""
+        if q == self._last_accounts_query:
+            return
+        self._last_accounts_query = q
+        self._refresh_accounts()
+
+    def _on_friends_search_key(self, _event=None):
+        q = self.friends_search_var.get().strip().lower() if hasattr(self, "friends_search_var") else ""
+        if q == self._last_friends_query:
+            if self._friends_search_after_id is not None:
+                try:
+                    self.root.after_cancel(self._friends_search_after_id)
+                except Exception:
+                    pass
+                self._friends_search_after_id = None
+            return
+        if self._friends_search_after_id is not None:
+            try:
+                self.root.after_cancel(self._friends_search_after_id)
+            except Exception:
+                pass
+        self._friends_search_after_id = self.root.after(150, self._apply_friends_search)
+
+    def _apply_friends_search(self):
+        self._friends_search_after_id = None
+        q = self.friends_search_var.get().strip().lower() if hasattr(self, "friends_search_var") else ""
+        if q == self._last_friends_query:
+            return
+        self._last_friends_query = q
+        self._refresh_friends_view()
+
     def _toggle_select_all(self):
         if self.select_all_var.get():
             self.selected_ids = {a.id for a in self._filtered_accounts()}
         else:
             self.selected_ids.clear()
-        self._refresh_accounts()
+        for acc_id, refs in self._row_widgets.items():
+            want = acc_id in self.selected_ids
+            var = refs["sel_var"]
+            if bool(var.get()) != want:
+                var.set(want)
+        self._update_friends_target_hint()
 
     def _toggle_row_select(self, acc_id: str, var: tk.BooleanVar):
         if var.get():
@@ -2227,7 +3596,10 @@ class App:
         else:
             self.selected_ids.discard(acc_id)
         filtered = self._filtered_accounts()
-        self.select_all_var.set(bool(filtered) and all(a.id in self.selected_ids for a in filtered))
+        want_all = bool(filtered) and all(a.id in self.selected_ids for a in filtered)
+        if bool(self.select_all_var.get()) != want_all:
+            self.select_all_var.set(want_all)
+        self._update_friends_target_hint()
 
     def _filtered_accounts(self) -> list[Account]:
         q = self.search_entry.get().strip().lower() if hasattr(self, "search_entry") else ""
@@ -2239,33 +3611,118 @@ class App:
         ]
 
     def _refresh_accounts(self):
-        # Prune stale selection IDs
+        t0 = time.perf_counter() if _PROFILE_ENABLED else 0.0
+        # Prune stale selection IDs and destroy removed account rows only
         valid_ids = {a.id for a in self.storage.accounts}
         self.selected_ids &= valid_ids
 
-        for child in self.accounts_scroll.winfo_children():
-            child.destroy()
-        self._row_widgets.clear()
+        removed_ids = [aid for aid in list(self._row_widgets.keys()) if aid not in valid_ids]
+        for aid in removed_ids:
+            refs = self._row_widgets.pop(aid, None)
+            if refs is not None:
+                try:
+                    refs["wrapper"].destroy()
+                except Exception:
+                    pass
+        if removed_ids:
+            self._accounts_visible_order = [
+                aid for aid in self._accounts_visible_order if aid in valid_ids
+            ]
 
         filtered = self._filtered_accounts()
+        new_order = [a.id for a in filtered]
+
         if not filtered:
+            for aid in self._accounts_visible_order:
+                refs = self._row_widgets.get(aid)
+                if refs is not None:
+                    refs["wrapper"].grid_remove()
+                    refs["grid_row"] = None
+            self._accounts_visible_order = []
             msg = (
                 "No accounts match your search."
                 if self.storage.accounts
                 else "No accounts yet — click '+ Add account' to get started."
             )
-            ctk.CTkLabel(
-                self.accounts_scroll,
-                text=msg,
-                font=(self.font, 13),
-                text_color=theme.TEXT_DIM,
-            ).grid(row=0, column=0, pady=36)
+            if self._accounts_empty_lbl is None:
+                self._accounts_empty_lbl = ctk.CTkLabel(
+                    self.accounts_scroll,
+                    text=msg,
+                    font=(self.font, 13),
+                    text_color=theme.TEXT_DIM,
+                )
+            else:
+                theme.set_cfg(self._accounts_empty_lbl, text=msg)
+            self._accounts_empty_lbl.grid(row=0, column=0, pady=36)
         else:
-            for idx, acc in enumerate(filtered):
-                self._build_account_row(acc, idx, is_last=(idx == len(filtered) - 1))
+            if self._accounts_empty_lbl is not None:
+                self._accounts_empty_lbl.grid_remove()
 
-        self.select_all_var.set(bool(filtered) and all(a.id in self.selected_ids for a in filtered))
+            for acc in filtered:
+                if acc.id not in self._row_widgets:
+                    self._build_account_row(acc)
+
+            order_changed = new_order != self._accounts_visible_order
+            if order_changed:
+                new_set = set(new_order)
+                for old_id in self._accounts_visible_order:
+                    if old_id not in new_set:
+                        refs = self._row_widgets.get(old_id)
+                        if refs is not None:
+                            refs["wrapper"].grid_remove()
+                            refs["grid_row"] = None
+
+                last_idx = len(filtered) - 1
+                for idx, acc in enumerate(filtered):
+                    refs = self._row_widgets[acc.id]
+                    if refs["grid_row"] != idx:
+                        refs["wrapper"].grid(row=idx, column=0, sticky="ew")
+                        refs["grid_row"] = idx
+                    want_sep = idx < last_idx
+                    if refs["sep_visible"] != want_sep:
+                        if want_sep:
+                            refs["sep"].grid(row=1, column=0, sticky="ew", padx=10)
+                        else:
+                            refs["sep"].grid_remove()
+                        refs["sep_visible"] = want_sep
+                self._accounts_visible_order = new_order
+
+            for acc in filtered:
+                self._update_account_row(acc)
+
+        want_all = bool(filtered) and all(a.id in self.selected_ids for a in filtered)
+        if bool(self.select_all_var.get()) != want_all:
+            self.select_all_var.set(want_all)
         self._update_summary()
+        _profile_log("_refresh_accounts", t0)
+
+    def _update_account_row_by_id(self, acc_id: str, update_summary: bool = True) -> None:
+        acc = self._find(acc_id)
+        if acc is None:
+            return
+        if acc_id not in self._row_widgets:
+            self._refresh_accounts()
+            return
+        self._update_account_row(acc)
+        if update_summary:
+            self._update_summary()
+
+    def _row_action(self, acc_id: str, action: str, anchor: tk.Widget | None = None) -> None:
+        acc = self._find(acc_id)
+        if acc is None:
+            return
+        if action == "hop":
+            self._start_launch([acc], "hop")
+        elif action == "rejoin":
+            self._start_launch([acc], "rejoin")
+        elif action == "close":
+            self._close_single_account(acc)
+        elif action == "launch":
+            self._start_launch([acc], "launch")
+        elif action == "edit":
+            self.edit_account(acc)
+        elif action == "more" and anchor is not None:
+            self._show_account_overflow_menu(acc, anchor)
 
     @staticmethod
     def _apply_table_cols(frame: ctk.CTkFrame) -> None:
@@ -2277,12 +3734,8 @@ class App:
         frame.grid_columnconfigure(4, minsize=142, weight=0)
         frame.grid_columnconfigure(5, minsize=156, weight=0)
 
-    def _build_account_row(self, acc: Account, row_idx: int, is_last: bool):
-        status = self.status.get(acc.id, IDLE)
-        is_running = status == RUNNING
-
+    def _build_account_row(self, acc: Account) -> dict:
         wrapper = ctk.CTkFrame(self.accounts_scroll, fg_color="transparent", corner_radius=0)
-        wrapper.grid(row=row_idx, column=0, sticky="ew")
         wrapper.grid_columnconfigure(0, weight=1)
 
         row = ctk.CTkFrame(wrapper, fg_color="transparent", corner_radius=8)
@@ -2308,20 +3761,182 @@ class App:
         # Col 1: Avatar + Label / @username
         ident = ctk.CTkFrame(row, fg_color="transparent")
         ident.grid(row=0, column=1, sticky="ew", padx=4, pady=6)
-        av_img = self._get_avatar_image(acc)
-        ctk.CTkLabel(ident, text="", image=av_img).pack(side="left", padx=(0, 10))
+        av_lbl = ctk.CTkLabel(ident, text="")
+        av_lbl.pack(side="left", padx=(0, 10))
 
         txt = ctk.CTkFrame(ident, fg_color="transparent")
         txt.pack(side="left", fill="x", expand=True)
-        ctk.CTkLabel(
-            txt, text=acc.label, height=18, font=(self.font, 13, "bold"), text_color=theme.TEXT, anchor="w"
-        ).pack(anchor="w")
-        sub = f"@{acc.username}" if acc.username else acc.masked_cookie
-        ctk.CTkLabel(
-            txt, text=sub, height=16, font=(self.font, 12), text_color=theme.TEXT_DIM, anchor="w"
-        ).pack(anchor="w")
+        name_lbl = ctk.CTkLabel(
+            txt, text="", height=18, font=(self.font, 13, "bold"), text_color=theme.TEXT, anchor="w"
+        )
+        name_lbl.pack(anchor="w")
+        sub_lbl = ctk.CTkLabel(
+            txt, text="", height=16, font=(self.font, 12), text_color=theme.TEXT_DIM, anchor="w"
+        )
+        sub_lbl.pack(anchor="w")
 
         # Col 2: Server
+        srv_lbl = ctk.CTkLabel(row, text="—", font=(self.font, 12), text_color=theme.TEXT_DIM, anchor="w")
+        srv_lbl.grid(row=0, column=2, sticky="w", padx=4)
+
+        # Col 3: Session time
+        sess_lbl = ctk.CTkLabel(
+            row, text="—", font=(self.font, 12), text_color=theme.TEXT_DIM, anchor="w"
+        )
+        sess_lbl.grid(row=0, column=3, sticky="w", padx=4)
+
+        # Col 4: Status pill chip
+        chip = ctk.CTkFrame(row, fg_color=theme.CHIP_IDL_BG, corner_radius=999)
+        chip.grid(row=0, column=4, sticky="w", padx=4)
+        chip_lbl = ctk.CTkLabel(
+            chip, text=IDLE, font=(self.font, 12, "bold"), text_color=theme.CHIP_IDL_FG
+        )
+        chip_lbl.pack(padx=10, pady=3)
+
+        # Col 5: Pre-created action button groups (swapped via pack/pack_forget with zero rebuild)
+        acts = ctk.CTkFrame(row, fg_color="transparent")
+        acts.grid(row=0, column=5, sticky="e", padx=(4, 8))
+
+        more_btn = ctk.CTkButton(
+            acts,
+            text="",
+            image=theme.make_icon("more", theme.TEXT_DIM, size=15),
+            width=32,
+            height=30,
+            corner_radius=8,
+            fg_color="transparent",
+            hover_color=theme.HOVER,
+            border_width=1,
+            border_color=theme.BORDER,
+        )
+        more_btn.configure(command=lambda aid=acc.id, b=more_btn: self._row_action(aid, "more", b))
+        more_btn.pack(side="right", padx=(2, 0))
+        _Tooltip(more_btn, "More actions", self.font)
+
+        def _make_icon_btn(parent, icon_name: str, tip: str, cmd, icon_color, hov):
+            b = ctk.CTkButton(
+                parent,
+                text="",
+                image=theme.make_icon(icon_name, icon_color, size=15),
+                width=32,
+                height=30,
+                corner_radius=8,
+                fg_color="transparent",
+                hover_color=hov,
+                border_width=1,
+                border_color=theme.BORDER,
+                command=cmd,
+            )
+            b.pack(side="left", padx=2)
+            _Tooltip(b, tip, self.font)
+            return b
+
+        acts_running = ctk.CTkFrame(acts, fg_color="transparent")
+        btn_hop = _make_icon_btn(
+            acts_running,
+            "hop",
+            "Server hop",
+            lambda aid=acc.id: self._row_action(aid, "hop"),
+            theme.PURPLE_FG,
+            theme.CHIP_PURPLE_BG,
+        )
+        btn_rejoin = _make_icon_btn(
+            acts_running,
+            "rejoin",
+            "Rejoin server",
+            lambda aid=acc.id: self._row_action(aid, "rejoin"),
+            theme.CYAN_FG,
+            theme.CHIP_CYAN_BG,
+        )
+        _make_icon_btn(
+            acts_running,
+            "close",
+            "Close client",
+            lambda aid=acc.id: self._row_action(aid, "close"),
+            theme.CHIP_ERR_FG,
+            theme.CHIP_ERR_BG,
+        )
+
+        acts_idle = ctk.CTkFrame(acts, fg_color="transparent")
+        btn_play = _make_icon_btn(
+            acts_idle,
+            "play",
+            "Launch account",
+            lambda aid=acc.id: self._row_action(aid, "launch"),
+            theme.CHIP_RUN_FG,
+            theme.CHIP_RUN_BG,
+        )
+        btn_edit = _make_icon_btn(
+            acts_idle,
+            "edit",
+            "Edit account",
+            lambda aid=acc.id: self._row_action(aid, "edit"),
+            theme.CHIP_LCH_FG,
+            theme.CHIP_LCH_BG,
+        )
+
+        # Hover highlight on row
+        def _on_enter(_e, r=row):
+            theme.set_cfg(r, fg_color=theme.CARD_2)
+
+        def _on_leave(_e, r=row):
+            theme.set_cfg(r, fg_color="transparent")
+
+        row.bind("<Enter>", _on_enter)
+        row.bind("<Leave>", _on_leave)
+        ident.bind("<Enter>", _on_enter)
+        ident.bind("<Leave>", _on_leave)
+
+        sep = ctk.CTkFrame(wrapper, height=1, fg_color=theme.BORDER)
+
+        refs = {
+            "wrapper": wrapper,
+            "row": row,
+            "sel_var": sel_var,
+            "av_lbl": av_lbl,
+            "name_lbl": name_lbl,
+            "sub_lbl": sub_lbl,
+            "srv_lbl": srv_lbl,
+            "sess_lbl": sess_lbl,
+            "chip": chip,
+            "chip_lbl": chip_lbl,
+            "acts_running": acts_running,
+            "acts_idle": acts_idle,
+            "busy_btns_running": (
+                (btn_hop, "hop", theme.PURPLE_FG),
+                (btn_rejoin, "rejoin", theme.CYAN_FG),
+            ),
+            "busy_btns_idle": (
+                (btn_play, "play", theme.CHIP_RUN_FG),
+                (btn_edit, "edit", theme.CHIP_LCH_FG),
+            ),
+            "sep": sep,
+            "sep_visible": False,
+            "grid_row": None,
+            "is_running": None,
+            "busy": None,
+        }
+        self._row_widgets[acc.id] = refs
+        return refs
+
+    def _update_account_row(self, acc: Account) -> None:
+        refs = self._row_widgets.get(acc.id)
+        if refs is None:
+            return
+
+        status = self.status.get(acc.id, IDLE)
+        is_running = status == RUNNING
+
+        want_sel = acc.id in self.selected_ids
+        if bool(refs["sel_var"].get()) != want_sel:
+            refs["sel_var"].set(want_sel)
+
+        av_img = self._get_avatar_image(acc)
+        theme.set_cfg(refs["av_lbl"], image=av_img)
+        theme.set_cfg(refs["name_lbl"], text=acc.label)
+        sub = f"@{acc.username}" if acc.username else acc.masked_cookie
+        theme.set_cfg(refs["sub_lbl"], text=sub)
+
         jid = self.job_ids.get(acc.id)
         cnt = self.server_counts.get(acc.id)
         if jid:
@@ -2336,127 +3951,37 @@ class App:
             srv_text = "—"
             srv_font = (self.font, 12)
             srv_color = theme.TEXT_DIM
-        ctk.CTkLabel(row, text=srv_text, font=srv_font, text_color=srv_color, anchor="w").grid(
-            row=0, column=2, sticky="w", padx=4
-        )
+        theme.set_cfg(refs["srv_lbl"], text=srv_text, font=srv_font, text_color=srv_color)
 
-        # Col 3: Session time
         started = self.started_at.get(acc.id)
         sess_text = _format_duration(time.time() - started) if (is_running and started) else "—"
-        sess_lbl = ctk.CTkLabel(
-            row, text=sess_text, font=(self.font, 12), text_color=theme.TEXT_DIM, anchor="w"
-        )
-        sess_lbl.grid(row=0, column=3, sticky="w", padx=4)
+        theme.set_cfg(refs["sess_lbl"], text=sess_text)
 
-        # Col 4: Status pill chip
         chip_bg, chip_fg, chip_text = self._status_chip_style(status)
-        chip = ctk.CTkFrame(row, fg_color=chip_bg, corner_radius=999)
-        chip.grid(row=0, column=4, sticky="w", padx=4)
-        ctk.CTkLabel(
-            chip, text=chip_text, font=(self.font, 12, "bold"), text_color=chip_fg
-        ).pack(padx=10, pady=3)
+        theme.set_cfg(refs["chip"], fg_color=chip_bg)
+        theme.set_cfg(refs["chip_lbl"], text=chip_text, text_color=chip_fg)
 
-        # Col 5: Inline action icon buttons with semantic vector icons and hover tooltips
-        acts = ctk.CTkFrame(row, fg_color="transparent")
-        acts.grid(row=0, column=5, sticky="e", padx=(4, 8))
-        busy_state = "disabled" if self.busy else "normal"
+        if refs["is_running"] != is_running:
+            if is_running:
+                refs["acts_idle"].pack_forget()
+                refs["acts_running"].pack(side="left")
+            else:
+                refs["acts_running"].pack_forget()
+                refs["acts_idle"].pack(side="left")
+            refs["is_running"] = is_running
+            refs["busy"] = None  # ensure active button group syncs busy state
 
-        def _icon_btn(icon_name: str, tip: str, cmd, icon_color=theme.TEXT, hov=theme.HOVER, state="normal"):
-            img_color = theme.TEXT_DIM if state == "disabled" else icon_color
-            b = ctk.CTkButton(
-                acts,
-                text="",
-                image=theme.make_icon(icon_name, img_color, size=15),
-                width=32,
-                height=30,
-                corner_radius=8,
-                fg_color="transparent",
-                hover_color=hov,
-                border_width=1,
-                border_color=theme.BORDER,
-                state=state,
-                command=cmd,
-            )
-            b.pack(side="left", padx=2)
-            _Tooltip(b, tip, self.font)
-            return b
-
-        if is_running:
-            _icon_btn(
-                "hop",
-                "Server hop",
-                lambda a=acc: self._start_launch([a], "hop"),
-                icon_color=theme.PURPLE_FG,
-                hov=theme.CHIP_PURPLE_BG,
-                state=busy_state,
-            )
-            _icon_btn(
-                "rejoin",
-                "Rejoin server",
-                lambda a=acc: self._start_launch([a], "rejoin"),
-                icon_color=theme.CYAN_FG,
-                hov=theme.CHIP_CYAN_BG,
-                state=busy_state,
-            )
-            _icon_btn(
-                "close",
-                "Close client",
-                lambda a=acc: self._close_single_account(a),
-                icon_color=theme.CHIP_ERR_FG,
-                hov=theme.CHIP_ERR_BG,
-            )
-        else:
-            _icon_btn(
-                "play",
-                "Launch account",
-                lambda a=acc: self._start_launch([a], "launch"),
-                icon_color=theme.CHIP_RUN_FG,
-                hov=theme.CHIP_RUN_BG,
-                state=busy_state,
-            )
-            _icon_btn(
-                "edit",
-                "Edit account",
-                lambda a=acc: self.edit_account(a),
-                icon_color=theme.CHIP_LCH_FG,
-                hov=theme.CHIP_LCH_BG,
-                state=busy_state,
-            )
-
-        more_btn = ctk.CTkButton(
-            acts,
-            text="",
-            image=theme.make_icon("more", theme.TEXT_DIM, size=15),
-            width=32,
-            height=30,
-            corner_radius=8,
-            fg_color="transparent",
-            hover_color=theme.HOVER,
-            border_width=1,
-            border_color=theme.BORDER,
-        )
-        more_btn.configure(command=lambda a=acc, b=more_btn: self._show_account_overflow_menu(a, b))
-        more_btn.pack(side="left", padx=(2, 0))
-        _Tooltip(more_btn, "More actions", self.font)
-
-        # Hover highlight on row
-        def _on_enter(_e, r=row):
-            r.configure(fg_color=theme.CARD_2)
-
-        def _on_leave(_e, r=row):
-            r.configure(fg_color="transparent")
-
-        row.bind("<Enter>", _on_enter)
-        row.bind("<Leave>", _on_leave)
-        ident.bind("<Enter>", _on_enter)
-        ident.bind("<Leave>", _on_leave)
-
-        if not is_last:
-            ctk.CTkFrame(wrapper, height=1, fg_color=theme.BORDER).grid(
-                row=1, column=0, sticky="ew", padx=10
-            )
-
-        self._row_widgets[acc.id] = {"sess_lbl": sess_lbl}
+        if refs["busy"] != self.busy:
+            busy_state = "disabled" if self.busy else "normal"
+            group = refs["busy_btns_running"] if is_running else refs["busy_btns_idle"]
+            for btn, icon_name, normal_color in group:
+                img_color = theme.TEXT_DIM if self.busy else normal_color
+                theme.set_cfg(
+                    btn,
+                    state=busy_state,
+                    image=theme.make_icon(icon_name, img_color, size=15),
+                )
+            refs["busy"] = self.busy
 
     def _tick_sessions(self):
         if not self.root.winfo_exists():
@@ -2466,7 +3991,7 @@ class App:
             started = self.started_at.get(acc_id)
             if self.status.get(acc_id) == RUNNING and started:
                 try:
-                    refs["sess_lbl"].configure(text=_format_duration(now - started))
+                    theme.set_cfg(refs["sess_lbl"], text=_format_duration(now - started))
                 except Exception:
                     pass
         self.root.after(30_000, self._tick_sessions)
@@ -2533,15 +4058,18 @@ class App:
             return
         period = max(10, int(self.storage.event_period or 300))
         remaining = self._event_remaining()
+        urgent = remaining <= 30
         try:
-            self.event_time_lbl.configure(
+            theme.set_cfg(
+                self.event_time_lbl,
                 text=f"in {_format_countdown(remaining)}",
-                text_color=theme.AMBER if remaining <= 30 else theme.TEXT,
+                text_color=theme.AMBER if urgent else theme.TEXT,
             )
-            self.event_progress.configure(
-                progress_color=theme.AMBER if remaining <= 30 else theme.BLUE
+            theme.set_cfg(
+                self.event_progress,
+                progress_color=theme.AMBER if urgent else theme.BLUE,
             )
-            self.event_progress.set(1.0 - (remaining / period))
+            theme.set_progress(self.event_progress, 1.0 - (remaining / period))
         except Exception:
             pass
         last = self._event_last_remaining
@@ -2560,15 +4088,15 @@ class App:
     def _update_summary(self):
         total = len(self.storage.accounts)
         running = sum(1 for a in self.storage.accounts if self.status.get(a.id) == RUNNING)
-        self.summary_running_lbl.configure(text=f"{running} of {total} clients running")
-        self.summary_progress.set((running / total) if total > 0 else 0.0)
+        theme.set_cfg(self.summary_running_lbl, text=f"{running} of {total} clients running")
+        theme.set_progress(self.summary_progress, (running / total) if total > 0 else 0.0)
         if "accounts" in self._nav_badges:
-            self._nav_badges["accounts"].configure(text=str(total))
+            theme.set_cfg(self._nav_badges["accounts"], text=str(total))
         if "friends" in self._nav_badges:
             ingame = sum(1 for f in self._friends_list if f.get("presence_type") == 2)
-            self._nav_badges["friends"].configure(text=str(ingame))
+            theme.set_cfg(self._nav_badges["friends"], text=str(ingame))
         if "saved" in self._nav_badges:
-            self._nav_badges["saved"].configure(text=str(len(self.storage.saved_servers)))
+            theme.set_cfg(self._nav_badges["saved"], text=str(len(self.storage.saved_servers)))
         self._update_friends_target_hint()
 
     # ---------- join friends view ----------
@@ -2607,23 +4135,18 @@ class App:
         if not hasattr(self, "friends_target_lbl"):
             return
         if not self.storage.accounts:
-            self.friends_target_lbl.configure(text="")
+            theme.set_cfg(self.friends_target_lbl, text="")
             return
         sel = self._selected_accounts()
         if sel:
-            self.friends_target_lbl.configure(
-                text=f"Joining with: {len(sel)} selected account(s)"
-            )
+            hint = f"Joining with: {len(sel)} selected account(s)"
         else:
             running = [a for a in self.storage.accounts if self.status.get(a.id) == RUNNING]
             if running:
-                self.friends_target_lbl.configure(
-                    text=f"Joining with: {len(running)} running account(s)"
-                )
+                hint = f"Joining with: {len(running)} running account(s)"
             else:
-                self.friends_target_lbl.configure(
-                    text=f"Joining with: all {len(self.storage.accounts)} account(s)"
-                )
+                hint = f"Joining with: all {len(self.storage.accounts)} account(s)"
+        theme.set_cfg(self.friends_target_lbl, text=hint)
 
     def _on_friends_account_changed(self, choice: str):
         acc_id = self._friends_acc_map.get(choice)
@@ -2679,52 +4202,204 @@ class App:
             self.post("friends_error", req_id, f"Could not load friends: {e}")
             self.log(f"Join friends error: {e.__class__.__name__}: {e}", acc_id=acc.id)
 
+    def _show_friends_empty(self, text: str, text_color=None, wraplength: int = 0) -> None:
+        for fid in self._friends_visible_order:
+            refs = self._friends_row_widgets.get(fid)
+            if refs is not None:
+                refs["card"].grid_remove()
+                refs["grid_row"] = None
+        self._friends_visible_order = []
+        color = text_color if text_color is not None else theme.TEXT_DIM
+        if self._friends_empty_lbl is None:
+            self._friends_empty_lbl = ctk.CTkLabel(
+                self.friends_scroll,
+                text=text,
+                font=(self.font, 13),
+                text_color=color,
+                wraplength=wraplength,
+            )
+        else:
+            theme.set_cfg(
+                self._friends_empty_lbl,
+                text=text,
+                text_color=color,
+                wraplength=wraplength,
+            )
+        self._friends_empty_lbl.grid(row=0, column=0, pady=36)
+
+    def _build_friend_row(self, friend: dict) -> dict:
+        fid = friend["user_id"]
+        card = ctk.CTkFrame(
+            self.friends_scroll,
+            fg_color=theme.CARD_2,
+            corner_radius=10,
+        )
+
+        av_lbl = ctk.CTkLabel(card, text="")
+        av_lbl.pack(side="left", padx=(12, 10), pady=10)
+
+        info = ctk.CTkFrame(card, fg_color="transparent")
+        info.pack(side="left", fill="x", expand=True, pady=8)
+
+        name_row = ctk.CTkFrame(info, fg_color="transparent")
+        name_row.pack(anchor="w")
+        dname_lbl = ctk.CTkLabel(
+            name_row, text="", font=(self.font, 13, "bold"), text_color=theme.TEXT
+        )
+        dname_lbl.pack(side="left")
+        uname_lbl = ctk.CTkLabel(
+            name_row, text="", font=(self.font, 12), text_color=theme.TEXT_DIM
+        )
+
+        meta_row = ctk.CTkFrame(info, fg_color="transparent")
+        meta_row.pack(anchor="w", pady=(2, 0))
+        chip = ctk.CTkFrame(meta_row, fg_color=theme.CHIP_IDL_BG, corner_radius=999)
+        chip.pack(side="left", padx=(0, 8))
+        chip_lbl = ctk.CTkLabel(
+            chip, text="Offline", font=(self.font, 11, "bold"), text_color=theme.CHIP_IDL_FG
+        )
+        chip_lbl.pack(padx=8, pady=1)
+
+        loc_lbl = ctk.CTkLabel(
+            meta_row, text="", font=(self.font, 12), text_color=theme.TEXT_DIM
+        )
+
+        join_btn = ctk.CTkButton(
+            card,
+            text=" Join",
+            image=theme.make_icon("play", "#FFFFFF", size=13),
+            compound="left",
+            width=88,
+            height=32,
+            corner_radius=8,
+            fg_color=theme.BLUE,
+            hover_color=theme.BLUE_HOVER,
+            text_color="#FFFFFF",
+            font=(self.font, 12, "bold"),
+        )
+
+        refs = {
+            "card": card,
+            "av_lbl": av_lbl,
+            "dname_lbl": dname_lbl,
+            "uname_lbl": uname_lbl,
+            "uname_shown": False,
+            "chip": chip,
+            "chip_lbl": chip_lbl,
+            "loc_lbl": loc_lbl,
+            "loc_shown": False,
+            "join_btn": join_btn,
+            "join_shown": False,
+            "grid_row": None,
+            "friend": friend,
+        }
+        join_btn.configure(command=lambda r=refs: self.join_friend(r["friend"]))
+        self._friends_row_widgets[fid] = refs
+        return refs
+
+    def _update_friend_row(self, friend: dict, busy_state: str) -> None:
+        fid = friend["user_id"]
+        refs = self._friends_row_widgets[fid]
+        refs["friend"] = friend
+
+        ptype = friend.get("presence_type", 0)
+        dname = friend.get("display_name") or friend.get("username") or str(fid)
+        uname = friend.get("username") or ""
+        loc = friend.get("last_location") or "Offline"
+        gid = friend.get("game_id")
+
+        av_img = self._friends_avatar_imgs.get(fid)
+        if av_img is None:
+            av_img = theme.make_avatar_image(
+                self._avatar_bytes.get(fid),
+                dname,
+                theme.avatar_color(uname or str(fid)),
+                size=36,
+            )
+            self._friends_avatar_imgs[fid] = av_img
+        theme.set_cfg(refs["av_lbl"], image=av_img)
+        theme.set_cfg(refs["dname_lbl"], text=dname)
+
+        want_uname = bool(uname and uname.lower() != dname.lower())
+        if want_uname:
+            theme.set_cfg(refs["uname_lbl"], text=f"  @{uname}")
+            if not refs["uname_shown"]:
+                refs["uname_lbl"].pack(side="left")
+                refs["uname_shown"] = True
+        elif refs["uname_shown"]:
+            refs["uname_lbl"].pack_forget()
+            refs["uname_shown"] = False
+
+        if ptype == 2:
+            chip_bg, chip_fg, chip_txt = theme.CHIP_RUN_BG, theme.CHIP_RUN_FG, "● In-Game"
+        elif ptype == 1:
+            chip_bg, chip_fg, chip_txt = theme.CHIP_BLUE_BG, theme.BLUE_FG, "● Online"
+        elif ptype == 3:
+            chip_bg, chip_fg, chip_txt = theme.CHIP_LCH_BG, theme.CHIP_LCH_FG, "● Studio"
+        else:
+            chip_bg, chip_fg, chip_txt = theme.CHIP_IDL_BG, theme.CHIP_IDL_FG, "Offline"
+
+        theme.set_cfg(refs["chip"], fg_color=chip_bg)
+        theme.set_cfg(refs["chip_lbl"], text=chip_txt, text_color=chip_fg)
+
+        if ptype == 2:
+            loc_text = f"{loc}  ·  Server {gid[:8]}…" if gid else loc
+            theme.set_cfg(refs["loc_lbl"], text=loc_text)
+            if not refs["loc_shown"]:
+                refs["loc_lbl"].pack(side="left")
+                refs["loc_shown"] = True
+            theme.set_cfg(refs["join_btn"], state=busy_state)
+            if not refs["join_shown"]:
+                refs["join_btn"].pack(side="right", padx=12, pady=10)
+                refs["join_shown"] = True
+        else:
+            if refs["loc_shown"]:
+                refs["loc_lbl"].pack_forget()
+                refs["loc_shown"] = False
+            if refs["join_shown"]:
+                refs["join_btn"].pack_forget()
+                refs["join_shown"] = False
+
     def _refresh_friends_view(self):
         if not hasattr(self, "friends_scroll"):
             return
-        for child in self.friends_scroll.winfo_children():
-            child.destroy()
+        self._dirty_friends = False
 
         if not self.storage.accounts:
-            ctk.CTkLabel(
-                self.friends_scroll,
-                text="Add an account in the Accounts tab first to see your friends.",
-                font=(self.font, 13),
-                text_color=theme.TEXT_DIM,
-            ).grid(row=0, column=0, pady=36)
+            self._show_friends_empty("Add an account in the Accounts tab first to see your friends.")
             self._update_summary()
             return
 
         if self._friends_loading:
-            ctk.CTkLabel(
-                self.friends_scroll,
-                text="Loading friends list…",
-                font=(self.font, 13),
-                text_color=theme.TEXT_DIM,
-            ).grid(row=0, column=0, pady=36)
+            self._show_friends_empty("Loading friends list…")
             self._update_summary()
             return
 
         if self._friends_error:
-            ctk.CTkLabel(
-                self.friends_scroll,
-                text=self._friends_error,
-                font=(self.font, 13),
-                text_color=theme.CHIP_ERR_FG,
-                wraplength=600,
-            ).grid(row=0, column=0, pady=36)
+            self._show_friends_empty(self._friends_error, text_color=theme.CHIP_ERR_FG, wraplength=600)
             self._update_summary()
             return
 
         if not self._friends_loaded_once:
-            ctk.CTkLabel(
-                self.friends_scroll,
-                text="Click 'Refresh' to load friends currently in-game.",
-                font=(self.font, 13),
-                text_color=theme.TEXT_DIM,
-            ).grid(row=0, column=0, pady=36)
+            self._show_friends_empty("Click 'Refresh' to load friends currently in-game.")
             self._update_summary()
             return
+
+        # Prune rows for users no longer in the friend list
+        valid_fids = {f["user_id"] for f in self._friends_list}
+        removed_fids = [fid for fid in list(self._friends_row_widgets.keys()) if fid not in valid_fids]
+        for fid in removed_fids:
+            refs = self._friends_row_widgets.pop(fid, None)
+            if refs is not None:
+                try:
+                    refs["card"].destroy()
+                except Exception:
+                    pass
+            self._friends_avatar_imgs.pop(fid, None)
+        if removed_fids:
+            self._friends_visible_order = [
+                fid for fid in self._friends_visible_order if fid in valid_fids
+            ]
 
         query = self.friends_search_var.get().strip().lower() if hasattr(self, "friends_search_var") else ""
         ingame_only = self.friends_ingame_only_var.get() if hasattr(self, "friends_ingame_only_var") else True
@@ -2746,104 +4421,36 @@ class App:
                 empty_msg = "No friends are currently in-game. Uncheck 'In-Game only' to see all friends."
             else:
                 empty_msg = "No friends match your filter."
-            ctk.CTkLabel(
-                self.friends_scroll,
-                text=empty_msg,
-                font=(self.font, 13),
-                text_color=theme.TEXT_DIM,
-            ).grid(row=0, column=0, pady=36)
+            self._show_friends_empty(empty_msg)
             self._update_summary()
             return
 
+        if self._friends_empty_lbl is not None:
+            self._friends_empty_lbl.grid_remove()
+
+        new_order = [f["user_id"] for f in filtered]
+        for friend in filtered:
+            if friend["user_id"] not in self._friends_row_widgets:
+                self._build_friend_row(friend)
+
+        if new_order != self._friends_visible_order:
+            new_set = set(new_order)
+            for old_fid in self._friends_visible_order:
+                if old_fid not in new_set:
+                    refs = self._friends_row_widgets.get(old_fid)
+                    if refs is not None:
+                        refs["card"].grid_remove()
+                        refs["grid_row"] = None
+            for idx, fid in enumerate(new_order):
+                refs = self._friends_row_widgets[fid]
+                if refs["grid_row"] != idx:
+                    refs["card"].grid(row=idx, column=0, sticky="ew", padx=6, pady=4)
+                    refs["grid_row"] = idx
+            self._friends_visible_order = new_order
+
         busy_state = "disabled" if self.busy else "normal"
-        for idx, friend in enumerate(filtered):
-            fid = friend["user_id"]
-            ptype = friend.get("presence_type", 0)
-            dname = friend.get("display_name") or friend.get("username") or str(fid)
-            uname = friend.get("username") or ""
-            loc = friend.get("last_location") or "Offline"
-            gid = friend.get("game_id")
-
-            card = ctk.CTkFrame(
-                self.friends_scroll,
-                fg_color=theme.CARD_2,
-                corner_radius=10,
-            )
-            card.grid(row=idx, column=0, sticky="ew", padx=6, pady=4)
-
-            # Avatar
-            av_img = self._friends_avatar_imgs.get(fid)
-            if av_img is None:
-                av_img = theme.make_avatar_image(
-                    self._avatar_bytes.get(fid),
-                    dname,
-                    theme.avatar_color(uname or str(fid)),
-                    size=36,
-                )
-                self._friends_avatar_imgs[fid] = av_img
-            ctk.CTkLabel(card, text="", image=av_img).pack(side="left", padx=(12, 10), pady=10)
-
-            # Name + location
-            info = ctk.CTkFrame(card, fg_color="transparent")
-            info.pack(side="left", fill="x", expand=True, pady=8)
-
-            name_row = ctk.CTkFrame(info, fg_color="transparent")
-            name_row.pack(anchor="w")
-            ctk.CTkLabel(
-                name_row, text=dname, font=(self.font, 13, "bold"), text_color=theme.TEXT
-            ).pack(side="left")
-            if uname and uname.lower() != dname.lower():
-                ctk.CTkLabel(
-                    name_row,
-                    text=f"  @{uname}",
-                    font=(self.font, 12),
-                    text_color=theme.TEXT_DIM,
-                ).pack(side="left")
-
-            meta_row = ctk.CTkFrame(info, fg_color="transparent")
-            meta_row.pack(anchor="w", pady=(2, 0))
-
-            if ptype == 2:
-                chip_bg, chip_fg, chip_txt = theme.CHIP_RUN_BG, theme.CHIP_RUN_FG, "● In-Game"
-            elif ptype == 1:
-                chip_bg, chip_fg, chip_txt = theme.CHIP_BLUE_BG, theme.BLUE_FG, "● Online"
-            elif ptype == 3:
-                chip_bg, chip_fg, chip_txt = theme.CHIP_LCH_BG, theme.CHIP_LCH_FG, "● Studio"
-            else:
-                chip_bg, chip_fg, chip_txt = theme.CHIP_IDL_BG, theme.CHIP_IDL_FG, "Offline"
-
-            chip = ctk.CTkFrame(meta_row, fg_color=chip_bg, corner_radius=999)
-            chip.pack(side="left", padx=(0, 8))
-            ctk.CTkLabel(
-                chip, text=chip_txt, font=(self.font, 11, "bold"), text_color=chip_fg
-            ).pack(padx=8, pady=1)
-
-            if ptype == 2:
-                loc_text = f"{loc}  ·  Server {gid[:8]}…" if gid else loc
-                ctk.CTkLabel(
-                    meta_row,
-                    text=loc_text,
-                    font=(self.font, 12),
-                    text_color=theme.TEXT_DIM,
-                ).pack(side="left")
-
-            # Right action button
-            if ptype == 2:
-                ctk.CTkButton(
-                    card,
-                    text=" Join",
-                    image=theme.make_icon("play", "#FFFFFF", size=13),
-                    compound="left",
-                    width=88,
-                    height=32,
-                    corner_radius=8,
-                    fg_color=theme.BLUE,
-                    hover_color=theme.BLUE_HOVER,
-                    text_color="#FFFFFF",
-                    state=busy_state,
-                    font=(self.font, 12, "bold"),
-                    command=lambda fr=friend: self.join_friend(fr),
-                ).pack(side="right", padx=12, pady=10)
+        for friend in filtered:
+            self._update_friend_row(friend, busy_state)
 
         self._update_summary()
 
@@ -2859,146 +4466,132 @@ class App:
         self._start_launch(self._target_accounts(), action="join_friend", friend=friend)
 
     # ---------- saved servers view ----------
+    @staticmethod
+    def _saved_server_key(srv: SavedServer) -> str:
+        return f"{srv.place_id}:{srv.job_id}"
+
+    def _build_saved_server_row(self, srv: SavedServer) -> dict:
+        key = self._saved_server_key(srv)
+        card = ctk.CTkFrame(
+            self.saved_scroll,
+            fg_color=theme.CARD_2,
+            corner_radius=10,
+        )
+
+        info = ctk.CTkFrame(card, fg_color="transparent")
+        info.pack(side="left", fill="x", expand=True, padx=14, pady=10)
+        name_lbl = ctk.CTkLabel(
+            info, text=srv.name, font=(self.font, 13, "bold"), text_color=theme.TEXT
+        )
+        name_lbl.pack(anchor="w")
+        sub_lbl = ctk.CTkLabel(
+            info,
+            text=f"Place {srv.place_id} · Job {srv.job_id[:12]}…",
+            font=("Consolas", 11),
+            text_color=theme.TEXT_DIM,
+        )
+        sub_lbl.pack(anchor="w", pady=(2, 0))
+
+        btns = ctk.CTkFrame(card, fg_color="transparent")
+        btns.pack(side="right", padx=12, pady=10)
+        join_btn = ctk.CTkButton(
+            btns,
+            text=" Join",
+            image=theme.make_icon("play", "#FFFFFF", size=13),
+            compound="left",
+            width=84,
+            height=32,
+            corner_radius=8,
+            fg_color=theme.BLUE,
+            hover_color=theme.BLUE_HOVER,
+            text_color="#FFFFFF",
+            font=(self.font, 12, "bold"),
+        )
+        join_btn.pack(side="left", padx=(0, 6))
+        del_btn = ctk.CTkButton(
+            btns,
+            text="",
+            image=theme.make_icon("trash", theme.CHIP_ERR_FG, size=14),
+            width=32,
+            height=32,
+            corner_radius=8,
+            fg_color=theme.CARD,
+            hover_color=theme.CHIP_ERR_BG,
+        )
+        del_btn.pack(side="left")
+
+        refs = {
+            "card": card,
+            "name_lbl": name_lbl,
+            "sub_lbl": sub_lbl,
+            "join_btn": join_btn,
+            "del_btn": del_btn,
+            "grid_row": None,
+            "srv": srv,
+        }
+        join_btn.configure(command=lambda r=refs: self.join_saved_server(r["srv"]))
+        del_btn.configure(command=lambda r=refs: self.remove_saved_server(r["srv"]))
+        self._saved_row_widgets[key] = refs
+        return refs
+
     def _refresh_saved_servers_view(self):
-        for child in self.saved_scroll.winfo_children():
-            child.destroy()
+        self._dirty_saved = False
+        valid_keys = {self._saved_server_key(s) for s in self.storage.saved_servers}
+        removed_keys = [k for k in list(self._saved_row_widgets.keys()) if k not in valid_keys]
+        for k in removed_keys:
+            refs = self._saved_row_widgets.pop(k, None)
+            if refs is not None:
+                try:
+                    refs["card"].destroy()
+                except Exception:
+                    pass
+        if removed_keys:
+            self._saved_visible_order = [
+                k for k in self._saved_visible_order if k in valid_keys
+            ]
 
         if not self.storage.saved_servers:
-            ctk.CTkLabel(
-                self.saved_scroll,
-                text="No saved servers yet — click 'Save Server' to bookmark a server.",
-                font=(self.font, 13),
-                text_color=theme.TEXT_DIM,
-            ).grid(row=0, column=0, pady=36)
-        else:
-            busy_state = "disabled" if self.busy else "normal"
-            for idx, srv in enumerate(self.storage.saved_servers):
-                card = ctk.CTkFrame(
+            for k in self._saved_visible_order:
+                refs = self._saved_row_widgets.get(k)
+                if refs is not None:
+                    refs["card"].grid_remove()
+                    refs["grid_row"] = None
+            self._saved_visible_order = []
+            if self._saved_empty_lbl is None:
+                self._saved_empty_lbl = ctk.CTkLabel(
                     self.saved_scroll,
-                    fg_color=theme.CARD_2,
-                    corner_radius=10,
-                )
-                card.grid(row=idx, column=0, sticky="ew", padx=6, pady=4)
-
-                info = ctk.CTkFrame(card, fg_color="transparent")
-                info.pack(side="left", fill="x", expand=True, padx=14, pady=10)
-                ctk.CTkLabel(
-                    info, text=srv.name, font=(self.font, 13, "bold"), text_color=theme.TEXT
-                ).pack(anchor="w")
-                ctk.CTkLabel(
-                    info,
-                    text=f"Place {srv.place_id} · Job {srv.job_id[:12]}…",
-                    font=("Consolas", 11),
+                    text="No saved servers yet — click 'Save Server' to bookmark a server.",
+                    font=(self.font, 13),
                     text_color=theme.TEXT_DIM,
-                ).pack(anchor="w", pady=(2, 0))
+                )
+            self._saved_empty_lbl.grid(row=0, column=0, pady=36)
+        else:
+            if self._saved_empty_lbl is not None:
+                self._saved_empty_lbl.grid_remove()
 
-                btns = ctk.CTkFrame(card, fg_color="transparent")
-                btns.pack(side="right", padx=12, pady=10)
-                ctk.CTkButton(
-                    btns,
-                    text=" Join",
-                    image=theme.make_icon("play", "#FFFFFF", size=13),
-                    compound="left",
-                    width=84,
-                    height=32,
-                    corner_radius=8,
-                    fg_color=theme.BLUE,
-                    hover_color=theme.BLUE_HOVER,
-                    text_color="#FFFFFF",
-                    state=busy_state,
-                    font=(self.font, 12, "bold"),
-                    command=lambda s=srv: self.join_saved_server(s),
-                ).pack(side="left", padx=(0, 6))
-                ctk.CTkButton(
-                    btns,
-                    text="",
-                    image=theme.make_icon("trash", theme.CHIP_ERR_FG, size=14),
-                    width=32,
-                    height=32,
-                    corner_radius=8,
-                    fg_color=theme.CARD,
-                    hover_color=theme.CHIP_ERR_BG,
-                    command=lambda s=srv: self.remove_saved_server(s),
-                ).pack(side="left")
+            new_order = [self._saved_server_key(s) for s in self.storage.saved_servers]
+            for srv in self.storage.saved_servers:
+                k = self._saved_server_key(srv)
+                if k not in self._saved_row_widgets:
+                    self._build_saved_server_row(srv)
+
+            if new_order != self._saved_visible_order:
+                for idx, k in enumerate(new_order):
+                    refs = self._saved_row_widgets[k]
+                    if refs["grid_row"] != idx:
+                        refs["card"].grid(row=idx, column=0, sticky="ew", padx=6, pady=4)
+                        refs["grid_row"] = idx
+                self._saved_visible_order = new_order
+
+            busy_state = "disabled" if self.busy else "normal"
+            for srv in self.storage.saved_servers:
+                refs = self._saved_row_widgets[self._saved_server_key(srv)]
+                refs["srv"] = srv
+                theme.set_cfg(refs["name_lbl"], text=srv.name)
+                theme.set_cfg(refs["sub_lbl"], text=f"Place {srv.place_id} · Job {srv.job_id[:12]}…")
+                theme.set_cfg(refs["join_btn"], state=busy_state)
 
         self._update_summary()
-
-    # ---------- collapsible activity drawer (Idea #8) ----------
-    def _toggle_drawer(self):
-        self._drawer_collapsed = not self._drawer_collapsed
-        if self._drawer_collapsed:
-            self.drawer_divider.pack_forget()
-            self.drawer_body.pack_forget()
-            self.btn_drawer_toggle.configure(
-                text=" expand",
-                image=theme.make_icon("chevron_up", theme.TEXT_DIM, size=13),
-            )
-        else:
-            self.drawer_divider.pack(fill="x")
-            self.drawer_body.pack(fill="x", padx=14, pady=(6, 10))
-            self.btn_drawer_toggle.configure(
-                text=" collapse",
-                image=theme.make_icon("chevron_down", theme.TEXT_DIM, size=13),
-            )
-            self._refresh_drawer()
-
-    def _set_drawer_filter(self, flt: str):
-        self._drawer_filter = flt
-        if flt == "all":
-            self.btn_filter_all.configure(fg_color=theme.CARD_2, text_color=theme.TEXT, font=(self.font, 12, "bold"))
-            self.btn_filter_err.configure(fg_color="transparent", text_color=theme.TEXT_DIM, font=(self.font, 12))
-        else:
-            self.btn_filter_err.configure(fg_color=theme.CARD_2, text_color=theme.TEXT, font=(self.font, 12, "bold"))
-            self.btn_filter_all.configure(fg_color="transparent", text_color=theme.TEXT_DIM, font=(self.font, 12))
-        self._refresh_drawer()
-
-    def _refresh_drawer(self):
-        if self._drawer_collapsed:
-            return
-        for child in self.drawer_body.winfo_children():
-            child.destroy()
-
-        items = [x for x in self._logs if self._drawer_filter == "all" or x[2] == "err"]
-        recent = items[-3:]
-        if not recent:
-            ctk.CTkLabel(
-                self.drawer_body,
-                text="No errors recorded." if self._drawer_filter == "err" else "No activity yet.",
-                font=(self.font, 12),
-                text_color=theme.TEXT_DIM,
-            ).pack(anchor="w", pady=2)
-            return
-
-        dot_colors = {"ok": theme.GREEN, "warn": theme.AMBER, "err": theme.RED, "info": theme.TEXT_DIM}
-        for ts, msg, lvl, acc_id in recent:
-            line = ctk.CTkFrame(self.drawer_body, fg_color="transparent")
-            line.pack(fill="x", pady=1)
-            ctk.CTkLabel(
-                line, text=ts, font=("Consolas", 11), text_color=theme.TIME_TEXT
-            ).pack(side="left", padx=(0, 8))
-            ctk.CTkLabel(
-                line, text="●", font=(self.font, 11), text_color=dot_colors.get(lvl, theme.TEXT_DIM)
-            ).pack(side="left", padx=(0, 8))
-            ctk.CTkLabel(
-                line, text=msg, font=("Consolas", 11), text_color=theme.TEXT, anchor="w"
-            ).pack(side="left", fill="x", expand=True)
-
-            # Actionable link on cookie errors
-            if lvl == "err" and acc_id and ("401" in msg or "cookie" in msg.lower()):
-                acc = self._find(acc_id)
-                if acc:
-                    ctk.CTkButton(
-                        line,
-                        text="Edit cookie",
-                        width=80,
-                        height=22,
-                        corner_radius=6,
-                        fg_color="transparent",
-                        hover_color=theme.CARD_2,
-                        text_color=theme.BLUE,
-                        font=(self.font, 12, "bold"),
-                        command=lambda a=acc: self.edit_account(a),
-                    ).pack(side="right", padx=(8, 0))
 
     # ---------- thread-safe messaging ----------
     def post(self, kind: str, *args):
@@ -3008,19 +4601,123 @@ class App:
         self.post("log", msg, acc_id)
 
     def _drain_queue(self):
+        t0 = time.perf_counter() if _PROFILE_ENABLED else 0.0
+        processed = 0
+        self._in_drain = True
         try:
-            while True:
+            while processed < _MAX_MSGS_PER_TICK:
                 try:
                     kind, *args = self.q.get_nowait()
                 except queue.Empty:
                     break
+                processed += 1
                 try:
                     self._handle_msg(kind, args)
                 except Exception as e:
                     self._append_log(f"Internal error handling '{kind}': {e.__class__.__name__}: {e}")
+            self._flush_dirty()
         finally:
+            self._in_drain = False
+            _profile_log(f"_drain_queue({processed})", t0)
             if self.root.winfo_exists():
-                self.root.after(100, self._drain_queue)
+                if processed >= _MAX_MSGS_PER_TICK:
+                    delay = 16
+                elif processed > 0:
+                    delay = 25
+                else:
+                    delay = 100
+                self.root.after(delay, self._drain_queue)
+
+    def _flush_dirty(self):
+        if self._pending_logs:
+            self._flush_logs()
+
+        if self._pending_farm_status is not None:
+            st = self._pending_farm_status
+            self._pending_farm_status = None
+            self._views["farm"].on_status(st)
+            self.set_farm_running(st.running)
+
+        if self._dirty_full_accounts:
+            self._dirty_full_accounts = False
+            self._dirty_accounts.clear()
+            self._dirty_summary = False
+            self._refresh_accounts()
+        elif self._dirty_accounts:
+            ids = list(self._dirty_accounts)
+            self._dirty_accounts.clear()
+            for aid in ids:
+                self._update_account_row_by_id(aid, update_summary=False)
+            self._dirty_summary = True
+
+        if self._dirty_friends:
+            if self._active_nav == "friends":
+                self._dirty_friends = False
+                self._dirty_friends_avatars.clear()
+                self._refresh_friends_view()
+                self._dirty_summary = False
+            else:
+                self._dirty_summary = True
+        elif self._dirty_friends_avatars:
+            uids = list(self._dirty_friends_avatars)
+            self._dirty_friends_avatars.clear()
+            self._update_friends_avatars(uids)
+
+        if self._dirty_saved:
+            if self._active_nav == "saved":
+                self._dirty_saved = False
+                self._refresh_saved_servers_view()
+                self._dirty_summary = False
+            else:
+                self._dirty_summary = True
+
+        if self._dirty_games:
+            if self._active_nav == "settings":
+                self._dirty_games = False
+                self._refresh_games_settings()
+
+        if self._dirty_summary:
+            self._dirty_summary = False
+            self._update_summary()
+
+    def _invalidate_account_avatar_cache(self, acc_id: str | None = None, user_id: int | None = None) -> list[str]:
+        """Invalidate only avatar CTkImage cache entries for matching account(s), returning affected acc_ids."""
+        affected: list[str] = []
+        if acc_id is not None:
+            affected.append(acc_id)
+        if user_id is not None:
+            for a in self.storage.accounts:
+                if a.user_id == user_id and a.id not in affected:
+                    affected.append(a.id)
+        if affected:
+            prefixes = tuple(f"{aid}:" for aid in affected)
+            for k in [k for k in self._avatar_imgs if k.startswith(prefixes)]:
+                self._avatar_imgs.pop(k, None)
+        return affected
+
+    def _update_friends_avatars(self, user_ids: list[int]) -> None:
+        """Rebuild and apply avatar CTkImages only for affected friend rows."""
+        by_uid = {f["user_id"]: f for f in self._friends_list}
+        for uid in user_ids:
+            self._friends_avatar_imgs.pop(uid, None)
+            refs = self._friends_row_widgets.get(uid)
+            if refs is None:
+                continue
+            friend = by_uid.get(uid)
+            dname = (
+                (friend.get("display_name") or friend.get("username") or str(uid))
+                if friend
+                else str(uid)
+            )
+            uname = (friend.get("username") or "") if friend else ""
+            av_img = theme.make_avatar_image(
+                self._avatar_bytes.get(uid),
+                dname,
+                theme.avatar_color(uname or str(uid)),
+                size=36,
+            )
+            self._friends_avatar_imgs[uid] = av_img
+            theme.set_cfg(refs["av_lbl"], image=av_img)
 
     def _handle_msg(self, kind: str, args: list):
         if kind == "log":
@@ -3034,7 +4731,8 @@ class App:
             if not self._find(acc_id):
                 return
             self.status[acc_id] = st
-            self._refresh_accounts()
+            self._dirty_accounts.add(acc_id)
+            self._dirty_summary = True
         elif kind == "username":
             acc_id, name, user_id = args
             self._set_username(acc_id, name, user_id)
@@ -3042,6 +4740,8 @@ class App:
             acc_id = args[0]
             with self._pids_lock:
                 closed_pid = self.pids.pop(acc_id, None)
+            if closed_pid is not None and self.farm.get_target_pid() == closed_pid:
+                self._pending_farm_retarget_acc_id = acc_id
             self.job_ids.pop(acc_id, None)
             self.server_counts.pop(acc_id, None)
             self.place_ids.pop(acc_id, None)
@@ -3057,6 +4757,7 @@ class App:
             self.started_at[acc_id] = time.time()
             if job_id:
                 self.job_ids[acc_id] = job_id
+                roblox_api.server_pool.mark_visited(place_id, job_id)
             else:
                 self.job_ids.pop(acc_id, None)
             if srv_count:
@@ -3064,9 +4765,15 @@ class App:
             else:
                 self.server_counts.pop(acc_id, None)
             self.status[acc_id] = RUNNING
-            self._refresh_accounts()
+            self._dirty_accounts.add(acc_id)
+            self._dirty_summary = True
+            if self._pending_farm_retarget_acc_id == acc_id:
+                self._pending_farm_retarget_acc_id = None
+                self.farm.set_target_pid(pid)
             if self._active_nav in ("farm", "settings") and "farm" in self._views:
                 self._views["farm"].refresh_targets()
+            if place_id:
+                self.root.after(2000, lambda p=place_id, a=acc_id: self._schedule_hop_prefetch(p, a))
         elif kind == "cleared":
             with self._pids_lock:
                 self.pids.clear()
@@ -3077,7 +4784,8 @@ class App:
             for a in self.storage.accounts:
                 if self.status.get(a.id) in (RUNNING, LAUNCHING):
                     self.status[a.id] = IDLE
-            self._refresh_accounts()
+            self._dirty_full_accounts = True
+            self._dirty_summary = True
             if self.farm.get_target_pid() is not None:
                 self.farm.set_target_pid(None)
             if "farm" in self._views:
@@ -3099,18 +4807,19 @@ class App:
                         self.storage.save()
                     except Exception:
                         pass
-                    self._refresh_games_settings()
+                    self._dirty_games = True
                 if place_id == self._last_preview_place:
                     self._apply_game_info(info)
             elif place_id == self._last_preview_place:
-                self.game_meta_lbl.configure(text="Ready to launch")
+                theme.set_cfg(self.game_meta_lbl, text="Ready to launch")
         elif kind == "avatar":
             user_id, png_bytes = args
             self._avatar_fetching.discard(user_id)
             if png_bytes:
                 self._avatar_bytes[user_id] = png_bytes
-                self._avatar_imgs.clear()
-                self._refresh_accounts()
+                affected = self._invalidate_account_avatar_cache(user_id=user_id)
+                for aid in affected:
+                    self._dirty_accounts.add(aid)
         elif kind == "friends_loaded":
             req_id, acc_id, resolved_uid, friends = args
             if req_id != self._friends_req_id:
@@ -3118,7 +4827,6 @@ class App:
             self._friends_loading = False
             self._friends_error = None
             self._friends_list = friends
-            self._friends_avatar_imgs.clear()
             acc = self._find(acc_id)
             if acc and resolved_uid and acc.user_id != resolved_uid:
                 acc.user_id = resolved_uid
@@ -3127,8 +4835,9 @@ class App:
                 except Exception:
                     pass
             if hasattr(self, "btn_refresh_friends"):
-                self.btn_refresh_friends.configure(state="normal", text=" Refresh")
-            self._refresh_friends_view()
+                theme.set_cfg(self.btn_refresh_friends, state="normal", text=" Refresh")
+            self._dirty_friends = True
+            self._dirty_summary = True
         elif kind == "friends_error":
             req_id, err_msg = args
             if req_id != self._friends_req_id:
@@ -3136,20 +4845,16 @@ class App:
             self._friends_loading = False
             self._friends_error = err_msg
             if hasattr(self, "btn_refresh_friends"):
-                self.btn_refresh_friends.configure(state="normal", text=" Refresh")
+                theme.set_cfg(self.btn_refresh_friends, state="normal", text=" Refresh")
             self.show_toast(err_msg, kind="err")
-            self._refresh_friends_view()
+            self._dirty_friends = True
         elif kind == "friends_avatars":
             avatar_map = args[0]
             if avatar_map:
                 self._avatar_bytes.update(avatar_map)
-                self._friends_avatar_imgs.clear()
-                if self._active_nav == "friends":
-                    self._refresh_friends_view()
+                self._dirty_friends_avatars.update(avatar_map.keys())
         elif kind == "farm_status":
-            st = args[0]
-            self._views["farm"].on_status(st)
-            self.set_farm_running(st.running)
+            self._pending_farm_status = args[0]
         elif kind == "farm_log":
             msg = args[0]
             self._append_log(f"[Farm] {msg}")
@@ -3157,20 +4862,72 @@ class App:
         elif kind == "farm_test":
             found, metrics = args[0], args[1]
             self._views["farm"].on_test_result(found, metrics)
-        elif kind == "farm_hotkey":
-            if not self.farm.available:
-                return
-            action = args[0] if args else ""
-            if action == "toggle":
+        elif kind == "farm_mine_test":
+            found, metrics = args[0], args[1]
+            self._views["farm"].on_mine_test_result(found, metrics)
+        elif kind == "hotkey":
+            action_id = args[0] if args else ""
+            phase = args[1] if len(args) > 1 else "fire"
+            key_lbl = self.storage.hotkeys.display(action_id) if action_id in HOTKEY_ACTION_MAP else ""
+            if action_id == "farm_toggle" and phase == "fire":
+                if not self.farm.available:
+                    return
                 was_running = self.farm.is_running()
                 now_running = self.farm.toggle()
                 if now_running and not was_running:
-                    self.show_toast("Farm started (F6)", kind="ok")
+                    self.show_toast(f"Farm started ({key_lbl})", kind="ok")
                 elif was_running and not now_running:
-                    self.show_toast("Farm stopped (F6)", kind="info")
-            elif action == "estop":
+                    self.show_toast(f"Farm stopped ({key_lbl})", kind="info")
+            elif action_id == "farm_estop" and phase == "fire":
+                if not self.farm.available:
+                    return
                 self.farm.stop(emergency=True)
-                self.show_toast("Emergency stop (F8)", kind="warn")
+                self.show_toast(f"Emergency stop ({key_lbl})", kind="warn")
+            elif action_id == "respawn" and phase == "fire":
+                if "respawn" in self._hotkey_conflicts:
+                    return
+                cfg = self.storage.hotkeys.to_respawn_config()
+                if not cfg.enabled:
+                    return
+                self.respawn_service.trigger(
+                    cfg,
+                    on_done=lambda res: self.post("respawn_done", res),
+                )
+            elif action_id in ("hop_server", "rejoin"):
+                self._hotkey_hop(action_id, phase)
+        elif kind == "respawn_done":
+            res = args[0]
+            if res.triggered:
+                lbl = display_binding(res.key)
+                self.show_toast(f"Respawned ({lbl})", kind="ok")
+                self._append_log(f"[Respawn] Respawned via {lbl} ({res.elapsed_ms:.0f} ms).")
+            elif res.reason.startswith("error:"):
+                self._append_log(f"[Respawn] Error: {res.reason}")
+                self.show_toast(f"Respawn failed: {res.reason}", kind="err")
+        elif kind == "hotkey_conflicts":
+            conflicts_map = dict(args[0]) if args and isinstance(args[0], dict) else {}
+            self._hotkey_conflicts = conflicts_map
+            self._refresh_hotkey_card_ui()
+            self._refresh_dynamic_hotkey_labels()
+            if conflicts_map:
+                first_aid = next(iter(conflicts_map))
+                adef = HOTKEY_ACTION_MAP.get(first_aid)
+                a_lbl = adef.label if adef else first_aid
+                key_txt = display_binding(self.storage.hotkeys.get(first_aid).key)
+                first_src = conflicts_map[first_aid][0].source_label
+                self.show_toast(
+                    f"{a_lbl} hotkey disabled: {key_txt} overlaps with {first_src}",
+                    kind="warn",
+                    duration_ms=5500,
+                )
+                for aid, cs in conflicts_map.items():
+                    lbl = HOTKEY_ACTION_MAP[aid].label if aid in HOTKEY_ACTION_MAP else aid
+                    sources = "; ".join(c.source_label for c in cs)
+                    self._append_log(
+                        f"[Hotkey] Warning: {lbl} disabled due to overlap: {sources}"
+                    )
+            else:
+                self._append_log("[Hotkey] All hotkey conflicts resolved.")
         elif kind == "done":
             self._set_busy(False)
 
@@ -3190,32 +4947,51 @@ class App:
         if len(self._logs) > 2000:
             del self._logs[:500]
 
+        self._pending_logs.append((ts, msg, tag))
+        if not self._in_drain:
+            self._flush_logs()
+
+    def _flush_logs(self):
+        if not self._pending_logs:
+            return
+        batch = self._pending_logs
+        self._pending_logs = []
+        at_bottom = self.full_log_box.yview()[1] >= 0.999
         self.full_log_box.configure(state="normal")
-        self.full_log_box.insert("end", f"[{ts}] ", "time")
-        self.full_log_box.insert("end", f"{msg}\n", tag)
+        for ts, msg, tag in batch:
+            self.full_log_box.insert("end", f"[{ts}] ", "time")
+            self.full_log_box.insert("end", f"{msg}\n", tag)
         if int(self.full_log_box.index("end-1c").split(".")[0]) > 2000:
             self.full_log_box.delete("1.0", "500.0")
-        self.full_log_box.see("end")
+        if at_bottom:
+            self.full_log_box.see("end")
         self.full_log_box.configure(state="disabled")
-
-        self._refresh_drawer()
 
     def _clear_log(self):
         self._logs.clear()
+        self._pending_logs.clear()
         self.full_log_box.configure(state="normal")
         self.full_log_box.delete("1.0", "end")
         self.full_log_box.configure(state="disabled")
-        self._refresh_drawer()
 
     def _set_busy(self, busy: bool):
         self.busy = busy
         state = "disabled" if busy else "normal"
-        self.btn_launch_all.configure(state=state)
-        self.btn_hop.configure(state=state)
-        self.btn_rejoin.configure(state=state)
-        self._refresh_accounts()
-        self._refresh_friends_view()
-        self._refresh_saved_servers_view()
+        theme.set_cfg(self.btn_launch_all, state=state)
+        theme.set_cfg(self.btn_hop, state=state)
+        theme.set_cfg(self.btn_rejoin, state=state)
+        # Update visible account rows in-place (no destroy/rebuild)
+        for acc in self._filtered_accounts():
+            if acc.id in self._row_widgets:
+                self._update_account_row(acc)
+        if self._active_nav == "friends":
+            self._refresh_friends_view()
+        else:
+            self._dirty_friends = True
+        if self._active_nav == "saved":
+            self._refresh_saved_servers_view()
+        else:
+            self._dirty_saved = True
 
     def _find(self, acc_id: str) -> Account | None:
         return next((a for a in self.storage.accounts if a.id == acc_id), None)
@@ -3276,8 +5052,11 @@ class App:
             messagebox.showerror("Edit account failed", f"Could not save account:\n{e}", parent=self.root)
             self.log(f"Failed to update account '{old_label}': {e}")
             return
-        self._avatar_imgs.clear()
-        self._refresh_accounts()
+        self._invalidate_account_avatar_cache(acc_id=acc.id)
+        if self._last_accounts_query:
+            self._refresh_accounts()
+        else:
+            self._update_account_row_by_id(acc.id)
         self.log(f"Updated account '{acc.label}'.")
         self.show_toast(f"Updated '{acc.label}'", kind="ok")
         if cookie:
@@ -3352,7 +5131,16 @@ class App:
         if self.status.get(acc_id) in (ERROR, EXPIRED):
             self.status[acc_id] = IDLE
         self.storage.save()
-        self._refresh_accounts()
+        if self._in_drain:
+            if self._last_accounts_query:
+                self._dirty_full_accounts = True
+            else:
+                self._dirty_accounts.add(acc_id)
+        else:
+            if self._last_accounts_query:
+                self._refresh_accounts()
+            else:
+                self._update_account_row_by_id(acc_id)
         self._fetch_missing_avatars()
 
     # ---------- launching / server hop / rejoin ----------
@@ -3419,7 +5207,11 @@ class App:
             saved = SavedServer(name=name, place_id=pid_val, job_id=jid_val)
             self.storage.saved_servers.insert(0, saved)
         self.storage.save()
-        self._refresh_saved_servers_view()
+        if self._active_nav == "saved":
+            self._refresh_saved_servers_view()
+        else:
+            self._dirty_saved = True
+            self._update_summary()
         self.log(f"Saved server '{saved.name}' (Place {saved.place_id}, {saved.job_id[:8]}…).")
         self.show_toast(f"Saved server '{saved.name}'", kind="ok")
 
@@ -3441,6 +5233,41 @@ class App:
         self.place_var.set(saved.place_id)
         self._switch_nav("accounts")
         self._start_launch(self._target_accounts(), action="join_saved", saved_server=saved)
+
+    def _on_server_mode_changed(self, _choice: str) -> None:
+        """Warm standby server pool when the user switches Server Mode while clients are running."""
+        running_id = next((a.id for a in self.storage.accounts if self.status.get(a.id) == RUNNING), None)
+        place_id = launcher.parse_place_id(self.place_var.get())
+        if running_id and place_id:
+            self._schedule_hop_prefetch(place_id, running_id)
+
+    def _schedule_hop_prefetch(self, place_id: str, acc_id: str | None = None) -> None:
+        """Pre-warm TLS/CSRF and pre-verify 1 standby server in the background for instant hops."""
+        if not place_id or self.busy:
+            return
+        acc = self._find(acc_id) if acc_id else None
+        if acc is None:
+            acc = next((a for a in self.storage.accounts if self.status.get(a.id) == RUNNING), None)
+        if acc is None:
+            return
+        cookie = self._safe_cookie(acc)
+        if not cookie:
+            return
+        mode = _SEG_TO_MODE.get(self.server_seg_var.get(), MODE_AUTO)
+        eff_mode = MODE_RANDOM if mode == MODE_AUTO else mode
+        hard_exclude = set(self.job_ids.values())
+
+        def _bg_warm() -> None:
+            try:
+                roblox_api.warm_auth_session(cookie)
+                if eff_mode in (MODE_RANDOM, MODE_LOWEST):
+                    roblox_api.server_pool.prefetch_next_server(
+                        place_id, eff_mode, cookie, hard_exclude=hard_exclude
+                    )
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg_warm, name="HopPrefetch", daemon=True).start()
 
     def _start_launch(
         self,
@@ -3470,6 +5297,9 @@ class App:
             self.storage.add_recent_place(place_id)
         mode = _SEG_TO_MODE.get(self.server_seg_var.get(), MODE_AUTO)
         hard_exclude = set(self.job_ids.values()) if action == "hop" else set()
+        if action == "hop" and place_id:
+            for jid in hard_exclude:
+                roblox_api.server_pool.mark_visited(place_id, jid)
         prev_job_ids = dict(self.job_ids)
         self._cancel.clear()
         self._set_busy(True)
@@ -3523,7 +5353,7 @@ class App:
             shared_job_id: str | None = None
             shared_follow_uid: int | None = None
             shared_srv_count: str | None = None
-            batch_servers: list[dict] | None = None
+            prep_lock = threading.Lock()
 
             if action == "join_friend" and friend:
                 f_pid = friend.get("place_id")
@@ -3562,12 +5392,13 @@ class App:
                 shared_job_id = saved_server.job_id
             elif action != "rejoin" and effective_mode == MODE_SAME:
                 cookie = self._safe_cookie(accs[0])
-                srv = roblox_api.pick_server(
+                srv = roblox_api.server_pool.pick_fast_server(
                     place_id,
                     mode=MODE_RANDOM,
+                    cookie=cookie,
                     hard_exclude=hard_excl | bad_ids,
                     min_free_slots=len(accs),
-                    cookie=cookie,
+                    use_standby=False,
                     bad_ids=bad_ids,
                 )
                 if srv:
@@ -3576,31 +5407,13 @@ class App:
                     self.log(f"Picked shared server {shared_job_id[:8]}… ({shared_srv_count} players).")
                 else:
                     self.log("No public server found with enough free slots; falling back to default join.")
-            elif action != "rejoin" and effective_mode in (MODE_RANDOM, MODE_LOWEST):
-                sort_order = "Asc" if effective_mode == MODE_LOWEST else "Desc"
-                batch_servers = roblox_api.get_public_servers(
-                    place_id, sort_order=sort_order, cookie=self._safe_cookie(accs[0])
-                )
 
-            for i, acc in enumerate(accs):
-                if self._cancel.is_set():
-                    self.log("Launch queue cancelled.")
-                    break
-                if i > 0:
-                    self.log(f"Waiting {LAUNCH_DELAY}s before next account...")
-                    if self._cancel.wait(LAUNCH_DELAY):
-                        self.log("Launch queue cancelled.")
-                        break
-
-                target_job_id: str | None = None
-                target_follow_uid: int | None = None
-                srv_count: str | None = None
+            def _resolve_target(acc: Account) -> tuple[str | None, int | None, str | None]:
                 if action == "join_friend":
-                    target_job_id = shared_job_id
-                    target_follow_uid = shared_follow_uid
-                elif action == "join_saved":
-                    target_job_id = shared_job_id
-                elif action == "rejoin":
+                    return shared_job_id, shared_follow_uid, None
+                if action == "join_saved":
+                    return shared_job_id, None, None
+                if action == "rejoin":
                     prev_jid = prev_jobs.get(acc.id)
                     if prev_jid:
                         joinable = roblox_api.is_server_joinable(place_id, prev_jid, self._safe_cookie(acc))
@@ -3610,48 +5423,127 @@ class App:
                                 acc_id=acc.id,
                             )
                         else:
-                            target_job_id = prev_jid
-                elif effective_mode == MODE_SAME:
-                    target_job_id = shared_job_id
-                    srv_count = shared_srv_count
-                elif effective_mode in (MODE_RANDOM, MODE_LOWEST):
-                    srv = roblox_api.pick_server(
+                            return prev_jid, None, None
+                    return None, None, None
+                if effective_mode == MODE_SAME:
+                    return shared_job_id, None, shared_srv_count
+                if effective_mode in (MODE_RANDOM, MODE_LOWEST):
+                    with prep_lock:
+                        cur_soft = set(soft_excl)
+                        cur_hard = hard_excl | bad_ids
+                    srv = roblox_api.server_pool.pick_fast_server(
                         place_id,
                         mode=effective_mode,
-                        exclude_ids=soft_excl,
-                        hard_exclude=hard_excl | bad_ids,
-                        min_free_slots=1,
                         cookie=self._safe_cookie(acc),
-                        servers=batch_servers,
+                        hard_exclude=cur_hard,
+                        soft_exclude=cur_soft,
+                        min_free_slots=1,
+                        use_standby=True,
                         bad_ids=bad_ids,
                     )
                     if srv:
-                        target_job_id = srv["id"]
-                        soft_excl.add(target_job_id)
-                        srv_count = f"{srv.get('playing', 0)} / {srv.get('maxPlayers', '?')}"
+                        jid = srv["id"]
+                        with prep_lock:
+                            soft_excl.add(jid)
+                        sc = f"{srv.get('playing', 0)} / {srv.get('maxPlayers', '?')}"
                         self.log(
-                            f"'{acc.label}': picked server {target_job_id[:8]}… ({srv_count} players).",
+                            f"'{acc.label}': picked server {jid[:8]}… ({sc} players).",
                             acc_id=acc.id,
                         )
-                    else:
-                        msg = (
-                            f"'{acc.label}': no other server available, using default join."
-                            if action == "hop"
-                            else f"'{acc.label}': no matching server found, using default join."
-                        )
-                        self.log(msg, acc_id=acc.id)
+                        return jid, None, sc
+                    msg = (
+                        f"'{acc.label}': no other server available, using default join."
+                        if action == "hop"
+                        else f"'{acc.label}': no matching server found, using default join."
+                    )
+                    self.log(msg, acc_id=acc.id)
+                return None, None, None
 
-                if self._cancel.is_set():
-                    self.log("Launch queue cancelled.")
-                    break
-                self._launch_one(
-                    acc,
-                    place_id,
-                    job_id=target_job_id,
-                    follow_user_id=target_follow_uid,
-                    srv_count=srv_count,
-                    friend_name=friend_name if action == "join_friend" else None,
+            def _prepare_account(acc: Account) -> tuple[str | None, str | None, int | None, str | None, float, Exception | None]:
+                """Fetch auth ticket and pick target server in parallel."""
+                t0 = time.monotonic()
+                ticket: str | None = None
+                ticket_err: Exception | None = None
+                target_job_id: str | None = None
+                target_follow_uid: int | None = None
+                srv_count: str | None = None
+                needs_server_lookup = (
+                    (action == "rejoin" and bool(prev_jobs.get(acc.id)))
+                    or (action not in ("join_friend", "join_saved", "rejoin") and effective_mode in (MODE_RANDOM, MODE_LOWEST))
                 )
+
+                def _fetch_ticket() -> str:
+                    return roblox_api.get_auth_ticket(acc.cookie)
+
+                if needs_server_lookup:
+                    with ThreadPoolExecutor(max_workers=2) as ex:
+                        fut_ticket = ex.submit(_fetch_ticket)
+                        fut_target = ex.submit(_resolve_target, acc)
+                        try:
+                            target_job_id, target_follow_uid, srv_count = fut_target.result()
+                        except Exception as exc:
+                            # Cancel ticket error handling so outer worker reports server lookup error
+                            fut_ticket.cancel()
+                            raise exc
+                        try:
+                            ticket = fut_ticket.result()
+                        except Exception as exc:
+                            ticket_err = exc
+                else:
+                    target_job_id, target_follow_uid, srv_count = _resolve_target(acc)
+                    try:
+                        ticket = _fetch_ticket()
+                    except Exception as exc:
+                        ticket_err = exc
+
+                prep_ms = max(0.0, (time.monotonic() - t0) * 1000.0)
+                return ticket, target_job_id, target_follow_uid, srv_count, prep_ms, ticket_err
+
+            last_launch_started_at: float | None = None
+            prefetch_exec = ThreadPoolExecutor(max_workers=1) if len(accs) > 1 else None
+            next_prep_fut = None
+            try:
+                for i, acc in enumerate(accs):
+                    if self._cancel.is_set():
+                        self.log("Launch queue cancelled.")
+                        break
+
+                    if i > 0 and last_launch_started_at is not None:
+                        elapsed = time.monotonic() - last_launch_started_at
+                        remaining = max(1.5, LAUNCH_DELAY - elapsed)
+                        # Prefetch account i's ticket & server concurrently during the spacing delay
+                        if prefetch_exec is not None and next_prep_fut is None:
+                            next_prep_fut = prefetch_exec.submit(_prepare_account, acc)
+                        self.log(f"Waiting {remaining:.1f}s before next account...")
+                        if self._cancel.wait(remaining):
+                            self.log("Launch queue cancelled.")
+                            break
+
+                    if next_prep_fut is not None:
+                        ticket, target_job_id, target_follow_uid, srv_count, prep_ms, ticket_err = next_prep_fut.result()
+                        next_prep_fut = None
+                    else:
+                        ticket, target_job_id, target_follow_uid, srv_count, prep_ms, ticket_err = _prepare_account(acc)
+
+                    if self._cancel.is_set():
+                        self.log("Launch queue cancelled.")
+                        break
+
+                    last_launch_started_at = time.monotonic()
+                    self._launch_one(
+                        acc,
+                        place_id,
+                        job_id=target_job_id,
+                        follow_user_id=target_follow_uid,
+                        srv_count=srv_count,
+                        friend_name=friend_name if action == "join_friend" else None,
+                        pre_fetched_ticket=ticket,
+                        ticket_error=ticket_err,
+                        prep_ms=prep_ms,
+                    )
+            finally:
+                if prefetch_exec is not None:
+                    prefetch_exec.shutdown(wait=False, cancel_futures=True)
         except roblox_api.RobloxApiError as e:
             self.log(f"Server lookup error: {e}")
             self.post("toast", str(e), "err")
@@ -3676,6 +5568,9 @@ class App:
         follow_user_id: int | None = None,
         srv_count: str | None = None,
         friend_name: str | None = None,
+        pre_fetched_ticket: str | None = None,
+        ticket_error: Exception | None = None,
+        prep_ms: float | None = None,
     ):
         if self._cancel.is_set():
             return
@@ -3683,8 +5578,14 @@ class App:
         try:
             with self._pids_lock:
                 old_pid = self.pids.get(acc.id)
-            self.log(f"'{acc.label}': requesting auth ticket...", acc_id=acc.id)
-            ticket = roblox_api.get_auth_ticket(acc.cookie)
+
+            if ticket_error is not None:
+                raise ticket_error
+            if pre_fetched_ticket:
+                ticket = pre_fetched_ticket
+            else:
+                self.log(f"'{acc.label}': requesting auth ticket...", acc_id=acc.id)
+                ticket = roblox_api.get_auth_ticket(acc.cookie)
 
             if self._cancel.is_set():
                 self.post("status", acc.id, IDLE)
@@ -3693,11 +5594,7 @@ class App:
             if old_pid is not None:
                 self.log(f"'{acc.label}': closing existing client (PID {old_pid})...", acc_id=acc.id)
                 self.post("closing", acc.id)
-                if launcher.close_client(old_pid):
-                    if self._cancel.wait(0.5):
-                        self.post("status", acc.id, IDLE)
-                        return
-                else:
+                if not launcher.close_client(old_pid):
                     self.log(f"'{acc.label}': previous PID {old_pid} had already exited.", acc_id=acc.id)
 
             if self._cancel.is_set():
@@ -3705,9 +5602,9 @@ class App:
                 return
 
             before = launcher.get_player_pids()
-            launcher.launch(ticket, place_id, job_id=job_id, follow_user_id=follow_user_id)
+            hinted_pid = launcher.launch(ticket, place_id, job_id=job_id, follow_user_id=follow_user_id)
             self.log(f"'{acc.label}': new client starting...", acc_id=acc.id)
-            pid = launcher.wait_for_new_pid(before)
+            pid = launcher.wait_for_new_pid(before, hinted_pid=hinted_pid)
             if self._cancel.is_set():
                 self.post("status", acc.id, IDLE)
                 return
@@ -3720,6 +5617,7 @@ class App:
                 )
                 return
             self.post("started", acc.id, pid, job_id, place_id, srv_count)
+            prep_tag = f", prep {prep_ms:.0f} ms" if prep_ms is not None else ""
             if friend_name:
                 srv_info = f", joined {friend_name}"
                 toast_msg = f"{acc.label} joined {friend_name}"
@@ -3729,7 +5627,7 @@ class App:
             else:
                 srv_info = ""
                 toast_msg = f"{acc.label} is running"
-            self.log(f"'{acc.label}': running (PID {pid}{srv_info}).", acc_id=acc.id)
+            self.log(f"'{acc.label}': running (PID {pid}{srv_info}{prep_tag}).", acc_id=acc.id)
             self.post("toast", toast_msg, "ok")
         except roblox_api.InvalidCookieError as e:
             self.post("status", acc.id, EXPIRED)
@@ -3804,7 +5702,7 @@ class App:
             self._views["farm"].refresh_targets()
 
     def _update_alive(self, alive: set[int]):
-        changed = False
+        changed_ids: list[str] = []
         exited_pids: list[int] = []
         with self._pids_lock:
             items = list(self.pids.items())
@@ -3822,11 +5720,17 @@ class App:
                 self.started_at.pop(acc_id, None)
                 if self.status.get(acc_id) == RUNNING:
                     self.status[acc_id] = IDLE
-                    changed = True
+                    changed_ids.append(acc_id)
                 acc = self._find(acc_id)
                 self._append_log(f"'{acc.label if acc else acc_id}': client exited.", acc_id=acc_id)
-        if changed:
-            self._refresh_accounts()
+        if changed_ids:
+            if self._in_drain:
+                self._dirty_accounts.update(changed_ids)
+                self._dirty_summary = True
+            else:
+                for aid in changed_ids:
+                    self._update_account_row_by_id(aid, update_summary=False)
+                self._update_summary()
         if exited_pids:
             target_closed = False
             target_pid = self.farm.get_target_pid()

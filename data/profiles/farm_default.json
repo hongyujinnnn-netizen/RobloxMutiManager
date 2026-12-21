@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "profile_name": "farm_default",
   "active_task": "switch_hit",
   "settings": {
@@ -39,27 +39,37 @@
     "hotbar_y": 848,
     "move_mode": "auto_monster",
     "move_step_ms": 250,
-    "move_pause_ms": 1000,
+    "move_pause_ms": 500,
     "smart_camera": true,
     "wall_stuck_timeout_sec": 5.0,
     "wall_escape_hold_ms": 1000,
     "avoid_landmarks": true,
-    "landmark_safe_distance": 40,
+    "landmark_safe_distance": 50,
     "engage_radius": 0.25,
-    "engage_max_sec": 15.0,
-    "loot_pause_ms": 400,
-    "aim_cursor_at_target": false,
-    "hunt_mode": "legacy"
+    "engage_max_sec": 10.0,
+    "loot_pause_ms": 200,
+    "aim_cursor_at_target": true,
+    "hunt_mode": "engage"
   },
   "fishing": {
     "hold_seconds": 1.1,
-    "wait_timeout_seconds": 20.0,
-    "click_count": 12,
-    "click_interval_ms": 50,
+    "wait_timeout_seconds": 15.0,
+    "click_count": 15,
+    "click_interval_ms": 30,
     "keep_clicking_while_visible": true,
     "cooldown_seconds": 4.0,
     "cast_x": 911,
     "cast_y": 295
+  },
+  "auto_mine": {
+    "mine_wait_sec": 2.0,
+    "early_leave_on_break": true,
+    "smart_camera": true,
+    "move_step_ms": 320,
+    "move_pause_ms": 250,
+    "mine_radius": 0.09,
+    "wall_stuck_timeout_sec": 4.0,
+    "wall_escape_hold_ms": 900
   },
   "screen_rule": {
     "id": "3b052de27b",

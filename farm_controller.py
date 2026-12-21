@@ -12,8 +12,18 @@ from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
     from core.engine import EngineStatus, FarmEngine
-    from core.hotkeys import GlobalHotkeyManager
-    from core.models import AppSettings, FarmRule, FishingConfig, SwitchHitConfig, TaskMode
+    from core.hotkey_registry import HotkeyConfig
+    from core.hotkeys import ArmedBinding, GlobalHotkeyManager
+    from core.input_controller import RobloxInputController
+    from core.keybinds import KeyConflict
+    from core.models import (
+        AppSettings,
+        AutoMineConfig,
+        FarmRule,
+        FishingConfig,
+        SwitchHitConfig,
+        TaskMode,
+    )
     from core.window_manager import WindowInfo
 
 
@@ -22,7 +32,13 @@ class FarmController:
 
     STATUS_THROTTLE_SEC: float = 0.125  # max ~8 status updates/sec
 
-    def __init__(self, post: Callable[..., None], *, enable_hotkeys: bool = True) -> None:
+    def __init__(
+        self,
+        post: Callable[..., None],
+        *,
+        enable_hotkeys: bool = True,
+        hotkeys_config: HotkeyConfig | None = None,
+    ) -> None:
         self._post = post
 
         self.available: bool = False
@@ -30,6 +46,7 @@ class FarmController:
         self.active_task: Any = None
         self.switch_hit: Any = None
         self.fishing: Any = None
+        self.auto_mine: Any = None
         self.settings: Any = None
         self.screen_rule: Any = None
         self.started_at: float | None = None
@@ -38,14 +55,28 @@ class FarmController:
         self._target_pid: int | None = None
         self._engine: FarmEngine | None = None
         self._hotkeys: GlobalHotkeyManager | None = None
+        self._initialized: bool = False
 
         # Core module / class handles populated on successful lazy import
         self._core_capture: Any = None
         self._core_storage: Any = None
         self._core_wm: Any = None
         self._ClickFastDetector: Any = None
+        self._OreDetector: Any = None
         self._GlobalHotkeyManager: Any = None
+        self._ArmedBinding: Any = None
         self._TaskMode: Any = None
+        self._find_conflicts: Any = None
+        self._find_all_conflicts: Any = None
+        self._HotkeyConfig: Any = None
+        self._HOTKEY_ACTIONS: tuple[Any, ...] = ()
+        self._HOTKEY_ACTION_MAP: dict[str, Any] = {}
+        self._fallback_controller: RobloxInputController | None = None
+
+        # Centralized hotkey state
+        self._hotkeys_cfg: Any = hotkeys_config
+        self._hotkey_conflicts: dict[str, list[KeyConflict]] = {}
+        self._disabled_for_conflict: set[str] = set()
 
         # Leading + trailing edge throttle state for EngineStatus updates
         self._status_lock = threading.Lock()
@@ -54,15 +85,37 @@ class FarmController:
         self._pending_status: EngineStatus | None = None
         self._status_timer: threading.Timer | None = None
 
+        # Load lightweight hotkey + keybind modules independently so hotkeys
+        # keep working even if optional vision dependencies fail to import.
+        try:
+            from core.hotkey_registry import HOTKEY_ACTION_MAP, HOTKEY_ACTIONS, HotkeyConfig
+            from core.hotkeys import ArmedBinding, GlobalHotkeyManager
+            from core.keybinds import find_all_conflicts, find_conflicts
+
+            self._GlobalHotkeyManager = GlobalHotkeyManager
+            self._ArmedBinding = ArmedBinding
+            self._find_conflicts = find_conflicts
+            self._find_all_conflicts = find_all_conflicts
+            self._HotkeyConfig = HotkeyConfig
+            self._HOTKEY_ACTIONS = HOTKEY_ACTIONS
+            self._HOTKEY_ACTION_MAP = HOTKEY_ACTION_MAP
+            if self._hotkeys_cfg is None:
+                self._hotkeys_cfg = HotkeyConfig.defaults()
+            else:
+                self._hotkeys_cfg = HotkeyConfig.from_dict(self._hotkeys_cfg.to_dict())
+        except Exception:
+            pass
+
         try:
             import core.capture as core_capture
             import core.storage as core_storage
             import core.window_manager as core_wm
             from core.engine import FarmEngine
             from core.fishing import ClickFastDetector
-            from core.hotkeys import GlobalHotkeyManager
+            from core.mining import OreDetector
             from core.models import (
                 AppSettings,
+                AutoMineConfig,
                 FishingConfig,
                 SwitchHitConfig,
                 TaskMode,
@@ -70,13 +123,16 @@ class FarmController:
         except Exception as exc:
             self.available = False
             self.import_error = str(exc)
+            self._initialized = True
+            if enable_hotkeys:
+                self.start_hotkeys()
             return
 
         self._core_capture = core_capture
         self._core_storage = core_storage
         self._core_wm = core_wm
         self._ClickFastDetector = ClickFastDetector
-        self._GlobalHotkeyManager = GlobalHotkeyManager
+        self._OreDetector = OreDetector
         self._TaskMode = TaskMode
 
         self.available = True
@@ -86,6 +142,7 @@ class FarmController:
         self.active_task = TaskMode.SWITCH_HIT
         self.switch_hit = SwitchHitConfig()
         self.fishing = FishingConfig()
+        self.auto_mine = AutoMineConfig()
         self.screen_rule = core_storage.create_default_screen_rule()
         self.screen_rule.enabled = False
         self.settings = AppSettings(last_profile_name=self.profile_name)
@@ -96,6 +153,7 @@ class FarmController:
             on_log=self._on_engine_log,
             on_status=self._on_engine_status,
         )
+        self._initialized = True
 
         if enable_hotkeys:
             self.start_hotkeys()
@@ -203,6 +261,8 @@ class FarmController:
             self.settings,
             fishing=self.fishing,
             active_task=self.active_task,
+            auto_mine=self.auto_mine,
+            estop_key_label=self.get_hotkey_display("farm_estop"),
         )
         if not ok:
             self.started_at = None
@@ -239,7 +299,32 @@ class FarmController:
             self.settings,
             fishing=self.fishing,
             active_task=self.active_task,
+            auto_mine=self.auto_mine,
         )
+        if self._initialized:
+            self._revalidate_hotkeys(emit_change=True)
+
+    def pause_farm_input(self) -> bool:
+        if not self.available or self._engine is None:
+            return False
+        return bool(self._engine.pause_input())
+
+    def resume_farm_input(self) -> None:
+        if not self.available or self._engine is None:
+            return
+        self._engine.resume_input()
+
+    def get_input_controller(self) -> RobloxInputController | None:
+        if self._engine is not None:
+            return self._engine.controller
+        if self._fallback_controller is None:
+            try:
+                from core.input_controller import RobloxInputController
+
+                self._fallback_controller = RobloxInputController()
+            except Exception:
+                return None
+        return self._fallback_controller
 
     def reset_stats(self) -> None:
         if not self.available or self._engine is None:
@@ -305,6 +390,36 @@ class FarmController:
 
         threading.Thread(target=_worker, name="FarmTestClickFast", daemon=True).start()
 
+    def test_ore_detection(self) -> None:
+        if not self.available or self._OreDetector is None:
+            self._post("farm_mine_test", False, "Farm engine unavailable.")
+            return
+
+        scan_target = self.settings.scan_target
+
+        def _worker() -> None:
+            try:
+                scan_rect, target_desc = self._core_capture.resolve_scan_rect(scan_target)
+                if scan_rect is None:
+                    self._post("farm_mine_test", False, str(target_desc))
+                    return
+                bgr = self._core_capture.capture_region_bgr(scan_rect)
+                if bgr is None:
+                    self._post("farm_mine_test", False, "Screen capture failed")
+                    return
+                img = self._core_capture.bgr_to_pil(bgr)
+                ores = self._OreDetector.detect(img)
+                if ores:
+                    nearest = ores[0]
+                    detail = f"{len(ores)} ore(s) found · nearest dist={nearest.dist_norm:.2f}"
+                    self._post("farm_mine_test", True, detail)
+                else:
+                    self._post("farm_mine_test", False, "0 ores visible in current frame")
+            except Exception as exc:
+                self._post("farm_mine_test", False, f"Detection error: {exc}")
+
+        threading.Thread(target=_worker, name="FarmTestOreDetect", daemon=True).start()
+
     # ------------------------------------------------------------------
     # Persistence
     # ------------------------------------------------------------------
@@ -314,15 +429,18 @@ class FarmController:
             return
         self.profile_name = profile
         try:
-            active_task, switch_hit, fishing, screen_rule, settings = (
+            active_task, switch_hit, fishing, screen_rule, settings, auto_mine = (
                 self._core_storage.load_profile(profile)
             )
             screen_rule.enabled = False
             self.active_task = active_task
             self.switch_hit = switch_hit
             self.fishing = fishing
+            self.auto_mine = auto_mine
             self.screen_rule = screen_rule
             self.settings = settings
+            if self._initialized:
+                self._revalidate_hotkeys(emit_change=True)
         except Exception as exc:
             self._post("log", f"[Farm] Could not load profile: {exc}")
 
@@ -339,24 +457,154 @@ class FarmController:
                 self.settings,
                 fishing=self.fishing,
                 active_task=self.active_task,
+                auto_mine=self.auto_mine,
             )
         except Exception as exc:
             self._post("log", f"[Farm] Could not save profile: {exc}")
+
+    # ------------------------------------------------------------------
+    # Centralized hotkey validation & live re-arming
+    # ------------------------------------------------------------------
+
+    def get_hotkey_display(self, action_id: str) -> str:
+        if self._hotkeys_cfg is None:
+            adef = self._HOTKEY_ACTION_MAP.get(action_id)
+            return adef.default_key.upper() if adef and adef.default_key else "—"
+        return self._hotkeys_cfg.display(action_id)
+
+    def check_hotkey_conflict(
+        self,
+        action_id: str,
+        candidate_binding: str,
+        *,
+        all_bindings: dict[str, Any] | None = None,
+    ) -> list[KeyConflict]:
+        if self._find_conflicts is None:
+            return []
+        adef = self._HOTKEY_ACTION_MAP.get(action_id)
+        allow_chord = adef.allow_chord if adef is not None else True
+        can_unbind = adef.can_disable if adef is not None else True
+        labels = {aid: a.label for aid, a in self._HOTKEY_ACTION_MAP.items()}
+        bmap = (
+            all_bindings
+            if all_bindings is not None
+            else (self._hotkeys_cfg.bindings if self._hotkeys_cfg is not None else {})
+        )
+        return list(
+            self._find_conflicts(
+                candidate_binding,
+                action_id=action_id,
+                all_bindings=bmap,
+                action_labels=labels,
+                allow_chord=allow_chord,
+                can_unbind=can_unbind,
+                app_settings=self.settings,
+                switch_hit=self.switch_hit,
+                screen_rule=self.screen_rule,
+            )
+        )
+
+    def get_hotkey_conflicts(self) -> dict[str, list[KeyConflict]]:
+        return {aid: list(cs) for aid, cs in self._hotkey_conflicts.items()}
+
+    def _build_armed_bindings(self) -> dict[str, ArmedBinding]:
+        if self._hotkeys_cfg is None or self._ArmedBinding is None:
+            return {}
+        armed: dict[str, ArmedBinding] = {}
+        for adef in self._HOTKEY_ACTIONS:
+            aid = adef.id
+            if aid in self._hotkey_conflicts or aid in self._disabled_for_conflict:
+                continue
+            b = self._hotkeys_cfg.get(aid)
+            if adef.can_disable and not b.enabled:
+                continue
+            if not b.key:
+                continue
+            ab = self._ArmedBinding.from_binding(
+                aid,
+                b.key,
+                trigger=adef.trigger,
+                double_press=bool(b.double_press and adef.supports_double_press),
+            )
+            if ab is not None:
+                armed[aid] = ab
+        return armed
+
+    def _sync_listener_bindings(self) -> None:
+        if self._hotkeys is not None:
+            self._hotkeys.set_bindings(self._build_armed_bindings())
+
+    def _compute_all_conflicts(self) -> dict[str, list[KeyConflict]]:
+        if self._find_all_conflicts is None or self._hotkeys_cfg is None:
+            return {}
+        return self._find_all_conflicts(
+            self._hotkeys_cfg,
+            app_settings=self.settings,
+            switch_hit=self.switch_hit,
+            screen_rule=self.screen_rule,
+        )
+
+    def _revalidate_hotkeys(self, *, emit_change: bool = True) -> dict[str, list[KeyConflict]]:
+        if self._hotkeys_cfg is None:
+            return {}
+        prev = {aid: list(cs) for aid, cs in self._hotkey_conflicts.items()}
+        conflicts = self._compute_all_conflicts()
+        self._hotkey_conflicts = conflicts
+        self._sync_listener_bindings()
+        if emit_change and conflicts != prev:
+            self._post("hotkey_conflicts", {aid: list(cs) for aid, cs in conflicts.items()})
+        return conflicts
+
+    def update_hotkeys(
+        self,
+        cfg: HotkeyConfig,
+        *,
+        emit_conflicts: bool = True,
+    ) -> dict[str, list[KeyConflict]]:
+        """Update all hotkey bindings, validate conflicts, and re-arm listener live."""
+        if self._HotkeyConfig is not None:
+            self._hotkeys_cfg = self._HotkeyConfig.from_dict(cfg.to_dict())
+        else:
+            self._hotkeys_cfg = cfg
+        self._disabled_for_conflict.clear()
+        conflicts = self._compute_all_conflicts()
+        self._hotkey_conflicts = conflicts
+        self._sync_listener_bindings()
+        if conflicts and emit_conflicts:
+            self._post("hotkey_conflicts", {aid: list(cs) for aid, cs in conflicts.items()})
+        return conflicts
+
+    def disable_hotkey_for_conflict(self, action_id: str) -> None:
+        """Temporarily disarm one action while an invalid candidate binding is displayed."""
+        self._disabled_for_conflict.add(action_id)
+        self._sync_listener_bindings()
+
+    def clear_hotkey_conflict_override(self, action_id: str | None = None) -> None:
+        if action_id is None:
+            self._disabled_for_conflict.clear()
+        else:
+            self._disabled_for_conflict.discard(action_id)
+        self._sync_listener_bindings()
+
+    def set_hotkey_capture_suppressed(self, suppressed: bool) -> None:
+        """Suppress global hotkeys while Settings captures a new key binding."""
+        if self._hotkeys is not None:
+            self._hotkeys.set_capture_suppressed(suppressed)
 
     # ------------------------------------------------------------------
     # Global hotkeys & app shutdown
     # ------------------------------------------------------------------
 
     def start_hotkeys(self) -> None:
-        if not self.available or self._GlobalHotkeyManager is None:
+        if self._GlobalHotkeyManager is None:
             return
         if self._hotkeys is not None:
             return
         try:
+            self._hotkey_conflicts = self._compute_all_conflicts()
             mgr = self._GlobalHotkeyManager(
-                on_toggle_start=lambda: self._post("farm_hotkey", "toggle"),
-                on_quick_snip=lambda: None,
-                on_emergency_stop=lambda: self._post("farm_hotkey", "estop"),
+                on_action=lambda aid, phase="fire": self._post("hotkey", aid, phase),
+                bindings=self._build_armed_bindings(),
             )
             mgr.start()
             self._hotkeys = mgr

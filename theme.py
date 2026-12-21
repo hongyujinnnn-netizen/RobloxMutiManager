@@ -104,7 +104,8 @@ def dark_title_bar(win: tk.Misc, dark: bool = True) -> None:
     """Ask Windows 10/11 to draw this window's title bar in dark or light mode."""
     try:
         import ctypes
-        win.update_idletasks()
+        if not win.winfo_ismapped():
+            win.update_idletasks()
         hwnd = int(win.wm_frame(), 16)
         value = ctypes.c_int(1 if dark else 0)
         for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -487,3 +488,251 @@ def make_icon(
     ctk_img = ctk.CTkImage(light_image=light_img, dark_image=dark_img, size=(size, size))
     _ICON_CACHE[key] = ctk_img
     return ctk_img
+
+
+_CFG_MISSING = object()
+
+
+def set_cfg(widget: tk.Misc, **kwargs) -> bool:
+    """Configure a widget only for keys whose values changed since last call.
+
+    Returns True if configure() was called, False if skipped as a no-op.
+    """
+    cache: dict | None = getattr(widget, "_last_cfg", None)
+    if cache is None:
+        cache = {}
+        setattr(widget, "_last_cfg", cache)
+    diff = {}
+    for k, v in kwargs.items():
+        if cache.get(k, _CFG_MISSING) != v:
+            diff[k] = v
+    if not diff:
+        return False
+    widget.configure(**diff)
+    cache.update(diff)
+    return True
+
+
+def set_progress(bar: ctk.CTkProgressBar, value: float, eps: float = 1e-4) -> bool:
+    """Update a CTkProgressBar only when value changed meaningfully."""
+    val = max(0.0, min(1.0, float(value)))
+    prev = getattr(bar, "_last_progress", None)
+    if prev is not None and abs(val - prev) < eps:
+        return False
+    bar.set(val)
+    setattr(bar, "_last_progress", val)
+    return True
+
+
+def enable_smooth_scroll(
+    scrollable: ctk.CTkScrollableFrame,
+    px_per_detent: int = 64,
+    step_px: int = 1,
+) -> None:
+    """Attach smooth pixel-eased mouse-wheel scrolling to a CTkScrollableFrame.
+
+    Neutralizes CustomTkinter's default coarse wheel handler on this frame so
+    nested child widgets reliably forward wheel events without double-scrolling,
+    does nothing when content already fits, and eases scroll deltas smoothly.
+    """
+    canvas = getattr(scrollable, "_parent_canvas", None)
+    parent_frame = getattr(scrollable, "_parent_frame", None)
+    if canvas is None or parent_frame is None:
+        return
+
+    # Save original ancestry check, then disable CTk's built-in bind_all handler
+    # for this scrollable so our smooth handler is the single source of truth.
+    orig_check = getattr(scrollable, "_check_if_valid_scroll", None)
+    if getattr(scrollable, "_smooth_scroll_installed", False):
+        return
+    setattr(scrollable, "_smooth_scroll_installed", True)
+    if callable(orig_check):
+        scrollable._check_if_valid_scroll = lambda _w: False
+
+    try:
+        canvas.configure(yscrollincrement=max(1, int(step_px)))
+    except Exception:
+        pass
+
+    state = {"hovered": False, "pending": 0.0, "after_id": None}
+
+    def _is_descendant(widget: tk.Misc | None) -> bool:
+        if widget is None:
+            return False
+        if callable(orig_check):
+            try:
+                return bool(orig_check(widget))
+            except Exception:
+                pass
+        w = widget
+        while w is not None:
+            if w in (scrollable, canvas, parent_frame):
+                return True
+            if isinstance(w, (ctk.CTkScrollbar, ctk.CTkSlider, ctk.CTkTextbox)):
+                return False
+            w = getattr(w, "master", None)
+        return False
+
+    def _cancel_anim() -> None:
+        aid = state["after_id"]
+        if aid is not None:
+            state["after_id"] = None
+            try:
+                scrollable.after_cancel(aid)
+            except Exception:
+                pass
+
+    def _animate() -> None:
+        state["after_id"] = None
+        try:
+            if not scrollable.winfo_exists() or not scrollable.winfo_ismapped():
+                state["pending"] = 0.0
+                return
+            if canvas.yview() == (0.0, 1.0):
+                state["pending"] = 0.0
+                return
+        except Exception:
+            state["pending"] = 0.0
+            return
+
+        rem = state["pending"]
+        if abs(rem) < 0.75:
+            state["pending"] = 0.0
+            return
+
+        # Exponential ease-out: move 38% of remaining distance per 16ms frame
+        step = rem * 0.38
+        if abs(step) < 1.0:
+            step = 1.0 if rem > 0 else -1.0
+        move = int(round(step))
+        if move == 0:
+            move = 1 if rem > 0 else -1
+        state["pending"] = rem - move
+
+        try:
+            units = move if step_px <= 1 else int(round(move / step_px))
+            if units != 0:
+                canvas.yview_scroll(units, "units")
+        except Exception:
+            state["pending"] = 0.0
+            return
+
+        if abs(state["pending"]) >= 0.75:
+            try:
+                state["after_id"] = scrollable.after(16, _animate)
+            except Exception:
+                state["after_id"] = None
+        else:
+            state["pending"] = 0.0
+
+    def _on_wheel(event: tk.Event) -> None:
+        try:
+            if not scrollable.winfo_exists() or not scrollable.winfo_ismapped():
+                return
+            if not state["hovered"] and not _is_descendant(event.widget):
+                return
+            if not _is_descendant(event.widget):
+                return
+            if canvas.yview() == (0.0, 1.0):
+                return
+        except Exception:
+            return
+
+        if getattr(event, "num", None) == 4:
+            delta_px = -float(px_per_detent)
+        elif getattr(event, "num", None) == 5:
+            delta_px = float(px_per_detent)
+        else:
+            raw_delta = getattr(event, "delta", 0) or 0
+            if raw_delta == 0:
+                return
+            if sys.platform == "darwin":
+                delta_px = -float(raw_delta) * 12.0
+            else:
+                delta_px = -(float(raw_delta) / 120.0) * float(px_per_detent)
+
+        # Reverse direction immediately if user flips scroll direction
+        if state["pending"] * delta_px < 0:
+            state["pending"] = delta_px
+        else:
+            # Cap accumulated momentum so rapid spinning stays controllable
+            state["pending"] = max(-360.0, min(360.0, state["pending"] + delta_px))
+
+        if state["after_id"] is None:
+            _animate()
+
+    def _on_enter(_e: tk.Event) -> None:
+        state["hovered"] = True
+
+    def _on_leave(_e: tk.Event) -> None:
+        state["hovered"] = False
+
+    def _on_destroy(event: tk.Event) -> None:
+        if event.widget is scrollable:
+            _cancel_anim()
+
+    parent_frame.bind("<Enter>", _on_enter, add="+")
+    parent_frame.bind("<Leave>", _on_leave, add="+")
+    scrollable.bind("<Destroy>", _on_destroy, add="+")
+    if "linux" in sys.platform:
+        scrollable.bind_all("<Button-4>", _on_wheel, add="+")
+        scrollable.bind_all("<Button-5>", _on_wheel, add="+")
+    else:
+        scrollable.bind_all("<MouseWheel>", _on_wheel, add="+")
+
+
+def prewarm_icons() -> int:
+    """Render commonly used vector icons into _ICON_CACHE to prevent first-use hitches."""
+    specs: list[tuple[str, tuple[str, str] | str, int]] = [
+        # Sidebar nav icons (active & inactive)
+        ("nav_accounts", TEXT_DIM, 16),
+        ("nav_accounts", BLUE_FG, 16),
+        ("nav_farm", TEXT_DIM, 16),
+        ("nav_farm", BLUE_FG, 16),
+        ("nav_friends", TEXT_DIM, 16),
+        ("nav_friends", BLUE_FG, 16),
+        ("nav_saved", TEXT_DIM, 16),
+        ("nav_saved", BLUE_FG, 16),
+        ("nav_activity", TEXT_DIM, 16),
+        ("nav_activity", BLUE_FG, 16),
+        ("nav_settings", TEXT_DIM, 16),
+        ("nav_settings", BLUE_FG, 16),
+        # Command bar & toolbars
+        ("chevron_down", TEXT_DIM, 13),
+        ("chevron_down", "#FFFFFF", 13),
+        ("play", "#FFFFFF", 14),
+        ("play", "#FFFFFF", 13),
+        ("plus", "#FFFFFF", 15),
+        ("refresh", "#FFFFFF", 14),
+        ("star", "#FFFFFF", 15),
+        ("star", AMBER, 15),
+        ("shield_check", TEAL_FG, 15),
+        ("clock", BLUE_FG, 14),
+        # Account rows (idle, running, busy-disabled, overflow menu)
+        ("play", CHIP_RUN_FG, 15),
+        ("play", TEXT_DIM, 15),
+        ("edit", CHIP_LCH_FG, 15),
+        ("edit", CHIP_LCH_FG, 14),
+        ("edit", TEXT_DIM, 15),
+        ("hop", PURPLE_FG, 15),
+        ("hop", TEXT_DIM, 15),
+        ("rejoin", CYAN_FG, 15),
+        ("rejoin", TEXT_DIM, 15),
+        ("close", "#FFFFFF", 15),
+        ("close", CHIP_ERR_FG, 15),
+        ("close", TEXT_DIM, 12),
+        ("trash", CHIP_ERR_FG, 14),
+        ("trash", CHIP_ERR_FG, 15),
+        ("more", TEXT_DIM, 15),
+        ("check", BLUE_FG, 15),
+        ("blank", "#000000", 15),
+        # Toasts
+        ("toast_ok", GREEN, 16),
+        ("toast_warn", AMBER, 16),
+        ("toast_err", RED, 16),
+        ("toast_info", BLUE, 16),
+    ]
+    before = len(_ICON_CACHE)
+    for name, color, size in specs:
+        make_icon(name, color, size=size)
+    return len(_ICON_CACHE) - before

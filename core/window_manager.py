@@ -223,9 +223,28 @@ def find_roblox_window() -> WindowInfo | None:
 
 
 def is_roblox_focused() -> bool:
-    """Check whether Roblox Player currently holds keyboard/mouse focus."""
+    """Check whether the targeted Roblox Player currently holds keyboard/mouse focus."""
     info = find_roblox_window()
     return bool(info and info.is_focused and not info.is_minimized)
+
+
+def get_foreground_roblox_pid() -> int | None:
+    """Return the PID of the foreground window if it is a visible Roblox Player, else None."""
+    fg_hwnd = int(user32.GetForegroundWindow() or 0)
+    if not fg_hwnd or not user32.IsWindowVisible(fg_hwnd) or user32.IsIconic(fg_hwnd):
+        return None
+    pid, proc_name = _get_process_name(fg_hwnd)
+    if not pid or pid == os.getpid():
+        return None
+    if proc_name in ROBLOX_PROCESS_NAMES:
+        return int(pid)
+    title = _get_window_title(fg_hwnd).strip().lower()
+    return int(pid) if title == "roblox" else None
+
+
+def is_any_roblox_focused() -> bool:
+    """Check whether any visible Roblox Player window is currently in the foreground."""
+    return get_foreground_roblox_pid() is not None
 
 
 def focus_window(hwnd: int) -> bool:

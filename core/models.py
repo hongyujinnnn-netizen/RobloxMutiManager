@@ -49,11 +49,19 @@ class MoveMode(str, Enum):
 class TaskMode(str, Enum):
     SWITCH_HIT = "switch_hit"
     FISHING = "fishing"
+    AUTO_MINE = "auto_mine"
 
 
 TASK_MODE_LABELS: dict[TaskMode, str] = {
     TaskMode.SWITCH_HIT: "Switch Hit",
     TaskMode.FISHING: "Fishing",
+    TaskMode.AUTO_MINE: "Auto Mine",
+}
+
+AUTO_MINE_WAIT_PRESETS: dict[str, float] = {
+    "2s": 2.0,
+    "2.5s": 2.5,
+    "3s": 3.0,
 }
 
 FISHING_PRESETS: dict[str, dict[str, Any]] = {
@@ -303,6 +311,53 @@ class FishingConfig:
         )
 
 
+@dataclass
+class AutoMineConfig:
+    """Configuration for Auto Mine: move closer to nearest ore, wait while mining, Smart Camera."""
+
+    mine_wait_sec: float = 2.5
+    early_leave_on_break: bool = False
+    smart_camera: bool = True
+    move_step_ms: int = 320
+    move_pause_ms: int = 250
+    mine_radius: float = 0.09
+    wall_stuck_timeout_sec: float = 4.0
+    wall_escape_hold_ms: int = 900
+
+    def wait_preset_name(self) -> str:
+        for name, val in AUTO_MINE_WAIT_PRESETS.items():
+            if abs(float(self.mine_wait_sec) - float(val)) < 0.05:
+                return name
+        return "Custom"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mine_wait_sec": round(max(0.0, min(15.0, float(self.mine_wait_sec))), 1),
+            "early_leave_on_break": bool(self.early_leave_on_break),
+            "smart_camera": bool(self.smart_camera),
+            "move_step_ms": max(120, min(2000, int(self.move_step_ms))),
+            "move_pause_ms": max(0, min(5000, int(self.move_pause_ms))),
+            "mine_radius": round(max(0.05, min(0.25, float(self.mine_radius))), 2),
+            "wall_stuck_timeout_sec": round(max(1.0, min(30.0, float(self.wall_stuck_timeout_sec))), 1),
+            "wall_escape_hold_ms": max(500, min(5000, int(self.wall_escape_hold_ms))),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> AutoMineConfig:
+        if not data:
+            return cls()
+        return cls(
+            mine_wait_sec=round(max(0.0, min(15.0, float(data.get("mine_wait_sec", 2.5)))), 1),
+            early_leave_on_break=bool(data.get("early_leave_on_break", False)),
+            smart_camera=bool(data.get("smart_camera", True)),
+            move_step_ms=max(120, min(2000, int(data.get("move_step_ms", 320)))),
+            move_pause_ms=max(0, min(5000, int(data.get("move_pause_ms", 250)))),
+            mine_radius=round(max(0.05, min(0.25, float(data.get("mine_radius", 0.09)))), 2),
+            wall_stuck_timeout_sec=round(max(1.0, min(30.0, float(data.get("wall_stuck_timeout_sec", 4.0)))), 1),
+            wall_escape_hold_ms=max(500, min(5000, int(data.get("wall_escape_hold_ms", 900)))),
+        )
+
+
 ACTION_LABELS: dict[ActionType, str] = {
     ActionType.LEFT_CLICK: "Left Click Match",
     ActionType.DOUBLE_CLICK: "Double Click Match",
@@ -501,6 +556,51 @@ class AppSettings:
             anti_afk_key=str(data.get("anti_afk_key", "space")),
             stop_after_first_match_per_tick=bool(data.get("stop_after_first_match_per_tick", True)),
             last_profile_name=str(data.get("last_profile_name", "steal_an_egg_default")),
+        )
+
+
+@dataclass
+class RespawnHotkeyConfig:
+    """Global quick-respawn hotkey settings (persisted in accounts.json)."""
+
+    enabled: bool = True
+    key: str = "shift"
+    menu_delay_ms: int = 120
+    confirm_delay_ms: int = 80
+    cooldown_sec: float = 1.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": bool(self.enabled),
+            "key": str(self.key or "shift").strip().lower() or "shift",
+            "menu_delay_ms": max(30, min(1000, int(self.menu_delay_ms))),
+            "confirm_delay_ms": max(30, min(1000, int(self.confirm_delay_ms))),
+            "cooldown_sec": round(max(0.3, min(10.0, float(self.cooldown_sec))), 2),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> RespawnHotkeyConfig:
+        if not isinstance(data, dict):
+            return cls()
+        raw_key = str(data.get("key") or "shift").strip().lower() or "shift"
+        try:
+            menu_ms = int(data.get("menu_delay_ms", 120))
+        except (TypeError, ValueError):
+            menu_ms = 120
+        try:
+            confirm_ms = int(data.get("confirm_delay_ms", 80))
+        except (TypeError, ValueError):
+            confirm_ms = 80
+        try:
+            cooldown = float(data.get("cooldown_sec", 1.0))
+        except (TypeError, ValueError):
+            cooldown = 1.0
+        return cls(
+            enabled=bool(data.get("enabled", True)),
+            key=raw_key,
+            menu_delay_ms=max(30, min(1000, menu_ms)),
+            confirm_delay_ms=max(30, min(1000, confirm_ms)),
+            cooldown_sec=round(max(0.3, min(10.0, cooldown)), 2),
         )
 
 
