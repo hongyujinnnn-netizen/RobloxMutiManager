@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import time
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -652,11 +653,123 @@ def stage_exe_update(
     return script_path
 
 
+_RELAUNCH_STRIP_EXACT: frozenset[str] = frozenset(
+    {
+        "_MEIPASS",
+        "_MEIPASS2",
+        "TCL_LIBRARY",
+        "TK_LIBRARY",
+        "TIX_LIBRARY",
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "RMM_ACTIVE_APP_DIR",
+        "RMM_RUNTIME_VERSION",
+    }
+)
+
+
+def clean_relaunch_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a clean environment stripped of PyInstaller/Tk onefile variables.
+
+    Without stripping `_PYI_*` / `_MEIPASS2`, a PyInstaller --onefile child
+    process tries to reuse the exiting parent's `Temp\\_MEI*` folder, causing
+    'Failed to start embedded python interpreter!' and 'Failed to remove
+    temporary directory'.
+    """
+    src = os.environ if base_env is None else base_env
+    cleaned: dict[str, str] = {}
+    for k, v in src.items():
+        ku = k.upper()
+        if ku.startswith("_PYI_") or ku in _RELAUNCH_STRIP_EXACT:
+            continue
+        cleaned[k] = v
+
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        mei_norm = os.path.normcase(os.path.normpath(str(meipass)))
+        for pk in list(cleaned.keys()):
+            if pk.upper() == "PATH":
+                parts = cleaned[pk].split(os.pathsep)
+                kept = [
+                    p
+                    for p in parts
+                    if not os.path.normcase(os.path.normpath(p)).startswith(mei_norm)
+                ]
+                cleaned[pk] = os.pathsep.join(kept)
+    return cleaned
+
+
 def launch_exe_swapper(script_path: Path) -> None:
     """Spawn the staged .cmd swapper detached and hidden so the current app can exit immediately."""
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    flags = (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        | getattr(subprocess, "DETACHED_PROCESS", 0)
+        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    )
     subprocess.Popen(
         ["cmd.exe", "/c", str(script_path)],
+        env=clean_relaunch_env(),
+        cwd=str(Path(script_path).resolve().parent),
+        creationflags=flags,
+        close_fds=True,
+    )
+
+
+def relaunch_current_app(
+    *,
+    main_script: Path | None = None,
+    current_pid: int | None = None,
+    updates_dir: Path | None = None,
+) -> None:
+    """Safely relaunch the application after exiting (works cleanly in PyInstaller --onefile)."""
+    env = clean_relaunch_env()
+    if getattr(sys, "frozen", False):
+        exe_path = Path(sys.executable).resolve()
+        udir = get_updates_dir() if updates_dir is None else Path(updates_dir)
+        staging = udir / "staging"
+        staging.mkdir(parents=True, exist_ok=True)
+        pid = int(current_pid if current_pid is not None else os.getpid())
+        script_path = staging / f"relaunch_{pid}.cmd"
+        # Wait for the parent onefile process to exit and clean up its _MEI temp dir
+        # before starting the fresh instance with a sanitized environment.
+        script = (
+            "@echo off\r\n"
+            "setlocal\r\n"
+            f'set "PID={pid}"\r\n'
+            f'set "EXE={exe_path}"\r\n'
+            "set /a TRIES=0\r\n"
+            ":waitloop\r\n"
+            'tasklist /FI "PID eq %PID%" 2>NUL | find "%PID%" >NUL\r\n'
+            "if not errorlevel 1 (\r\n"
+            "  set /a TRIES+=1\r\n"
+            "  if %TRIES% LSS 20 (\r\n"
+            "    timeout /t 1 /nobreak >NUL\r\n"
+            "    goto waitloop\r\n"
+            "  )\r\n"
+            ")\r\n"
+            'start "" /D "' + str(exe_path.parent) + '" "%EXE%"\r\n'
+            'del /f /q "%~f0" >NUL 2>&1\r\n'
+        )
+        script_path.write_text(script, encoding="utf-8")
+        flags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+        subprocess.Popen(
+            ["cmd.exe", "/c", str(script_path)],
+            env=env,
+            cwd=str(exe_path.parent),
+            creationflags=flags,
+            close_fds=True,
+        )
+        return
+
+    entry = Path(main_script) if main_script is not None else (Path(__file__).resolve().parent.parent / "main.py")
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0)
+    subprocess.Popen(
+        [sys.executable, str(entry)],
+        env=env,
         creationflags=flags,
         close_fds=True,
     )

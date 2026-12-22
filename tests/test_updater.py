@@ -244,3 +244,57 @@ def test_check_for_updates_avoids_github_api_rate_limit():
         res2 = updater.check_for_updates("1.0.0", "1.0.0")
     assert res2.status == "exe_required"
     assert res2.manifest is not None and res2.manifest.app_version == "1.1.0"
+
+
+def test_clean_relaunch_env_and_frozen_relaunch_helper(tmp_path, monkeypatch):
+    mei_dir = str(tmp_path / "_MEI0000547c2")
+    monkeypatch.setattr(updater.sys, "_MEIPASS", mei_dir, raising=False)
+    dirty_env = {
+        "PATH": f"{mei_dir};{mei_dir}\\sub;C:\\Windows\\System32",
+        "_PYI_APPLICATION_HOME_DIR": mei_dir,
+        "_PYI_PARENT_PROCESS_LEVEL": "1",
+        "_PYI_ARCHIVE_FILE": "C:\\app\\RobloxMultiManager.exe",
+        "_MEIPASS2": mei_dir,
+        "TCL_LIBRARY": f"{mei_dir}\\tcl",
+        "TK_LIBRARY": f"{mei_dir}\\tk",
+        "PYTHONHOME": mei_dir,
+        "PYTHONPATH": mei_dir,
+        "RMM_ACTIVE_APP_DIR": str(tmp_path / "updates" / "v1.1.0"),
+        "USERPROFILE": "C:\\Users\\test",
+    }
+    cleaned = updater.clean_relaunch_env(dirty_env)
+    assert "USERPROFILE" in cleaned
+    for forbidden in (
+        "_PYI_APPLICATION_HOME_DIR",
+        "_PYI_PARENT_PROCESS_LEVEL",
+        "_PYI_ARCHIVE_FILE",
+        "_MEIPASS2",
+        "TCL_LIBRARY",
+        "TK_LIBRARY",
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "RMM_ACTIVE_APP_DIR",
+    ):
+        assert forbidden not in cleaned
+    assert mei_dir.lower() not in cleaned["PATH"].lower()
+    assert "C:\\Windows\\System32" in cleaned["PATH"]
+
+    fake_exe = tmp_path / "RobloxMultiManager.exe"
+    fake_exe.write_bytes(b"MZ")
+    monkeypatch.setattr(updater.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(updater.sys, "executable", str(fake_exe))
+
+    popen_calls = []
+    with patch("core.updater.subprocess.Popen", side_effect=lambda *a, **kw: popen_calls.append((a, kw))):
+        updater.relaunch_current_app(current_pid=98765, updates_dir=tmp_path / "updates")
+
+    assert len(popen_calls) == 1
+    cmd_arg = popen_calls[0][0][0]
+    kwargs = popen_calls[0][1]
+    assert cmd_arg[0].lower() == "cmd.exe"
+    script_path = Path(cmd_arg[2])
+    assert script_path.is_file()
+    body = script_path.read_text(encoding="utf-8")
+    assert "PID=98765" in body
+    assert str(fake_exe) in body
+    assert "_PYI_PARENT_PROCESS_LEVEL" not in kwargs["env"]

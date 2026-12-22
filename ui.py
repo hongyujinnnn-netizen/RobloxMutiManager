@@ -2694,8 +2694,9 @@ class App:
                 if kind == "exe" and swap_script:
                     app_updater.launch_exe_swapper(Path(swap_script))
                 else:
-                    flags = getattr(subprocess, "DETACHED_PROCESS", 0)
-                    subprocess.Popen([sys.executable], creationflags=flags, close_fds=True)
+                    app_updater.relaunch_current_app(
+                        main_script=Path(__file__).resolve().parent / "main.py"
+                    )
             except Exception as exc:
                 self._append_log(f"[Updater] Failed to relaunch: {exc}")
                 return
@@ -3977,13 +3978,9 @@ class App:
         """Cleanly release mutex/farm and relaunch the application (frozen or source mode)."""
         def _relaunch() -> None:
             try:
-                flags = getattr(subprocess, "DETACHED_PROCESS", 0)
-                if getattr(sys, "frozen", False):
-                    cmd = [sys.executable]
-                else:
-                    main_py = Path(__file__).resolve().parent / "main.py"
-                    cmd = [sys.executable, str(main_py)]
-                subprocess.Popen(cmd, creationflags=flags, close_fds=True)
+                app_updater.relaunch_current_app(
+                    main_script=Path(__file__).resolve().parent / "main.py"
+                )
             except Exception as exc:
                 self._append_log(f"[Theme] Failed to relaunch: {exc}")
                 return
