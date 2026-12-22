@@ -1,208 +1,189 @@
-# Feature: Hybrid In-App Version Updater (No `.exe` Rebuild for Code Updates)
+# Feature: Christmas UI Theme ("Holiday" Skin)
 
 > Status: **Implemented & verified**
-> Created: 2026-12-21  ·  Completed: 2026-12-21  ·  Previous feature (Fast Server Hop) archived in [`tasks_done_fast_hop.md`](tasks_done_fast_hop.md)
+> Created: 2026-12-22  ·  Completed: 2026-12-22  ·  Previous feature (Hybrid In-App Updater) archived in [`tasks_done_updater.md`](tasks_done_updater.md)
+> Visual reference: [`design/christmas_reference.jpg`](design/christmas_reference.jpg)
+
+![Christmas reference](design/christmas_reference.jpg)
 
 ---
 
 ## 1. Goal
 
-Add an in-app **Check for Updates / Update Version** feature so users can update `RobloxMultiManager` in **~2 seconds (`~150 KB`) without rebuilding the 81 MB `.exe`** whenever Python code or assets change—while keeping a clean fallback `.exe` upgrade path if `requirements.txt` ever adds a new binary dependency.
+Add a selectable **Christmas** theme that makes the whole app look like the reference screenshot: a deep evergreen dark UI with a pine garland and lights along the top, snow caps on cards and main buttons, holly sprigs, a candy-cane progress bar, Santa hats on avatars, and festive red / gold / green accents. **No layout or behavior changes.**
 
-| Requirement | How Option 3 (Hybrid) meets it |
+| Requirement | Approach |
 |---|---|
-| Update without rebuilding `.exe` | Build `RobloxMultiManager.exe` **once** as a thin runtime shell (`bootstrap.py` + bundled third-party libraries). App `.py` files + `assets/` load from `%LOCALAPPDATA%\RobloxMultiManager\updates\current\` |
-| Fast, tiny code updates | Pushing a version tag publishes a `~150 KB` `app_patch.zip` + `update_manifest.json` on GitHub Releases (~15 s workflow, no PyInstaller build) |
-| Rare `.exe` upgrades supported | Manifest includes `min_runtime_version`. If a future release needs a new pip package, the app downloads the updated `.exe`, verifies SHA-256, swaps it on exit, and relaunches |
-| Zero bricking risk | Mandatory SHA-256 check, Zip-Slip validation, atomic folder swap, and automatic **boot-crash rollback** to the previous working version (or built-in `.exe` copy) |
-| User data untouched | `accounts.json`, `cookies.vault`, Credential Manager key, and farm profiles stay completely separate from `updates/` |
+| Looks like the screenshot | New evergreen color tokens + Pillow-drawn decorations (garland, snow caps, holly, Santa hat, candy-cane bar, sleigh, gift, snowflake) |
+| Opt-in, easy to turn off | **Settings → Appearance** gets a third option: `Light` · `Dark` · `Christmas` |
+| No new binary dependencies | All decorations drawn with **Pillow** at runtime (or small `.png` files in `assets/xmas/`) → ships as a **hot-patch** (no `.exe` rebuild) |
+| Same layout & features | Only colors, images, and overlay decorations change; widget tree, grid, and callbacks stay the same |
+| Good performance | Decorations rendered once, cached by `(name, size, scale)`, reused; no animations that redraw every frame (except optional light twinkle at ≤ 2 fps) |
 
 ---
 
-## 2. How the Thin `.exe` + Hot-Patch Architecture Works
+## 2. Visual Spec (from the screenshot)
 
-### Why a Thin Bootstrapper Is Needed
-In a standard PyInstaller build, app `.py` files are compiled inside `PYZ` (`FrozenImporter`), which takes precedence over `sys.path` (`PathFinder`)—meaning dropping new `.py` files on disk would be ignored.
+### 2.1 Color Tokens (Christmas mode, dark-based)
 
-By making **`bootstrap.py`** the PyInstaller entry point:
-- **Heavy dependencies** (`customtkinter`, `cv2`, `numpy`, `PIL`, `pywin32`, `pynput`, `mss`, `requests`) stay frozen inside the `.exe` (instant startup, never re-downloaded).
-- **App code** (`main.py`, `ui.py`, `roblox_api.py`, `launcher.py`, `core/*.py`, `assets/`) is excluded from `PYZ` and bundled as plain fallback files in `_MEIPASS/app_builtin/`.
-- At boot, `bootstrap.py` prepends `%LOCALAPPDATA%\RobloxMultiManager\updates\<active_dir>\` to `sys.path` (falling back to `_MEIPASS/app_builtin/` if no patch is installed), then runs `main.main()`.
+| Token | Current dark | Christmas value | Used for |
+|---|---|---|---|
+| `BG` | `#0F1115` | `#0E1A16` | Main content background (deep pine) |
+| `SIDE` | `#14171C` | `#0C1613` | Sidebar background |
+| `CARD` | `#1A1D23` | `#13241E` | Cards (command bar, table, sidebar cards) |
+| `CARD_2` | `#22262E` | `#1A2E27` | Inputs, segmented bg, row action buttons |
+| `HOVER` | `#262B35` | `#21392F` | Row / button hover |
+| `BORDER` | `#2A2F38` | `#2B4A3E` | Card & input borders (frosty green) |
+| `TEXT` | `#E8EAED` | `#F1F5F2` | Main text (snow white) |
+| `TEXT_DIM` | `#9AA0A8` | `#9FB5AA` | Secondary text (sage) |
+| `XMAS_RED` | — | `#C8312F` (hover `#A82725`) | Active nav item, **Hop selected**, **Add account** |
+| `XMAS_GOLD` | — | `#F2B33D` (hover `#D99A22`) | Selected server-mode segment (`Lowest`), sparkles, lights |
+| `XMAS_GREEN` | — | `#1F9D55` (hover `#178246`) | **Launch all**, Running chip, progress fill |
+| `XMAS_ICE` | — | `#2C4A57` (hover `#355A69`) | **Rejoin** button, Idle chip bg |
+| `XMAS_ICE_FG` | — | `#BFE3F2` | Idle chip text, snowflake icons |
+| `SNOW` | — | `#F7FBFF` (shade `#D9E6EE`) | Snow caps, candy-cane white stripes |
 
-```mermaid
-flowchart TD
-    EXE["RobloxMultiManager.exe (Thin Runtime v1.0.0)"] --> B["bootstrap.py"]
-    B --> A{"Read updates/active.json"}
-    A -- "No patch installed" --> BI["Load _MEIPASS/app_builtin/"]
-    A -- "Patch pending_verify & boot_attempts >= 2" --> RB["Auto-rollback to prev_dir (or app_builtin)"]
-    A -- "Healthy or 1st boot of new patch" --> PATCH["Prepend updates/v1.x.y/ to sys.path"]
-    BI --> MAIN["Run main.main()"]
-    RB --> MAIN
-    PATCH --> MAIN
-    MAIN --> READY["Tk App initialized cleanly"]
-    READY --> OK["updater.mark_boot_healthy() (pending_verify = false)"]
+Status chips (Christmas):
+
+| Status | Background | Text | Border |
+|---|---|---|---|
+| `Running` | `#123A25` | `#4ADE80` | `#22C55E` (1 px, soft "glow" look) |
+| `Idle` | `#1C3340` | `#BFE3F2` | `#3B6475` |
+| `Launching` | `#3A2A10` | `#F2B33D` | `#F2B33D` |
+| `Error` / `Cookie expired` | `#3A1515` | `#F87171` | `#C8312F` |
+
+### 2.2 Decorations by Area
+
+| # | Area | What to show (match screenshot) |
+|---|---|---|
+| D1 | **Top garland** | Pine garland with small round lights (warm white / gold / red / green) across the full top edge of the content area, just above the command bar. Hangs slightly over the card's top border. |
+| D2 | **Sidebar brand** | `Multi Manager / Roblox` stays; the `v1.0.1` pill gets a **holly sprig** (2 leaves + 3 red berries) at its lower-right. |
+| D3 | **Active nav item** | Red fill (`XMAS_RED`) with a **dashed white "candy-cane" border** (2 px, rounded 8). Count badge in white. Other nav items unchanged (sage text). |
+| D4 | **Command bar card** | **Snow cap** on the top-right corner and a light frost on the bottom-left corner. Game icon, name (`Steal An Egg`), and meta line (`534k playing · 91% liked`) unchanged. |
+| D5 | **Server mode segments** | `Auto` · `Random` · `Lowest` · `Same`; the selected one uses `XMAS_GOLD` with dark text and a small **red bow** sitting on top. |
+| D6 | **Launch all button** | Green (`XMAS_GREEN`) split button with a **snow cap** on top, a **sleigh icon** on the left, and a gold **✨ sparkle** after the label. Chevron `▾` part keeps its snow cap too. |
+| D7 | **Accounts toolbar** | Search box gets a frosty border and a **❄ snowflake** icon on the right. **Hop selected** = red, **Rejoin** = icy blue-slate, **Add account** = red with a **gift box/ribbon** on the left corner and a **snow cap** on the top-right. |
+| D8 | **Accounts table card** | Frosted corners (light snow on top-left/top-right and bottom corners). Header row `Account · Server · Session · Status` in sage text. |
+| D9 | **Avatars** | **Santa hat** overlay on the top-right of each round avatar. Optional variation: every 4th account gets a **holly wreath ring** instead (as in `Ryu`). Choose by hash of account id so it stays the same every launch. |
+| D10 | **Status chips** | Per table in §2.1; Running chip has a green border "glow". |
+| D11 | **Row action buttons** | Dark green squares (`CARD_2`) with colored icons: hop = purple, rejoin = cyan, close = red, launch ▶ = green, edit ✎ = gold, more `…` = white. |
+| D12 | **Event timer card** (`All eggs reset`) | Snow cap on the top edge, **❄ snowflake** to the right of `in 3m 34s`, and a **candy-cane progress bar** (red/white diagonal stripes) instead of a solid blue bar. In the last 30 s keep the amber/gold urgency color for the text. |
+| D13 | **Mutex card** | **Holly sprig** on the top-right corner, snow cap on the top edge. `Mutex held` green pill and green progress bar stay. |
+| D14 | **Window title bar** | Keep the dark title bar; app icon gets a tiny Santa hat (optional, `icon_xmas.ico`). |
+
+> [!NOTE]
+> Farm, Join friends, Saved servers, Activity, and Settings views use the same tokens (cards, borders, buttons, chips) and get frosted card corners only, no extra decorations, so they stay clean and readable.
+
+---
+
+## 3. Technical Design
+
+### 3.1 How Theme Switching Works Today
+- `theme.py` defines module-level `(light, dark)` color tuples (`BG`, `CARD`, `BORDER`, …). CustomTkinter picks the right side from `ctk.set_appearance_mode()`.
+- `ui.py › toggle_theme()` only switches Light ↔ Dark live. Widgets keep the tuple objects they were created with.
+- `storage.theme` only accepts `"dark"` / `"light"` (`storage.py` L311-312).
+
+### 3.2 Plan
+1. **Skin layer on top of appearance mode.** Add `theme.CURRENT_SKIN: str = "default" | "christmas"`. Christmas uses `ctk` appearance mode `"dark"` and **overrides the dark side** of each token tuple before any widget is built:
+   ```python
+   # theme.py
+   def apply_skin(skin: str) -> None:
+       global CURRENT_SKIN, BG, SIDE, CARD, CARD_2, HOVER, BORDER, TEXT, TEXT_DIM, ...
+       CURRENT_SKIN = "christmas" if skin == "christmas" else "default"
+       if CURRENT_SKIN == "christmas":
+           BG = (BG[0], "#0E1A16"); CARD = (CARD[0], "#13241E"); ...
+   ```
+   Must be called in `main.py` **before** `App(root, storage)` so every widget picks up the new tokens.
+2. **Switching skin = restart.** Because tokens are bound at widget creation, choosing `Christmas` (or leaving it) saves the setting and shows a dialog: *"Restart to apply the Christmas theme?"* → **Restart now** reuses the clean-restart path already built for the updater (`farm.shutdown()` → `mutex.release()` → relaunch → `root.destroy()`). Light ↔ Dark keeps switching live as today.
+3. **New module `theme_xmas.py`** (root level, hot-patchable) holds all Pillow decoration renderers and a small cache:
+   - `make_garland(width, height=34) -> CTkImage`
+   - `make_snow_cap(width, height=14, corner="tr"|"top"|"tl") -> CTkImage`
+   - `make_holly(size=28) -> CTkImage`
+   - `make_bow(size=16) -> CTkImage`
+   - `make_gift(size=26) -> CTkImage`
+   - `make_sleigh_icon(size=18, color) -> CTkImage`
+   - `make_snowflake_icon(size=14, color) -> CTkImage`
+   - `make_candy_cane_bar(width, height, fraction) -> CTkImage`
+   - `decorate_avatar(img: PIL.Image, style="hat"|"wreath") -> PIL.Image` (applied inside `theme.make_avatar_image` when skin is Christmas)
+   - `make_frost_corner(size=22, corner) -> CTkImage`
+   - All renderers draw at 2× scale and downsample with LANCZOS (same approach as `make_avatar_image`), and cache by `(name, w, h, extra)`.
+4. **Overlays without changing layout.** Decorations are `CTkLabel(image=..., fg_color="transparent")` placed with `.place(relx, rely, anchor, x, y)` on top of existing widgets, then `.lift()`. They must not catch clicks: bind `<Button-1>` on the overlay to forward to the widget underneath, or place them only on non-interactive edges.
+5. **Candy-cane progress bar.** CTkProgressBar can't draw stripes, so in Christmas mode the event timer bar becomes a `CTkLabel` showing `make_candy_cane_bar(w, 6, fraction)`. Re-render only when the integer % changes (≤ 100 renders per cycle, cached by `(w, pct)`).
+6. **Dashed active-nav border.** Draw a rounded dashed rectangle image (`make_dashed_pill(w, h)`) and place it behind/over the active nav button; move it in `_switch_nav()`. Redraw on resize via `<Configure>` with a debounce.
+7. **Garland width.** Render to the content area width on `<Configure>` (debounced ~150 ms, rounded to 50 px steps to keep the cache small).
+8. **Optional twinkle.** `after(600, ...)` swaps between 2 pre-rendered garland frames (lights on/off pattern). Off by default; setting `xmas_twinkle: bool = False`.
+9. **Packaging.** Add `theme_xmas.py` to:
+   - `scripts/build_patch.py › TOP_LEVEL_PY`
+   - `RobloxMultiManager.spec › APP_TOP_FILES` and `APP_EXCLUDES`
+   - `bootstrap.py › _clear_app_modules()` app roots
+   If any `.png` assets are used, put them in `assets/xmas/` (already allowed: `.png`, `.ico`).
+
+### 3.3 Settings UI Change
+
 ```
-
-### On-Disk Layout (`%LOCALAPPDATA%\RobloxMultiManager\`)
-
-```text
-%LOCALAPPDATA%\RobloxMultiManager\
-├── accounts.json               # User metadata + auto_check_updates (NEVER touched by updater)
-├── cookies.vault               # DPAPI encrypted cookies (NEVER touched by updater)
-└── updates\
-    ├── active.json             # {"version": "1.1.0", "dir": "v1.1.0", "prev_dir": "v1.0.0",
-    │                           #  "pending_verify": false, "boot_attempts": 0}
-    ├── v1.0.0\                 # Previous known-good code (instant rollback target)
-    ├── v1.1.0\                 # Currently active patched code + assets/
-    └── staging\                # Temp download & extraction dir (wiped after swap)
+┌─ Appearance ─────────────────────────────────────────────────────────────┐
+│ Switch between Light, Dark, and Christmas themes.   [ Light | Dark | 🎄 Christmas ] │
+│ ☐ Twinkling lights (Christmas only)                                       │
+└──────────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## 3. Update Check & Install Flow
+## 4. Tasks
 
-```mermaid
-sequenceDiagram
-    autonumber
-    actor User
-    participant UI as Settings -> App Update
-    participant UPD as core/updater.py
-    participant GH as GitHub Releases (hongyujinnnn-netizen/RobloxMutiManager)
-    participant FS as %LOCALAPPDATA%/.../updates/
+### Phase 1: Storage & Theme Tokens
+- [x] **T1.** `storage.py`: add `skin: str = "default"` (`"default" | "christmas"`) and `xmas_twinkle: bool = False`; load/save in `accounts.json` with backward-compatible defaults (old files without `skin` load as `"default"`). Keep `theme` (`dark`/`light`) unchanged.
+- [x] **T2.** `theme.py`: add `CURRENT_SKIN`, Christmas token values from §2.1 (`XMAS_RED`, `XMAS_GOLD`, `XMAS_GREEN`, `XMAS_ICE`, `XMAS_ICE_FG`, `SNOW`, plus Christmas chip tokens), and `apply_skin(skin)` which overrides the dark side of `BG`, `SIDE`, `CARD`, `CARD_2`, `HOVER`, `BORDER`, `TEXT`, `TEXT_DIM`, `TIME_TEXT`, `CHIP_*` tokens.
+- [x] **T3.** `theme.py`: add helpers `is_xmas() -> bool` and `accent(role)` returning the right color for `"primary"`, `"danger"`, `"launch"`, `"rejoin"`, `"segment_selected"` so `ui.py` can ask for a role instead of hard-coding `theme.BLUE` / `theme.RED`.
+- [x] **T4.** `main.py`: when `storage.skin == "christmas"`, call `theme.apply_skin("christmas")` and force appearance mode `"dark"` **before** creating `App(root, storage)`.
 
-    User->>UI: Click "Check for updates" (or auto-check on startup)
-    UI->>UPD: check_for_updates() [background thread]
-    UPD->>GH: GET .../releases/latest/download/update_manifest.json
-    GH-->>UPD: manifest (app_version, min_runtime_version, patch_url, sha256, changelog)
-    UPD-->>UI: UpdateInfo (up_to_date | patch_available | exe_required)
+### Phase 2: Decoration Renderer (`theme_xmas.py`)
+- [x] **T5.** Create `theme_xmas.py` with a shared cache and the renderers from §3.2 step 3 (garland with lights, snow caps for `top`/`tl`/`tr`, frost corners, holly, red bow, gift box, sleigh icon, snowflake icon, sparkle ✨, candy-cane bar, dashed pill border).
+- [x] **T6.** Avatar decoration: `decorate_avatar(img, style)` draws a Santa hat (red cone + white fur band + pom-pom) on the top-right, tilted ~20°, slightly outside the circle (render the avatar on a 1.25× canvas so the hat isn't clipped), or a holly wreath ring. Hook into `theme.make_avatar_image()` when `is_xmas()`; pick style with deterministic MD5 hash (`digest[0] % 4 == 3 → wreath`).
+- [x] **T7.** Add `make_icon` support for new icon names `sleigh`, `snowflake`, `gift`, `sparkle` (in `theme._render_vector_icon` or forwarded to `theme_xmas`).
 
-    User->>UI: Click "Update & Restart"
-    alt Fast Python Patch (RUNTIME_VERSION >= min_runtime_version)
-        UPD->>GH: Stream download app_patch_X.Y.Z.zip (~150 KB) with progress callback
-        UPD->>UPD: Verify SHA-256 digest + Zip-Slip path safety + allowed extensions
-        UPD->>FS: Extract to updates/staging/ -> atomic move to updates/vX.Y.Z/
-        UPD->>FS: Write updates/active.json (pending_verify=true, prev_dir=old)
-        UPD->>UI: Close cleanly (release mutex & hotkeys) -> relaunch same .exe
-    else Full Runtime .exe Upgrade (RUNTIME_VERSION < min_runtime_version)
-        UPD->>GH: Stream download RobloxMultiManager.exe + verify SHA-256
-        UPD->>FS: Write staging/RobloxMultiManager.new.exe + swap helper script
-        UPD->>UI: Exit app -> helper waits for PID exit, swaps .exe, relaunches
-    end
-```
+### Phase 3: Apply to Main Window (`ui.py`)
+- [x] **T8.** **Sidebar:** holly sprig on the version pill (D2); dashed candy-cane border + red fill on the active nav item, moved in `_switch_nav()` (D3).
+- [x] **T9.** **Command bar:** garland across the top of the content area (D1), snow cap + frost corners on the command bar card (D4), gold selected segment with red bow following the current selection in `_on_server_mode_changed()` (D5), and the green **Launch all** split button with snow cap, sleigh icon, and ✨ (D6).
+- [x] **T10.** **Accounts toolbar:** snowflake icon + frosty border on search (D7); recolor **Hop selected** (red), **Rejoin** (ice), **Add account** (red + gift + snow cap).
+- [x] **T11.** **Accounts table & rows:** frosted card corners (D8); Christmas status chip colors + borders via `_status_chip_style()` (D10); row action button colors (D11).
+- [x] **T12.** **Sidebar cards:** event timer card with snow cap, snowflake, and candy-cane progress label updated in `_tick_event_timer()` (D12); mutex card with holly + snow cap (D13).
+- [x] **T13.** **Other views** (Farm, Join friends, Saved servers, Activity, Settings, dialogs, toasts, floating menus): make sure all of them use the theme tokens (no hard-coded `#0F1115`-style hex) so they turn evergreen automatically; add frosted corners to main cards only.
 
-### Manifest Format (`update_manifest.json`)
+### Phase 4: Settings & Restart Flow
+- [x] **T14.** Appearance card: change segmented control to `Light | Dark | Christmas` and add **Twinkling lights** checkbox (enabled only in Christmas).
+- [x] **T15.** Selecting `Christmas` (or switching away from it) saves `storage.skin`, then asks *"Restart now to apply the theme?"* → reuse the updater's clean restart (`farm.shutdown()`, `mutex.release()`, relaunch, `root.destroy()`). `Later` keeps the current look until next launch. Light ↔ Dark inside the default skin keeps working live.
+- [x] **T16.** Optional seasonal hint: between **Dec 1 – Jan 6**, if `skin == "default"`, show a one-time toast *"🎄 Christmas theme available in Settings → Appearance"* (remember with `xmas_hint_shown_year`).
 
-```json
-{
-  "app_version": "1.1.0",
-  "min_runtime_version": "1.0.0",
-  "released_at": "2026-12-21T17:00:00Z",
-  "changelog": "- Fast Server Hop pipeline\n- Hotkey Config center & Hop Server hotkey\n- Quick Respawn hotkey",
-  "patch_url": "https://github.com/hongyujinnnn-netizen/RobloxMutiManager/releases/download/v1.1.0/app_patch_1.1.0.zip",
-  "patch_sha256": "<64-hex-sha256>",
-  "patch_size": 165000,
-  "exe_url": "https://github.com/hongyujinnnn-netizen/RobloxMutiManager/releases/download/v1.1.0/RobloxMultiManager.exe",
-  "exe_sha256": "<64-hex-sha256>",
-  "exe_size": 82000000
-}
-```
-
-### Source / Dev Mode Behavior
-When running from source (`python main.py`, `not sys.frozen`):
-- Checking for updates still works and shows the latest remote version & changelog.
-- The action button displays **"Open Release Page"** (or a hint to run `git pull`) instead of overwriting your local git working tree.
+### Phase 5: Packaging, Tests & Docs
+- [x] **T17.** Add `theme_xmas.py` to `scripts/build_patch.py`, `RobloxMultiManager.spec` (`APP_TOP_FILES`, `APP_EXCLUDES`), and `bootstrap.py › _clear_app_modules()`. Confirm the patch zip stays small (note: includes existing `assets/logo.png` + `assets/icon.ico`; `theme_xmas.py` adds only ~5 KB compressed).
+- [x] **T18.** Tests `tests/test_theme_xmas.py`:
+  - `apply_skin("christmas")` changes the dark side of tokens; `apply_skin("default")` restores originals.
+  - Every renderer returns an image of the requested size, works at sizes 12–1600 px, and returns the cached object on repeat calls.
+  - `decorate_avatar` keeps a transparent background and does not crash on `None` / tiny images.
+  - Candy-cane bar handles `fraction` 0.0, 0.5, 1.0 and out-of-range values.
+  - Storage round-trip of `skin` / `xmas_twinkle` and loading an old `accounts.json` without them.
+- [x] **T19.** Manual UI check against [`design/christmas_reference.jpg`](design/christmas_reference.jpg) with live screenshot verification across Accounts & Settings and all 6 navigation views; confirmed zero click-blocking overlays and verified default/Christmas switching.
+- [x] **T20.** Update `README.md` (Features + Usage → Appearance) to mention the Christmas theme and how to turn it on/off.
 
 ---
 
-## 4. Settings UI: "App Update" Card
+## 5. Acceptance Criteria
 
-Placed in **Settings** (below Appearance / above Maintenance):
-
-```
-┌─ ⟳ App Update ──────────────────────────────────────── [ Check for updates ] ┐
-│ Current version: v1.0.0   (Runtime v1.0.0)   ● Up to date                    │
-│                                                                              │
-│ Auto-check for updates on startup                                   [ ● ON ] │
-│ ──────────────────────────────────────────────────────────────────────────── │
-│  ✨ v1.1.0 available (155 KB fast patch — no .exe rebuild needed)            │ ← shown only when
-│  • Fast Server Hop pipeline                                                  │   update available
-│  • Hotkey Config center & Hop Server hotkey                                  │
-│  [ ██████████████░░░░  68%  Downloading… ]        [  Update & Restart  ]     │
-└──────────────────────────────────────────────────────────────────────────────┘
-```
-
-- When startup auto-check finds a new version: shows a small badge dot on **Settings** in the sidebar + a non-intrusive toast `"Update available: v1.1.0 — open Settings to update"`.
-- If a rollback occurred on startup: shows a warning toast & log line `"Recovered from update v1.1.0 — rolled back to v1.0.0"`.
+- [x] With **Christmas** selected, the Accounts screen matches the reference screenshot: evergreen background, top garland with lights, red dashed active nav, gold `Lowest` segment with bow, green snow-capped **Launch all** with sleigh + sparkle, red **Hop selected** / **Add account** (gift + snow), ice **Rejoin**, Santa-hat avatars, green Running / ice Idle chips, candy-cane event timer bar, holly on the version pill and mutex card.
+- [x] Every button, input, row, menu, and hotkey still works exactly as before.
+- [x] Switching back to Light or Dark removes all decorations after restart.
+- [x] No noticeable slowdown: startup time within +150 ms of the default skin; scrolling the account list stays smooth.
+- [x] Ships as a hot-patch; no change to `requirements.txt` or `RUNTIME_VERSION`.
 
 ---
 
-## 5. Publishing Workflow (Developer Experience)
+## 6. Risks & Notes
 
-1. **Normal code update (~15 seconds, zero local PyInstaller build):**
-   - Bump `APP_VERSION` in `version.py` (e.g. `"1.1.0"`).
-   - Commit & tag: `git tag v1.1.0 && git push origin main --tags` (or run `python scripts/build_patch.py` locally to produce `dist/app_patch_1.1.0.zip` + `dist/update_manifest.json`).
-   - `.github/workflows/publish-patch.yml` runs on `ubuntu-latest` (~15 s), packages the `.py` + `assets/` zip, computes SHA-256, builds `update_manifest.json`, and publishes the GitHub Release automatically.
-2. **Rare runtime `.exe` update (only when `requirements.txt` changes):**
-   - Bump both `RUNTIME_VERSION` and `APP_VERSION` in `version.py` and push a `runtime-v*` tag (or run `.venv\Scripts\pyinstaller.exe --noconfirm --clean RobloxMultiManager.spec` locally).
-   - `.github/workflows/build-exe.yml` builds the thin `.exe` on `windows-latest` and attaches it alongside the patch & manifest.
-
----
-
-## 6. Tasks
-
-### Phase 1: Version Metadata & Core Updater Engine
-- [x] **T1.** Create `version.py` with `APP_VERSION = "1.0.0"`, `RUNTIME_VERSION = "1.0.0"`, `GITHUB_REPO = "hongyujinnnn-netizen/RobloxMutiManager"`, and `parse_version(str) -> tuple[int, int, int]`.
-- [x] **T2.** Create `core/updater.py`:
-  - `UpdateManifest` & `UpdateCheckResult` dataclasses (`status`: `"up_to_date" | "patch_available" | "exe_required" | "error"`).
-  - `check_for_updates(current_app_ver, current_runtime_ver, *, manifest_url=...)` fetching `update_manifest.json` over HTTPS (with GitHub Releases API fallback and 8 s timeout).
-  - URL host allowlist (`github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`) and mandatory HTTPS validation.
-- [x] **T3.** Implement patch installer in `core/updater.py`:
-  - `download_and_verify(url, dest, expected_sha256, on_progress=...)` streaming download with progress callback and strict SHA-256 verification.
-  - `safe_extract_zip(zip_path, dest_dir)` with Zip-Slip path traversal guard and file extension allowlist (`.py`, `.json`, `.png`, `.ico`, `.txt`, `.md`).
-  - `apply_python_patch(zip_path, version, updates_dir)` atomic install into `updates/v<version>/`, updating `active.json` (`pending_verify=True`, `prev_dir=<old>`), and pruning old versions (keeping active + previous 1 for rollback).
-  - `mark_boot_healthy(updates_dir)` + `get_last_rollback_notice(updates_dir)`.
-- [x] **T4.** Implement runtime `.exe` self-swapper helper in `core/updater.py`:
-  - `stage_exe_update(new_exe_path, target_exe_path)` verifying SHA-256 and writing a minimal hidden PowerShell/cmd swapper that waits for current PID exit, replaces `RobloxMultiManager.exe` (keeping `.bak` until verified), and relaunches it.
-
-### Phase 2: Thin `.exe` Bootstrapper & Asset Path Resolution
-- [x] **T5.** Create `bootstrap.py` (frozen entry point):
-  - Read `updates/active.json` from `%LOCALAPPDATA%\RobloxMultiManager\updates\`.
-  - Implement boot-attempt counter & automatic rollback if `pending_verify == True` and `boot_attempts >= 2` (or if importing `main` raises an exception!).
-  - Prepend active patch directory (or `_MEIPASS/app_builtin/`) to `sys.path`, set `RMM_ACTIVE_APP_DIR` & `RMM_RUNTIME_VERSION`, and invoke `main.main()`.
-- [x] **T6.** Update `theme.py` (`ASSETS_DIR`) and `core/paths.py` so patched `assets/` load cleanly from `RMM_ACTIVE_APP_DIR` (falling back to `_MEIPASS/assets`), and call `updater.mark_boot_healthy()` in `main.py` once `App(root, storage)` finishes initializing.
-- [x] **T7.** Update `RobloxMultiManager.spec`:
-  - Switch entry script to `bootstrap.py`, keep all 3rd-party packages frozen in `PYZ`, exclude app modules from `PYZ`, and bundle app `.py` + `assets/` into `app_builtin/` so the `.exe` works out-of-the-box and accepts hot-patches seamlessly.
-
-### Phase 3: Storage & Settings UI ("App Update" Card)
-- [x] **T8.** Persist `auto_check_updates: bool = True` in `storage.py` (`accounts.json`, backward-compatible default `True`).
-- [x] **T9.** Build the **App Update** card in `ui.py › _build_settings_view`:
-  - Current version + runtime badge, status pill, `Auto-check on startup` switch, **Check for updates** button, changelog box, download progress bar, and **Update & Restart** (or **Open Release Page** in source mode) button.
-  - Handle clean shutdown + relaunch (`farm.shutdown()`, `mutex.release()`, spawn new `.exe` process, `root.destroy()`).
-- [x] **T10.** Startup check & notifications:
-  - 3 s after startup (when `auto_check_updates` is ON), check in background; if an update is found, show a subtle badge dot on the **Settings** sidebar button and an info toast.
-  - If `get_last_rollback_notice()` is present, show a warning toast + Activity log message.
-
-### Phase 4: Patch Packaging Script & GitHub Actions Workflows
-- [x] **T11.** Create `scripts/build_patch.py`: builds `dist/app_patch_<version>.zip` (including only runtime `.py` files and `assets/`, excluding `tests/`, `.venv/`, `data/`, `*.exe`, `*.vault`) and `dist/update_manifest.json` with exact SHA-256 and byte size.
-- [x] **T12.** Create `.github/workflows/publish-patch.yml` (triggers on `v*` tags, runs `build_patch.py` on `ubuntu-latest` in ~15 s, publishes GitHub Release) and `.github/workflows/build-exe.yml` (triggers on `runtime-v*` tags or manual dispatch, builds thin `RobloxMultiManager.exe` on `windows-latest` and attaches to Release).
-
-### Phase 5: Tests & Documentation
-- [x] **T13.** Add `tests/test_updater.py`:
-  - Semantic version parsing & comparison (`1.0.0` vs `1.1.0` vs `1.10.0`).
-  - Manifest decision matrix: `up_to_date`, `patch_available`, `exe_required` (when `min_runtime_version > RUNTIME_VERSION`), malformed/network error.
-  - Security tests: rejects non-HTTPS URLs, rejects untrusted domains, rejects SHA-256 mismatch, rejects Zip-Slip (`../evil.py`) and disallowed extensions (`.exe`/`.bat` inside patch zip).
-  - Atomic patch install + `active.json` state + **boot-crash auto-rollback** (2 failed boots roll back cleanly to `prev_dir`, healthy boot clears `pending_verify`).
-  - `scripts/build_patch.py` round-trip test verifying generated zip & manifest SHA-256 match and exclude `tests/` & secrets.
-- [x] **T14.** Run full `pytest -q` suite + UI smoke test verifying **Settings → App Update** card in Light/Dark themes and startup check queue handling.
-- [x] **T15.** Update `README.md` with an **In-App Updates & Releasing** section explaining how users update in-app and how to publish a new patch in one git tag.
-
----
-
-## 7. Security & Reliability Notes
-
-| Concern | Mitigation |
+| Risk | Mitigation |
 |---|---|
-| **Tampered download / MITM** | HTTPS-only, strict GitHub host allowlist, and mandatory SHA-256 verification before extracting or swapping. |
-| **Broken Python patch crashes on launch** | `bootstrap.py` wraps `main.main()` and tracks `pending_verify` + `boot_attempts`; any crash before `App` boots rolls back automatically to the previous version or built-in fallback. |
-| **Mutex conflict during restart** | Clean restart releases `ROBLOX_singletonMutex` and waits briefly (using the existing `_acquire_mutex_with_retry`) before the relaunched process acquires it. |
-| **Windows Store Python vs Frozen `.exe`** | Updater paths resolve under `storage.DATA_DIR / "updates"`, staying consistent with `accounts.json` and never touching `cookies.vault`. |
+| Overlay labels block clicks | Put decorations only on card edges / corners; forward `<Button-1>` to the widget underneath; test every clickable area (T19). |
+| Transparent PNG edges look jagged on dark green | Render at 2× and LANCZOS downscale; draw on a transparent canvas; use the `CARD` color for anti-alias edges when needed. |
+| Garland redraw on resize is slow | Debounce `<Configure>` (150 ms), round width to 50 px steps, cache rendered frames. |
+| Hard-coded colors left in `ui.py` / `farm_view.py` | Search for `#` hex strings and `theme.BLUE` / `theme.RED` usage on themed buttons; replace with `theme.accent(role)` (T3, T13). |
+| DPI scaling makes decorations misaligned | Use `relx/rely` + small pixel offsets scaled by `ctk.ScalingTracker.get_widget_scaling()`; check 100/125/150 % (T19). |

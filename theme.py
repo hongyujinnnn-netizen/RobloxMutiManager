@@ -82,7 +82,149 @@ AVATAR_PALETTE = (
     "#10B981",
 )
 
+# Christmas ("Holiday") skin palette
+XMAS_RED = "#B8323A"
+XMAS_RED_HOVER = "#9E2930"
+XMAS_BURGUNDY = "#8E2A35"
+XMAS_BURGUNDY_HOVER = "#78222C"
+XMAS_GOLD = "#C9963B"
+XMAS_GOLD_HOVER = "#B58430"
+XMAS_GOLD_TEXT = "#141A17"
+XMAS_SEG_BG = "#1B2B25"
+XMAS_GREEN = "#2E7D52"
+XMAS_GREEN_HOVER = "#266B46"
+XMAS_ICE = "#2F5266"
+XMAS_ICE_HOVER = "#274557"
+XMAS_ICE_FG = "#BFE3F2"
+SNOW = "#F7FBFF"
+SNOW_SHADE = "#D9E6EE"
+XMAS_CHIP_RUN_BORDER = "#22C55E"
+XMAS_CHIP_IDL_BORDER = "#3B6475"
+XMAS_CHIP_LCH_BORDER = "#C9963B"
+XMAS_CHIP_ERR_BORDER = "#B8323A"
+
 CURRENT_MODE = "dark"
+CURRENT_SKIN = "default"
+
+_DEFAULT_DARK_TOKENS: dict[str, tuple[str, str]] = {
+    "BG": BG,
+    "SIDE": SIDE,
+    "CARD": CARD,
+    "CARD_2": CARD_2,
+    "HOVER": HOVER,
+    "BORDER": BORDER,
+    "TEXT": TEXT,
+    "TEXT_DIM": TEXT_DIM,
+    "TIME_TEXT": TIME_TEXT,
+    "CHIP_BLUE_BG": CHIP_BLUE_BG,
+    "CHIP_CYAN_BG": CHIP_CYAN_BG,
+    "CHIP_PURPLE_BG": CHIP_PURPLE_BG,
+    "CHIP_TEAL_BG": CHIP_TEAL_BG,
+    "CHIP_RUN_BG": CHIP_RUN_BG,
+    "CHIP_RUN_FG": CHIP_RUN_FG,
+    "CHIP_LCH_BG": CHIP_LCH_BG,
+    "CHIP_LCH_FG": CHIP_LCH_FG,
+    "CHIP_ERR_BG": CHIP_ERR_BG,
+    "CHIP_ERR_FG": CHIP_ERR_FG,
+    "CHIP_IDL_BG": CHIP_IDL_BG,
+    "CHIP_IDL_FG": CHIP_IDL_FG,
+}
+
+_XMAS_DARK_OVERRIDES: dict[str, str] = {
+    "BG": "#0F1916",
+    "SIDE": "#0F1916",
+    "CARD": "#14221D",
+    "CARD_2": "#1A2B25",
+    "HOVER": "#20362E",
+    "BORDER": "#2B4239",
+    "TEXT": "#F1F5F2",
+    "TEXT_DIM": "#9FB5AA",
+    "TIME_TEXT": "#7C978B",
+    "CHIP_BLUE_BG": "#163042",
+    "CHIP_CYAN_BG": "#15303F",
+    "CHIP_PURPLE_BG": "#261E3C",
+    "CHIP_TEAL_BG": "#123228",
+    "CHIP_RUN_BG": "#123A25",
+    "CHIP_RUN_FG": "#4ADE80",
+    "CHIP_LCH_BG": "#3A2A10",
+    "CHIP_LCH_FG": "#F2B33D",
+    "CHIP_ERR_BG": "#3A1515",
+    "CHIP_ERR_FG": "#F87171",
+    "CHIP_IDL_BG": "#1C3340",
+    "CHIP_IDL_FG": "#BFE3F2",
+}
+
+
+def is_xmas() -> bool:
+    """Return True when the Christmas skin is active."""
+    return CURRENT_SKIN == "christmas"
+
+
+def apply_skin(skin: str = "default") -> str:
+    """Switch active skin ('default' | 'christmas') by updating dark-side token tuples."""
+    global CURRENT_SKIN
+    target = "christmas" if str(skin or "").strip().lower() == "christmas" else "default"
+    CURRENT_SKIN = target
+    g = globals()
+    for name, orig in _DEFAULT_DARK_TOKENS.items():
+        if target == "christmas" and name in _XMAS_DARK_OVERRIDES:
+            g[name] = (orig[0], _XMAS_DARK_OVERRIDES[name])
+        else:
+            g[name] = orig
+    _ICON_CACHE.clear()
+    return CURRENT_SKIN
+
+
+def accent(role: str) -> str:
+    """Return semantic accent fill hex for the current skin."""
+    if is_xmas():
+        mapping = {
+            "primary": XMAS_RED,
+            "danger": XMAS_RED,
+            "launch": XMAS_GREEN,
+            "rejoin": XMAS_ICE,
+            "hop": XMAS_BURGUNDY,
+            "segment_selected": XMAS_GOLD,
+            "segment_selected_text": XMAS_GOLD_TEXT,
+            "nav_active": XMAS_RED,
+        }
+    else:
+        mapping = {
+            "primary": BLUE,
+            "danger": RED,
+            "launch": GREEN,
+            "rejoin": CYAN,
+            "hop": PURPLE,
+            "segment_selected": BLUE,
+            "segment_selected_text": "#FFFFFF",
+            "nav_active": BLUE,
+        }
+    return mapping.get(role, XMAS_RED if is_xmas() else BLUE)
+
+
+def accent_hover(role: str) -> str:
+    """Return semantic accent hover hex for the current skin."""
+    if is_xmas():
+        mapping = {
+            "primary": XMAS_RED_HOVER,
+            "danger": XMAS_RED_HOVER,
+            "launch": XMAS_GREEN_HOVER,
+            "rejoin": XMAS_ICE_HOVER,
+            "hop": XMAS_BURGUNDY_HOVER,
+            "segment_selected": XMAS_GOLD_HOVER,
+            "nav_active": XMAS_RED_HOVER,
+        }
+    else:
+        mapping = {
+            "primary": BLUE_HOVER,
+            "danger": RED_HOVER,
+            "launch": GREEN_HOVER,
+            "rejoin": CYAN_HOVER,
+            "hop": PURPLE_HOVER,
+            "segment_selected": BLUE_HOVER,
+            "nav_active": BLUE_HOVER,
+        }
+    return mapping.get(role, XMAS_RED_HOVER if is_xmas() else BLUE_HOVER)
 
 
 def resolve(token: tuple[str, str] | str, mode: str | None = None) -> str:
@@ -108,7 +250,7 @@ def pick_font_family(root: tk.Misc) -> str:
 def apply_theme(root: tk.Misc, mode: str = "dark") -> str:
     """Apply CustomTkinter appearance mode and Windows DWM dark title bar."""
     global CURRENT_MODE
-    CURRENT_MODE = "dark" if mode == "dark" else "light"
+    CURRENT_MODE = "dark" if (is_xmas() or mode == "dark") else "light"
     ctk.set_appearance_mode(CURRENT_MODE)
     dark_title_bar(root, dark=(CURRENT_MODE == "dark"))
     return pick_font_family(root)
@@ -130,6 +272,22 @@ def dark_title_bar(win: tk.Misc, dark: bool = True) -> None:
 
 
 def apply_window_icon(win: tk.Misc) -> None:
+    if is_xmas():
+        for name in ("header_logo.png", "logo.png"):
+            p = ASSETS_DIR / name
+            if p.exists():
+                try:
+                    import theme_xmas
+                    from PIL import ImageTk
+
+                    src = Image.open(p).convert("RGBA").resize((32, 32), Image.Resampling.LANCZOS)
+                    dec = theme_xmas.decorate_avatar(src, style="hat").resize((32, 32), Image.Resampling.LANCZOS)
+                    photo = ImageTk.PhotoImage(dec)
+                    win.iconphoto(True, photo)
+                    setattr(win, "_xmas_icon_photo", photo)
+                    return
+                except Exception:
+                    break
     ico = ASSETS_DIR / "icon.ico"
     if ico.exists():
         try:
@@ -171,10 +329,14 @@ def make_avatar_image(
     initial: str,
     color_hex: str,
     size: int = 36,
+    *,
+    seed: str = "",
+    decorate: bool = True,
 ) -> ctk.CTkImage:
     """Build a crisp circular CTkImage from Roblox headshot bytes or a colored-initial fallback."""
     scale = 2
     s = size * scale
+    base_img: Image.Image | None = None
     if png_bytes:
         try:
             src = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
@@ -183,21 +345,32 @@ def make_avatar_image(
             bg.alpha_composite(src)
             out = Image.new("RGBA", (s, s), (0, 0, 0, 0))
             out.paste(bg, (0, 0), _circle_mask(s))
-            img = out.resize((size, size), Image.Resampling.LANCZOS)
-            return ctk.CTkImage(light_image=img, dark_image=img, size=(size, size))
+            base_img = out.resize((size, size), Image.Resampling.LANCZOS)
+        except Exception:
+            base_img = None
+
+    if base_img is None:
+        canvas = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(canvas)
+        draw.ellipse((0, 0, s - 1, s - 1), fill=color_hex)
+        ch = (initial.strip()[:1] or "?").upper()
+        font = _load_pil_font(int(s * 0.44))
+        bbox = draw.textbbox((0, 0), ch, font=font)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        draw.text(((s - tw) / 2 - bbox[0], (s - th) / 2 - bbox[1]), ch, fill="#FFFFFF", font=font)
+        base_img = canvas.resize((size, size), Image.Resampling.LANCZOS)
+
+    if decorate and is_xmas():
+        try:
+            import theme_xmas
+
+            style = theme_xmas.avatar_style_for_seed(seed or initial)
+            dec = theme_xmas.decorate_avatar(base_img, style=style)
+            return ctk.CTkImage(light_image=dec, dark_image=dec, size=dec.size)
         except Exception:
             pass
 
-    canvas = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(canvas)
-    draw.ellipse((0, 0, s - 1, s - 1), fill=color_hex)
-    ch = (initial.strip()[:1] or "?").upper()
-    font = _load_pil_font(int(s * 0.44))
-    bbox = draw.textbbox((0, 0), ch, font=font)
-    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-    draw.text(((s - tw) / 2 - bbox[0], (s - th) / 2 - bbox[1]), ch, fill="#FFFFFF", font=font)
-    img = canvas.resize((size, size), Image.Resampling.LANCZOS)
-    return ctk.CTkImage(light_image=img, dark_image=img, size=(size, size))
+    return ctk.CTkImage(light_image=base_img, dark_image=base_img, size=(size, size))
 
 
 def make_game_icon(png_bytes: bytes | None, size: int = 48) -> ctk.CTkImage:
@@ -480,6 +653,84 @@ def _render_vector_icon(name: str, color: str, size: int) -> Image.Image:
             r = sw * 0.62
             draw.ellipse((s * 0.50 - r, s * 0.32 - r, s * 0.50 + r, s * 0.32 + r), fill=color)
 
+    elif name == "snowflake":
+        sw = max(2, int(w * 0.72))
+        cx, cy = s * 0.50, s * 0.50
+        r_arm = s * 0.38
+        r_branch = s * 0.12
+        for deg in (0, 60, 120, 180, 240, 300):
+            rad = math.radians(deg)
+            ex = cx + r_arm * math.cos(rad)
+            ey = cy + r_arm * math.sin(rad)
+            _draw_round_polyline(draw, [(cx, cy), (ex, ey)], color, sw)
+            # Small V-branches at 62% along each arm
+            bx = cx + r_arm * 0.62 * math.cos(rad)
+            by = cy + r_arm * 0.62 * math.sin(rad)
+            for delta in (-40, 40):
+                brad = math.radians(deg + delta)
+                _draw_round_polyline(
+                    draw,
+                    [(bx, by), (bx + r_branch * math.cos(brad), by + r_branch * math.sin(brad))],
+                    color,
+                    max(2, int(sw * 0.85)),
+                )
+
+    elif name == "sparkle":
+        # 4-point Christmas star sparkle + tiny secondary star
+        cx, cy = s * 0.48, s * 0.50
+        ro, ri = s * 0.36, s * 0.11
+        pts = [
+            (cx, cy - ro),
+            (cx + ri, cy - ri),
+            (cx + ro, cy),
+            (cx + ri, cy + ri),
+            (cx, cy + ro),
+            (cx - ri, cy + ri),
+            (cx - ro, cy),
+            (cx - ri, cy - ri),
+        ]
+        draw.polygon(pts, fill=color)
+        sx, sy = s * 0.80, s * 0.22
+        sr, sri = s * 0.12, s * 0.04
+        spts = [
+            (sx, sy - sr),
+            (sx + sri, sy - sri),
+            (sx + sr, sy),
+            (sx + sri, sy + sri),
+            (sx, sy + sr),
+            (sx - sri, sy + sri),
+            (sx - sr, sy),
+            (sx - sri, sy - sri),
+        ]
+        draw.polygon(spts, fill=color)
+
+    elif name == "sleigh":
+        # Festive sleigh silhouette (runner + curved body + seat)
+        sw = max(2, int(w * 0.85))
+        # Curved runner at bottom
+        runner = [p(0.14, 0.78), p(0.76, 0.78), p(0.86, 0.72), p(0.90, 0.62)]
+        _draw_round_polyline(draw, runner, color, sw)
+        # Struts
+        poly([(0.30, 0.62), (0.28, 0.78)], stroke=sw)
+        poly([(0.66, 0.62), (0.68, 0.78)], stroke=sw)
+        # Sleigh body
+        body = [p(0.18, 0.34), p(0.32, 0.34), p(0.42, 0.50), p(0.76, 0.48), p(0.72, 0.64), p(0.24, 0.64)]
+        draw.polygon(body, fill=color)
+        # Little gift sack accent on top-left of sleigh
+        draw.ellipse((s * 0.22, s * 0.20, s * 0.44, s * 0.42), fill=color)
+
+    elif name == "gift":
+        sw = max(2, int(w * 0.82))
+        # Gift box outline + lid + vertical/horizontal ribbon + bow loops
+        poly([(0.18, 0.40), (0.82, 0.40), (0.82, 0.84), (0.18, 0.84), (0.18, 0.40)], stroke=sw)
+        poly([(0.14, 0.30), (0.86, 0.30), (0.86, 0.42), (0.14, 0.42), (0.14, 0.30)], stroke=sw)
+        poly([(0.50, 0.30), (0.50, 0.84)], stroke=sw)
+        # Bow loops on top
+        left_loop = _arc_points(s * 0.39, s * 0.22, s * 0.09, 0, 360, steps=24)
+        right_loop = _arc_points(s * 0.61, s * 0.22, s * 0.09, 0, 360, steps=24)
+        _draw_round_polyline(draw, left_loop, color, max(2, int(sw * 0.82)))
+        _draw_round_polyline(draw, right_loop, color, max(2, int(sw * 0.82)))
+
     return canvas.resize((size, size), Image.Resampling.LANCZOS)
 
 
@@ -547,20 +798,24 @@ def enable_smooth_scroll(
 
     Neutralizes CustomTkinter's default coarse wheel handler on this frame so
     nested child widgets reliably forward wheel events without double-scrolling,
-    does nothing when content already fits, and eases scroll deltas smoothly.
+    resolves the widget under the mouse cursor (so focus elsewhere never blocks
+    scrolling on Windows), respects nested CTkScrollableFrames, and eases
+    scroll deltas smoothly.
     """
     canvas = getattr(scrollable, "_parent_canvas", None)
     parent_frame = getattr(scrollable, "_parent_frame", None)
     if canvas is None or parent_frame is None:
         return
 
-    # Save original ancestry check, then disable CTk's built-in bind_all handler
-    # for this scrollable so our smooth handler is the single source of truth.
-    orig_check = getattr(scrollable, "_check_if_valid_scroll", None)
     if getattr(scrollable, "_smooth_scroll_installed", False):
         return
     setattr(scrollable, "_smooth_scroll_installed", True)
-    if callable(orig_check):
+
+    # Disable CTk's built-in _mouse_wheel_all handler for this scrollable so our
+    # smooth handler is the single source of truth. Note: NEVER call the saved
+    # original _check_if_valid_scroll because CTk 6.x recurses via
+    # self._check_if_valid_scroll(widget.master), which would always return False!
+    if callable(getattr(scrollable, "_check_if_valid_scroll", None)):
         scrollable._check_if_valid_scroll = lambda _w: False
 
     try:
@@ -571,20 +826,31 @@ def enable_smooth_scroll(
     state = {"hovered": False, "pending": 0.0, "after_id": None}
 
     def _is_descendant(widget: tk.Misc | None) -> bool:
-        if widget is None:
-            return False
-        if callable(orig_check):
-            try:
-                return bool(orig_check(widget))
-            except Exception:
-                pass
+        """Return True iff `widget` belongs to this scrollable (not a nested scrollable/textbox)."""
         w = widget
         while w is not None:
-            if w in (scrollable, canvas, parent_frame):
+            if w is scrollable or w is canvas or w is parent_frame:
                 return True
             if isinstance(w, (ctk.CTkScrollbar, ctk.CTkSlider, ctk.CTkTextbox)):
                 return False
+            if isinstance(w, ctk.CTkScrollableFrame):
+                return getattr(w, "_parent_canvas", None) is canvas
             w = getattr(w, "master", None)
+        return False
+
+    def _can_scroll() -> bool:
+        try:
+            y0, y1 = canvas.yview()
+            if (y0, y1) != (0.0, 1.0):
+                return True
+            # Refresh scrollregion in case dynamic tab/content height changed
+            bbox = canvas.bbox("all")
+            if bbox:
+                canvas.configure(scrollregion=bbox)
+                y0, y1 = canvas.yview()
+                return (y0, y1) != (0.0, 1.0)
+        except Exception:
+            pass
         return False
 
     def _cancel_anim() -> None:
@@ -639,15 +905,27 @@ def enable_smooth_scroll(
         else:
             state["pending"] = 0.0
 
+    def _resolve_target_widget(event: tk.Event) -> tk.Misc | None:
+        """Prefer the widget directly under the mouse pointer on Windows (focus can be elsewhere)."""
+        xr = getattr(event, "x_root", None)
+        yr = getattr(event, "y_root", None)
+        if isinstance(xr, int) and isinstance(yr, int) and (xr != 0 or yr != 0):
+            try:
+                under = scrollable.winfo_containing(xr, yr)
+                if under is not None:
+                    return under
+            except Exception:
+                pass
+        return getattr(event, "widget", None)
+
     def _on_wheel(event: tk.Event) -> None:
         try:
             if not scrollable.winfo_exists() or not scrollable.winfo_ismapped():
                 return
-            if not state["hovered"] and not _is_descendant(event.widget):
+            target = _resolve_target_widget(event)
+            if not _is_descendant(target):
                 return
-            if not _is_descendant(event.widget):
-                return
-            if canvas.yview() == (0.0, 1.0):
+            if not _can_scroll():
                 return
         except Exception:
             return
@@ -693,6 +971,7 @@ def enable_smooth_scroll(
         scrollable.bind_all("<Button-5>", _on_wheel, add="+")
     else:
         scrollable.bind_all("<MouseWheel>", _on_wheel, add="+")
+    setattr(scrollable, "_smooth_scroll_handler", _on_wheel)
 
 
 def prewarm_icons() -> int:

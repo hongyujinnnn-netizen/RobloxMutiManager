@@ -165,6 +165,12 @@ def main() -> int:
             "Please edit each account to re-enter its .ROBLOSECURITY cookie.",
         )
 
+    if storage.skin == "christmas":
+        theme.apply_skin("christmas")
+        theme.apply_theme(root, "dark")
+    else:
+        theme.apply_skin("default")
+
     app = App(root, storage)
     try:
         from core.updater import mark_boot_healthy

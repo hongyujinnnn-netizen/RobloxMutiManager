@@ -14,12 +14,33 @@ import importlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import traceback
 
 # Compiled into the frozen .exe; bump only when requirements.txt changes.
 EMBEDDED_RUNTIME_VERSION = "1.0.0"
 MAX_BOOT_ATTEMPTS = 2
+_VER_RE = re.compile(r"APP_VERSION\s*(?::\s*str\s*)?=\s*[\"']([^\"']+)[\"']")
+_SEMVER_RE = re.compile(r"^[vV]?\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+
+
+def _parse_ver(raw: str) -> tuple[int, int, int]:
+    m = _SEMVER_RE.match((raw or "").strip())
+    if not m:
+        return (0, 0, 0)
+    return (int(m.group(1) or 0), int(m.group(2) or 0), int(m.group(3) or 0))
+
+
+def _read_builtin_version(builtin: Path) -> str:
+    vf = builtin / "version.py"
+    if not vf.is_file():
+        return ""
+    try:
+        m = _VER_RE.search(vf.read_text(encoding="utf-8", errors="ignore"))
+        return m.group(1).strip() if m else ""
+    except Exception:
+        return ""
 
 
 def _updates_dir() -> Path:
@@ -93,11 +114,18 @@ def _rollback(udir: Path, state: dict, reason: str) -> Path:
 
 def _select_app_dir(udir: Path) -> tuple[Path, bool]:
     """Return (app_dir, is_patched_dir)."""
+    builtin = _builtin_dir()
     state = _read_active(udir)
     cur_dir_name = str(state.get("dir") or "")
     cur_ver = str(state.get("version") or "")
     if not cur_dir_name:
-        return _builtin_dir(), False
+        return builtin, False
+
+    # If the frozen .exe itself was rebuilt to >= the cached patch version,
+    # prefer the newer/fresh built-in snapshot rather than shadowing it.
+    builtin_ver = _read_builtin_version(builtin)
+    if builtin_ver and cur_ver and _parse_ver(builtin_ver) >= _parse_ver(cur_ver):
+        return builtin, False
 
     cur_path = udir / cur_dir_name
     pending = bool(state.get("pending_verify", False))
@@ -105,7 +133,7 @@ def _select_app_dir(udir: Path) -> tuple[Path, bool]:
 
     if (pending and attempts >= MAX_BOOT_ATTEMPTS) or not (cur_path / "main.py").is_file():
         rolled = _rollback(udir, state, f"Update v{cur_ver or cur_dir_name} failed to start cleanly")
-        return rolled, (rolled != _builtin_dir())
+        return rolled, (rolled != builtin)
 
     if pending:
         state["boot_attempts"] = attempts + 1
@@ -121,6 +149,7 @@ def _clear_app_modules() -> None:
         "main",
         "ui",
         "theme",
+        "theme_xmas",
         "storage",
         "launcher",
         "roblox_api",

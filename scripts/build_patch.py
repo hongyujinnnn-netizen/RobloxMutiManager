@@ -24,6 +24,7 @@ TOP_LEVEL_PY = (
     "main.py",
     "ui.py",
     "theme.py",
+    "theme_xmas.py",
     "storage.py",
     "launcher.py",
     "roblox_api.py",

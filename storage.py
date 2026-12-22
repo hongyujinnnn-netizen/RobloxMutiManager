@@ -158,6 +158,9 @@ class Storage:
         self.saved_games: list[SavedGame] = []
         self.active_place_id: str = ""
         self.theme: str = "light"
+        self.skin: str = "default"  # "default" | "christmas"
+        self.xmas_twinkle: bool = False
+        self.xmas_hint_shown_year: int = 0
         self.auto_check_updates: bool = True
         self.hotkeys: HotkeyConfig = HotkeyConfig.defaults()
         # Event countdown timer (e.g. Steal An Egg 5-minute event cycle).
@@ -310,6 +313,13 @@ class Storage:
 
         t = data.get("theme", "light")
         theme_val = t if t in ("dark", "light") else "light"
+        raw_skin = str(data.get("skin", "default") or "default").strip().lower()
+        skin_val = raw_skin if raw_skin in ("default", "christmas") else "default"
+        xmas_twinkle = bool(data.get("xmas_twinkle", False))
+        try:
+            xmas_hint_shown_year = int(data.get("xmas_hint_shown_year", 0) or 0)
+        except (TypeError, ValueError):
+            xmas_hint_shown_year = 0
         auto_check_updates = bool(data.get("auto_check_updates", True))
         hotkeys_cfg = HotkeyConfig.from_dict(
             data.get("hotkeys"),
@@ -334,6 +344,9 @@ class Storage:
         self.saved_games = saved_games
         self.active_place_id = active_place_id
         self.theme = theme_val
+        self.skin = skin_val
+        self.xmas_twinkle = xmas_twinkle
+        self.xmas_hint_shown_year = xmas_hint_shown_year
         self.auto_check_updates = auto_check_updates
         self.hotkeys = hotkeys_cfg
         self.event_anchor = event_anchor
@@ -366,6 +379,9 @@ class Storage:
             ],
             "active_place_id": self.active_place_id,
             "theme": self.theme,
+            "skin": self.skin,
+            "xmas_twinkle": self.xmas_twinkle,
+            "xmas_hint_shown_year": self.xmas_hint_shown_year,
             "auto_check_updates": self.auto_check_updates,
             "hotkeys": self.hotkeys.to_dict(),
             "event_anchor": self.event_anchor,

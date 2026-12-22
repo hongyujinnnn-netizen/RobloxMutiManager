@@ -1,0 +1,193 @@
+"""Unit tests for the Christmas ("Holiday") UI theme, Pillow renderers, and persistence."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+
+from PIL import Image
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import theme
+import theme_xmas
+from storage import Storage
+from scripts.build_patch import collect_patch_files
+
+
+@pytest.fixture(autouse=True)
+def _reset_skin_after_test():
+    """Ensure every test leaves theme.py in its clean default skin."""
+    theme.apply_skin("default")
+    theme_xmas.clear_cache()
+    yield
+    theme.apply_skin("default")
+    theme_xmas.clear_cache()
+
+
+def test_apply_skin_overrides_and_restores_tokens():
+    orig_bg = theme.BG
+    orig_card = theme.CARD
+    orig_border = theme.BORDER
+    orig_chip_run = theme.CHIP_RUN_BG
+    orig_chip_idl = theme.CHIP_IDL_BG
+
+    assert not theme.is_xmas()
+    assert theme.accent("primary") == theme.BLUE
+    assert theme.accent("segment_selected") == theme.BLUE
+
+    assert theme.apply_skin("christmas") == "christmas"
+    assert theme.is_xmas()
+    # Light side preserved, dark side overridden to charcoal-pine / deep forest palette
+    assert theme.BG == (orig_bg[0], "#0F1916")
+    assert theme.CARD == (orig_card[0], "#14221D")
+    assert theme.BORDER == (orig_border[0], "#2B4239")
+    assert theme.CHIP_RUN_BG == (orig_chip_run[0], "#123A25")
+    assert theme.CHIP_IDL_BG == (orig_chip_idl[0], "#1C3340")
+    assert theme.accent("primary") == theme.XMAS_RED
+    assert theme.accent("launch") == theme.XMAS_GREEN
+    assert theme.accent("hop") == theme.XMAS_BURGUNDY
+    assert theme.accent("rejoin") == theme.XMAS_ICE
+    assert theme.accent("segment_selected") == theme.XMAS_GOLD
+    assert theme.accent_hover("primary") == theme.XMAS_RED_HOVER
+
+    # Restoring default skin restores exact original tuples
+    assert theme.apply_skin("default") == "default"
+    assert not theme.is_xmas()
+    assert theme.BG == orig_bg
+    assert theme.CARD == orig_card
+    assert theme.BORDER == orig_border
+    assert theme.CHIP_RUN_BG == orig_chip_run
+    assert theme.CHIP_IDL_BG == orig_chip_idl
+
+
+@pytest.mark.parametrize("width", [12, 180, 920, 1600])
+def test_garland_renderer_sizes_and_caching(width: int):
+    img1 = theme_xmas.render_garland_pil(width, 30, twinkle_phase=0)
+    img2 = theme_xmas.render_garland_pil(width, 30, twinkle_phase=0)
+    img_p1 = theme_xmas.render_garland_pil(width, 30, twinkle_phase=1)
+
+    assert img1.mode == "RGBA"
+    assert img1.size == (width, 30)
+    assert img1 is img2
+    assert img_p1.size == (width, 30)
+    assert img_p1 is not img1
+
+
+@pytest.mark.parametrize("corner", ["top", "tr", "tl"])
+def test_snow_cap_renderer_and_cache(corner: str):
+    img1 = theme_xmas.render_snow_cap_pil(120, 14, corner=corner)
+    img2 = theme_xmas.render_snow_cap_pil(120, 14, corner=corner)
+    assert img1.mode == "RGBA"
+    assert img1.size == (120, 14)
+    assert img1 is img2
+
+
+@pytest.mark.parametrize("corner", ["tl", "tr", "bl", "br"])
+def test_frost_corner_renderer_and_cache(corner: str):
+    img1 = theme_xmas.render_frost_corner_pil(22, corner=corner)
+    img2 = theme_xmas.render_frost_corner_pil(22, corner=corner)
+    assert img1.mode == "RGBA"
+    assert img1.size == (22, 22)
+    assert img1 is img2
+
+
+def test_misc_decorations_and_vector_icons():
+    for fn, args in (
+        (theme_xmas.render_holly_pil, (28,)),
+        (theme_xmas.render_bow_pil, (18,)),
+        (theme_xmas.render_gift_pil, (24,)),
+        (theme_xmas.render_sleigh_icon_pil, (18,)),
+        (theme_xmas.render_snowflake_icon_pil, (14,)),
+        (theme_xmas.render_sparkle_icon_pil, (14,)),
+    ):
+        a = fn(*args)
+        b = fn(*args)
+        assert a.mode == "RGBA"
+        assert a.size == (args[0], args[0])
+        assert a is b
+
+    pill1 = theme_xmas.render_dashed_pill_pil(188, 38)
+    pill2 = theme_xmas.render_dashed_pill_pil(188, 38)
+    assert pill1.size == (188, 38)
+    assert pill1 is pill2
+
+    # Vector icons registered in theme.py (T7)
+    for icon_name in ("sleigh", "snowflake", "gift", "sparkle"):
+        rendered = theme._render_vector_icon(icon_name, "#FFFFFF", 16)
+        assert rendered.mode == "RGBA"
+        assert rendered.size == (16, 16)
+        # Ensure non-empty pixels were drawn
+        assert rendered.getbbox() is not None
+
+
+@pytest.mark.parametrize("fraction", [-0.5, 0.0, 0.5, 1.0, 2.5])
+def test_candy_cane_bar_clamping_and_caching(fraction: float):
+    bar1 = theme_xmas.render_candy_cane_bar_pil(162, 8, fraction)
+    bar2 = theme_xmas.render_candy_cane_bar_pil(162, 8, fraction)
+    assert bar1.mode == "RGBA"
+    assert bar1.size == (162, 8)
+    assert bar1 is bar2
+
+
+@pytest.mark.parametrize("style", ["hat", "wreath"])
+def test_decorate_avatar_transparent_and_safe_edges(style: str):
+    # Normal 36x36 avatar
+    src = Image.new("RGBA", (36, 36), (40, 120, 200, 255))
+    dec = theme_xmas.decorate_avatar(src, style=style)
+    assert dec.mode == "RGBA"
+    assert dec.size == (45, 45)
+    # Corner pixel stays transparent (no opaque box background)
+    assert dec.getpixel((0, 0))[3] == 0
+
+    # None input does not crash
+    dec_none = theme_xmas.decorate_avatar(None, style=style)
+    assert dec_none.mode == "RGBA"
+    assert dec_none.size[0] >= 15
+
+    # Tiny 4x4 input does not crash
+    tiny = Image.new("RGBA", (4, 4), (255, 0, 0, 255))
+    dec_tiny = theme_xmas.decorate_avatar(tiny, style=style)
+    assert dec_tiny.mode == "RGBA"
+    assert dec_tiny.size[0] >= 15
+
+
+def test_avatar_style_for_seed_deterministic():
+    styles = {theme_xmas.avatar_style_for_seed(f"acc-{i}") for i in range(40)}
+    assert styles == {"hat", "wreath"}
+    assert theme_xmas.avatar_style_for_seed("fixed-id") == theme_xmas.avatar_style_for_seed("fixed-id")
+
+
+def test_storage_skin_roundtrip_and_legacy_fallback(tmp_path: Path):
+    # Legacy accounts.json without skin / xmas_twinkle / xmas_hint_shown_year
+    acc_file = tmp_path / "accounts.json"
+    acc_file.write_text(json.dumps({"version": 2, "accounts": [], "theme": "dark"}), encoding="utf-8")
+
+    st = Storage(path=acc_file)
+    st.load()
+    assert st.theme == "dark"
+    assert st.skin == "default"
+    assert st.xmas_twinkle is False
+    assert st.xmas_hint_shown_year == 0
+
+    # Round-trip Christmas settings
+    st.skin = "christmas"
+    st.xmas_twinkle = True
+    st.xmas_hint_shown_year = 2026
+    st.save()
+
+    st2 = Storage(path=acc_file)
+    st2.load()
+    assert st2.theme == "dark"
+    assert st2.skin == "christmas"
+    assert st2.xmas_twinkle is True
+    assert st2.xmas_hint_shown_year == 2026
+
+
+def test_patch_packager_includes_theme_xmas():
+    rels = [rel for _, rel in collect_patch_files(ROOT)]
+    assert "theme_xmas.py" in rels

@@ -4,6 +4,7 @@ Worker threads never touch widgets; they push messages onto self.q, and the
 Tk main loop drains it every 100 ms via root.after.
 """
 from concurrent.futures import ThreadPoolExecutor
+import datetime
 import math
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ import customtkinter as ctk
 import launcher
 import roblox_api
 import theme
+import theme_xmas
 from core.hotkey_registry import HOTKEY_ACTION_MAP, HOTKEY_ACTIONS, HotkeyConfig
 from core.keybinds import (
     KeyConflict,
@@ -821,7 +823,7 @@ class App:
         root.title("Roblox Multi-Account Manager")
         root.geometry("1140x740")
         root.minsize(940, 640)
-        self.font = theme.apply_theme(root, self.storage.theme)
+        self.font = theme.apply_theme(root, "dark" if theme.is_xmas() else self.storage.theme)
         root.configure(fg_color=theme.BG)
         theme.apply_window_icon(root)
         _bind_text_context_menus(root)
@@ -851,6 +853,15 @@ class App:
         self._update_checking: bool = False
         self._update_installing: bool = False
         self._update_result: app_updater.UpdateCheckResult | None = None
+        self._xmas_garland_lbl: ctk.CTkLabel | None = None
+        self._xmas_garland_w: int = 0
+        self._xmas_garland_after: str | None = None
+        self._xmas_twinkle_phase: int = 0
+        self._xmas_twinkle_after: str | None = None
+        self._xmas_nav_pills: dict[str, ctk.CTkLabel] = {}
+        self._xmas_seg_bow: ctk.CTkLabel | None = None
+        self._xmas_event_bar: ctk.CTkLabel | None = None
+        self._xmas_event_pct: int = -1
 
         self._build()
         self._refresh_dynamic_hotkey_labels()
@@ -869,6 +880,7 @@ class App:
         self.root.after(250, self._check_hotkeys_on_startup)
         self.root.after(400, self._check_rollback_notice_on_startup)
         self.root.after(3000, self._maybe_auto_check_updates)
+        self.root.after(4500, self._maybe_show_xmas_hint)
         threading.Thread(target=self._monitor_clients, daemon=True).start()
 
     def set_close_handler(self, fn) -> None:
@@ -904,35 +916,76 @@ class App:
 
         # Brand header
         brand = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        brand.pack(fill="x", padx=(14, 10), pady=(18, 20))
+        brand.pack(fill="x", padx=(14, 8), pady=(16, 12 if theme.is_xmas() else 20))
         self._brand_img = theme.make_brand_logo(size=32)
-        ctk.CTkLabel(brand, text="", image=self._brand_img).pack(side="left", padx=(0, 8))
-        btext = ctk.CTkFrame(brand, fg_color="transparent")
-        btext.pack(side="left", fill="x", expand=True)
-        brand_top = ctk.CTkFrame(btext, fg_color="transparent")
-        brand_top.pack(fill="x")
-        ctk.CTkLabel(
-            brand_top, text="Multi Manager", height=18, font=(self.font, 13, "bold"), text_color=theme.TEXT
-        ).pack(side="left")
-        self._brand_version_btn = ctk.CTkButton(
-            brand_top,
-            text=f"v{APP_VERSION}",
-            width=44,
-            height=19,
-            corner_radius=999,
-            fg_color=theme.CHIP_IDL_BG,
-            hover_color=theme.HOVER,
-            border_width=1,
-            border_color=theme.BORDER,
-            text_color=theme.CHIP_IDL_FG,
-            font=(self.font, 10, "bold"),
-            cursor="hand2",
-            command=self._open_app_update_settings,
-        )
-        self._brand_version_btn.pack(side="right", padx=(4, 0))
-        ctk.CTkLabel(
-            btext, text="Roblox", height=16, font=(self.font, 12), text_color=theme.TEXT_DIM
-        ).pack(anchor="w")
+        ctk.CTkLabel(brand, text="", image=self._brand_img).pack(side="left", padx=(0, 8), anchor="n")
+        if theme.is_xmas():
+            btext = ctk.CTkFrame(brand, fg_color="transparent")
+            btext.pack(side="left", fill="x", expand=True, anchor="n")
+            ctk.CTkLabel(
+                btext, text="Multi Manager", height=18, font=(self.font, 13, "bold"), text_color=theme.TEXT
+            ).pack(anchor="w")
+            ctk.CTkLabel(
+                btext, text="Roblox", height=16, font=(self.font, 12), text_color=theme.TEXT_DIM
+            ).pack(anchor="w")
+
+            ver_wrap = ctk.CTkFrame(brand, width=62, height=40, fg_color="transparent")
+            ver_wrap.pack(side="right", anchor="n")
+            ver_wrap.pack_propagate(False)
+            sprig_ver = ctk.CTkLabel(
+                ver_wrap,
+                text="",
+                width=62,
+                height=40,
+                image=theme_xmas.make_version_sprig(62, 40, bg_color=theme.resolve(theme.SIDE)),
+                fg_color="transparent",
+            )
+            sprig_ver.place(x=0, y=0)
+            self._brand_version_btn = ctk.CTkButton(
+                ver_wrap,
+                text=f"v{APP_VERSION}",
+                width=44,
+                height=19,
+                corner_radius=999,
+                fg_color="#1B2C26",
+                hover_color=theme.HOVER,
+                border_width=1,
+                border_color="#355046",
+                text_color="#DCE7E2",
+                font=(self.font, 10, "bold"),
+                cursor="hand2",
+                command=self._open_app_update_settings,
+            )
+            self._brand_version_btn.place(x=17, y=1)
+            self._brand_version_btn.lift()
+            theme_xmas.bind_passthrough(sprig_ver, self._brand_version_btn)
+        else:
+            btext = ctk.CTkFrame(brand, fg_color="transparent")
+            btext.pack(side="left", fill="x", expand=True)
+            brand_top = ctk.CTkFrame(btext, fg_color="transparent")
+            brand_top.pack(fill="x")
+            ctk.CTkLabel(
+                brand_top, text="Multi Manager", height=18, font=(self.font, 13, "bold"), text_color=theme.TEXT
+            ).pack(side="left")
+            self._brand_version_btn = ctk.CTkButton(
+                brand_top,
+                text=f"v{APP_VERSION}",
+                width=44,
+                height=19,
+                corner_radius=999,
+                fg_color=theme.CHIP_IDL_BG,
+                hover_color=theme.HOVER,
+                border_width=1,
+                border_color=theme.BORDER,
+                text_color=theme.CHIP_IDL_FG,
+                font=(self.font, 10, "bold"),
+                cursor="hand2",
+                command=self._open_app_update_settings,
+            )
+            self._brand_version_btn.pack(side="right", padx=(4, 0))
+            ctk.CTkLabel(
+                btext, text="Roblox", height=16, font=(self.font, 12), text_color=theme.TEXT_DIM
+            ).pack(anchor="w")
 
         # Navigation buttons
         self._nav_buttons: dict[str, ctk.CTkButton] = {}
@@ -956,21 +1009,32 @@ class App:
         for key, label, has_badge in nav_items:
             row = ctk.CTkFrame(self.sidebar, fg_color="transparent")
             row.pack(fill="x", padx=12, pady=2)
+            if theme.is_xmas():
+                pill = ctk.CTkLabel(row, text="", width=188, height=38, fg_color="transparent")
+                self._xmas_nav_pills[key] = pill
+                row.bind(
+                    "<Configure>",
+                    lambda _e, k=key: self._sync_xmas_nav_pill(k) if self._active_nav == k else None,
+                    add="+",
+                )
             btn = ctk.CTkButton(
                 row,
                 text=f"  {label}",
                 image=theme.make_icon(self._nav_icon_names[key], theme.TEXT_DIM, size=16),
                 compound="left",
                 anchor="w",
-                height=36,
-                corner_radius=8,
+                height=30 if theme.is_xmas() else 36,
+                corner_radius=6 if theme.is_xmas() else 8,
                 fg_color="transparent",
                 hover_color=theme.CARD_2,
                 text_color=theme.TEXT_DIM,
                 font=(self.font, 13, "bold"),
                 command=lambda k=key: self._switch_nav(k),
             )
-            btn.pack(fill="x")
+            if theme.is_xmas():
+                btn.pack(fill="x", padx=4, pady=4)
+            else:
+                btn.pack(fill="x")
             self._nav_buttons[key] = btn
             if has_badge:
                 badge = ctk.CTkLabel(
@@ -993,7 +1057,7 @@ class App:
         self._nav_update_dot = ctk.CTkLabel(
             self._nav_buttons["settings"],
             text="●",
-            text_color=theme.BLUE,
+            text_color=theme.accent("primary"),
             fg_color="transparent",
             font=(self.font, 12),
         )
@@ -1008,14 +1072,41 @@ class App:
         )
         summary.pack(side="bottom", fill="x", padx=12, pady=16)
 
-        mutex_pill = ctk.CTkFrame(summary, fg_color=theme.CHIP_RUN_BG, corner_radius=999)
-        mutex_pill.pack(anchor="w", padx=12, pady=(12, 8))
-        ctk.CTkLabel(
-            mutex_pill,
-            text="●  Mutex held",
-            font=(self.font, 12, "bold"),
-            text_color=theme.CHIP_RUN_FG,
-        ).pack(padx=10, pady=2)
+        if theme.is_xmas():
+            mutex_pill = ctk.CTkFrame(
+                summary,
+                fg_color="#183529",
+                border_width=1,
+                border_color="#2E664B",
+                corner_radius=8,
+            )
+            mutex_pill.pack(anchor="w", padx=12, pady=(16, 8))
+            ctk.CTkLabel(
+                mutex_pill,
+                text=" Mutex held",
+                image=theme.make_icon("shield_check", "#6CE3A6", size=13),
+                compound="left",
+                height=20,
+                font=(self.font, 11, "bold"),
+                text_color="#C7F2DC",
+            ).pack(padx=8, pady=3)
+        else:
+            mutex_pill = ctk.CTkFrame(
+                summary,
+                fg_color=theme.CHIP_RUN_BG,
+                border_width=0,
+                corner_radius=8,
+            )
+            mutex_pill.pack(anchor="w", padx=12, pady=(12, 8))
+            ctk.CTkLabel(
+                mutex_pill,
+                text=" Mutex held",
+                image=theme.make_icon("shield_check", theme.CHIP_RUN_FG, size=13),
+                compound="left",
+                height=20,
+                font=(self.font, 11, "bold"),
+                text_color=theme.CHIP_RUN_FG,
+            ).pack(padx=8, pady=3)
 
         self.summary_running_lbl = ctk.CTkLabel(
             summary,
@@ -1030,10 +1121,31 @@ class App:
             height=6,
             corner_radius=999,
             fg_color=theme.CARD_2,
-            progress_color=theme.GREEN,
+            progress_color=theme.accent("launch"),
         )
         self.summary_progress.set(0)
         self.summary_progress.pack(fill="x", padx=12, pady=(0, 12))
+
+        if theme.is_xmas():
+            card_bg = theme.resolve(theme.CARD)
+            side_bg = theme.resolve(theme.SIDE)
+            bdr_col = theme.resolve(theme.BORDER)
+            corner_art = ctk.CTkLabel(
+                summary,
+                text="",
+                width=94,
+                height=56,
+                image=theme_xmas.make_snow_holly_corner(
+                    94,
+                    56,
+                    bg_color=card_bg,
+                    outer_bg=side_bg,
+                    border_color=bdr_col,
+                    radius=12,
+                ),
+                fg_color="transparent",
+            )
+            corner_art.place(relx=1.0, rely=0.0, anchor="ne", x=0, y=0)
 
         # Event countdown card (e.g. Steal An Egg 5-minute event cycle)
         self._build_event_timer_card()
@@ -1042,13 +1154,30 @@ class App:
         self.content = ctk.CTkFrame(shell, fg_color=theme.BG, corner_radius=0)
         self.content.grid(row=0, column=1, sticky="nsew")
         self.content.grid_columnconfigure(0, weight=1)
-        self.content.grid_rowconfigure(1, weight=1)
-
-        self._build_command_bar()
+        if theme.is_xmas():
+            self.content.grid_rowconfigure(2, weight=1)
+            self._xmas_garland_lbl = ctk.CTkLabel(
+                self.content,
+                text="",
+                height=38,
+                fg_color=theme.BG,
+                image=theme_xmas.make_garland(920, 38, twinkle_phase=0, bg_color=theme.resolve(theme.BG)),
+            )
+            self._xmas_garland_lbl.grid(row=0, column=0, sticky="ew")
+            self._xmas_garland_w = 920
+            self.content.bind("<Configure>", self._on_content_resize_xmas)
+            if self.storage.xmas_twinkle:
+                self._start_xmas_twinkle()
+            self._build_command_bar(row_idx=1)
+            views_row = 2
+        else:
+            self.content.grid_rowconfigure(1, weight=1)
+            self._build_command_bar(row_idx=0)
+            views_row = 1
 
         # Stacked views container
         self.views_container = ctk.CTkFrame(self.content, fg_color="transparent")
-        self.views_container.grid(row=1, column=0, sticky="nsew")
+        self.views_container.grid(row=views_row, column=0, sticky="nsew")
         self.views_container.grid_columnconfigure(0, weight=1)
         self.views_container.grid_rowconfigure(0, weight=1)
 
@@ -1067,10 +1196,171 @@ class App:
 
         self._switch_nav("accounts")
 
-    def _build_command_bar(self):
+    def _add_frost_corners(
+        self,
+        card: ctk.CTkFrame,
+        *,
+        corners: tuple[str, ...] = ("tl", "tr", "bl", "br"),
+        size: int = 24,
+        outer_bg: str | None = None,
+        radius: int = 12,
+        below: tk.Widget | None = None,
+    ) -> None:
+        """Place seamless rounded frosted-ice corners on a card when Christmas skin is active.
+
+        Corners are stacked above `card._canvas` but below content widgets (`below` or all
+        existing non-canvas children) so they never clip thumbnails, buttons, or scrollbars.
+        """
+        if not theme.is_xmas():
+            return
+        card_bg = theme.resolve(theme.CARD)
+        out_bg = outer_bg or theme.resolve(theme.BG)
+        bdr_col = theme.resolve(theme.BORDER)
+        pos_map = {
+            "tl": (0.0, 0.0, "nw"),
+            "tr": (1.0, 0.0, "ne"),
+            "bl": (0.0, 1.0, "sw"),
+            "br": (1.0, 1.0, "se"),
+        }
+        canvas_child = getattr(card, "_canvas", None)
+        existing_content = [
+            w for w in card.winfo_children() if w is not canvas_child
+        ]
+        target_below = below if below is not None else (existing_content[0] if existing_content else None)
+        for c in corners:
+            if c not in pos_map:
+                continue
+            rx, ry, anc = pos_map[c]
+            lbl = ctk.CTkLabel(
+                card,
+                text="",
+                width=size,
+                height=size,
+                fg_color="transparent",
+                image=theme_xmas.make_frost_corner(
+                    size,
+                    corner=c,
+                    bg_color=card_bg,
+                    outer_bg=out_bg,
+                    border_color=bdr_col,
+                    radius=radius,
+                ),
+            )
+            lbl.place(relx=rx, rely=ry, anchor=anc, x=0, y=0)
+            if target_below is not None:
+                try:
+                    lbl.lower(target_below)
+                except Exception:
+                    pass
+        for child in existing_content:
+            try:
+                child.lift()
+            except Exception:
+                pass
+
+    def _on_content_resize_xmas(self, event=None) -> None:
+        if not theme.is_xmas() or self._xmas_garland_lbl is None:
+            return
+        try:
+            scale = ctk.ScalingTracker.get_widget_scaling(self.content) or 1.0
+            raw_w = int(round((getattr(event, "width", 0) or self.content.winfo_width()) / scale))
+        except Exception:
+            return
+        if raw_w < 100:
+            return
+        # Round to 50px steps so the cache stays compact while resizing
+        snapped = max(200, ((raw_w + 25) // 50) * 50)
+        if snapped == self._xmas_garland_w:
+            return
+        if self._xmas_garland_after is not None:
+            try:
+                self.root.after_cancel(self._xmas_garland_after)
+            except Exception:
+                pass
+        self._xmas_garland_after = self.root.after(150, lambda w=snapped: self._render_xmas_garland(w))
+
+    def _render_xmas_garland(self, width: int | None = None) -> None:
+        self._xmas_garland_after = None
+        if not theme.is_xmas() or self._xmas_garland_lbl is None or not self.root.winfo_exists():
+            return
+        w = max(200, int(width or self._xmas_garland_w or 920))
+        self._xmas_garland_w = w
+        img = theme_xmas.make_garland(
+            w,
+            38,
+            twinkle_phase=self._xmas_twinkle_phase,
+            bg_color=theme.resolve(theme.BG),
+        )
+        theme.set_cfg(self._xmas_garland_lbl, image=img)
+
+    def _start_xmas_twinkle(self) -> None:
+        self._stop_xmas_twinkle()
+        if not theme.is_xmas() or not self.storage.xmas_twinkle:
+            return
+
+        def _tick() -> None:
+            self._xmas_twinkle_after = None
+            if not self.root.winfo_exists() or not theme.is_xmas() or not self.storage.xmas_twinkle:
+                return
+            self._xmas_twinkle_phase = 1 - self._xmas_twinkle_phase
+            self._render_xmas_garland(self._xmas_garland_w)
+            self._xmas_twinkle_after = self.root.after(650, _tick)
+
+        self._xmas_twinkle_after = self.root.after(650, _tick)
+
+    def _stop_xmas_twinkle(self) -> None:
+        if self._xmas_twinkle_after is not None:
+            try:
+                self.root.after_cancel(self._xmas_twinkle_after)
+            except Exception:
+                pass
+            self._xmas_twinkle_after = None
+
+    def _sync_xmas_server_seg(self) -> None:
+        """Style active server mode text dark on gold and center the festive red bow on it."""
+        if not theme.is_xmas() or not hasattr(self, "server_seg"):
+            return
+        cur = self.server_seg_var.get()
+        vals = ("Auto", "Random", "Lowest", "Same")
+        active_btn = None
+        try:
+            bdict = getattr(self.server_seg, "_buttons_dict", {})
+            for name, b in bdict.items():
+                b.configure(text_color=theme.XMAS_GOLD_TEXT if name == cur else theme.TEXT)
+            active_btn = bdict.get(cur)
+        except Exception:
+            pass
+        if self._xmas_seg_bow is not None:
+            placed = False
+            if active_btn is not None:
+                try:
+                    self.server_seg.update_idletasks()
+                    bw = active_btn.winfo_width()
+                    if bw > 8:
+                        scale = ctk.ScalingTracker.get_widget_scaling(self.server_seg) or 1.0
+                        # CTkLabel.place() applies widget scaling to x and y, so pass logical coords
+                        cx_logical = int(
+                            round((self.server_seg.winfo_x() + active_btn.winfo_x() + bw / 2.0) / scale)
+                        )
+                        btn_top_logical = int(
+                            round((self.server_seg.winfo_y() + active_btn.winfo_y()) / scale)
+                        )
+                        bow_y = max(0, btn_top_logical - 9)
+                        self._xmas_seg_bow.place(relx=0.0, rely=0.0, x=cx_logical, y=bow_y, anchor="n")
+                        self._xmas_seg_bow.lift()
+                        placed = True
+                except Exception:
+                    placed = False
+            if not placed:
+                idx = vals.index(cur) if cur in vals else 0
+                relx = (idx + 0.5) / len(vals)
+                self._xmas_seg_bow.place(relx=relx, rely=0.0, x=0, y=0, anchor="n")
+                self._xmas_seg_bow.lift()
+
+    def _build_command_bar(self, row_idx: int = 0):
         """Top command bar: game icon + Place ID/preview + segmented server mode + Launch split button."""
         wrap = ctk.CTkFrame(self.content, fg_color="transparent")
-        wrap.grid(row=0, column=0, sticky="ew", padx=20, pady=(16, 12))
+        wrap.grid(row=row_idx, column=0, sticky="ew", padx=20, pady=(4, 12) if theme.is_xmas() else (16, 12))
 
         card = ctk.CTkFrame(
             wrap,
@@ -1082,11 +1372,18 @@ class App:
         card.pack(fill="x")
 
         inner = ctk.CTkFrame(card, fg_color="transparent")
-        inner.pack(fill="x", padx=12, pady=12)
+        inner.pack(
+            fill="x",
+            padx=16 if theme.is_xmas() else 12,
+            pady=14 if theme.is_xmas() else 12,
+        )
+
+        if theme.is_xmas():
+            self._add_frost_corners(card, corners=("tl", "tr", "bl", "br"), size=22, below=inner)
 
         # Game icon (48x48)
         self.game_icon_lbl = ctk.CTkLabel(inner, text="", image=self._game_icon_img)
-        self.game_icon_lbl.pack(side="left", padx=(0, 12))
+        self.game_icon_lbl.pack(side="left", padx=(2 if theme.is_xmas() else 0, 12), pady=1)
 
         # Game name + Change button + clean stats line (no raw Place ID input box)
         place_col = ctk.CTkFrame(inner, fg_color="transparent")
@@ -1138,57 +1435,161 @@ class App:
         self.game_meta_lbl.pack(fill="x", pady=(3, 0))
 
         # Segmented server mode control (Idea #3)
+        seg_wrap = ctk.CTkFrame(inner, fg_color="transparent")
+        seg_wrap.pack(side="left", padx=(0, 12))
         self.server_seg_var = tk.StringVar(value="Auto")
         self.server_seg = ctk.CTkSegmentedButton(
-            inner,
+            seg_wrap,
             values=["Auto", "Random", "Lowest", "Same"],
             variable=self.server_seg_var,
             command=self._on_server_mode_changed,
             height=34,
             corner_radius=8,
-            fg_color=theme.CARD_2,
-            selected_color=theme.BLUE,
-            selected_hover_color=theme.BLUE_HOVER,
-            unselected_color=theme.CARD_2,
+            fg_color=theme.XMAS_SEG_BG if theme.is_xmas() else theme.CARD_2,
+            selected_color=theme.accent("segment_selected"),
+            selected_hover_color=theme.accent_hover("segment_selected"),
+            unselected_color=theme.XMAS_SEG_BG if theme.is_xmas() else theme.CARD_2,
             unselected_hover_color=theme.HOVER,
             text_color=theme.TEXT,
             font=(self.font, 12, "bold"),
         )
-        self.server_seg.pack(side="left", padx=(0, 12))
+        self.server_seg.pack(pady=(9, 0) if theme.is_xmas() else (0, 0))
+        if theme.is_xmas():
+            self._xmas_seg_bow = ctk.CTkLabel(
+                seg_wrap,
+                text="",
+                width=34,
+                height=15,
+                fg_color="transparent",
+                image=theme_xmas.make_seg_bow(
+                    34,
+                    15,
+                    top_bg=theme.resolve(theme.CARD),
+                    rim_bg=theme.resolve(theme.CARD),
+                    bottom_bg=theme.XMAS_GOLD,
+                    split_y=9,
+                    rim_h=0,
+                ),
+            )
+            seg_wrap.bind("<Configure>", lambda _e: self.root.after_idle(self._sync_xmas_server_seg), add="+")
+            self._sync_xmas_server_seg()
+            self.root.after(60, self._sync_xmas_server_seg)
 
         # Primary Split Button: "▶ Launch all" + "▾" (Idea #4)
-        split = ctk.CTkFrame(inner, fg_color=theme.GREEN, corner_radius=8)
-        split.pack(side="right")
+        launch_bg = theme.accent("launch")
+        launch_hov = theme.accent_hover("launch")
+        split = ctk.CTkFrame(inner, fg_color=launch_bg, corner_radius=8)
+        split.pack(side="right", padx=(0, 2 if theme.is_xmas() else 0))
 
+        btn_pady = (7, 3) if theme.is_xmas() else 2
         self.btn_launch_all = ctk.CTkButton(
             split,
-            text=" Launch all",
-            image=theme.make_icon("play", "#FFFFFF", size=14),
+            text=" Launch all     " if theme.is_xmas() else " Launch all",
+            image=(
+                theme_xmas.make_sleigh_icon(18)
+                if theme.is_xmas()
+                else theme.make_icon("play", "#FFFFFF", size=14)
+            ),
             compound="left",
             height=32,
-            corner_radius=6,
-            fg_color=theme.GREEN,
-            hover_color=theme.GREEN_HOVER,
+            corner_radius=8,
+            fg_color=launch_bg,
+            hover_color=launch_hov,
             text_color="#FFFFFF",
             font=(self.font, 13, "bold"),
             command=self.launch_all,
         )
-        self.btn_launch_all.pack(side="left", padx=(3, 0), pady=2)
+        self.btn_launch_all.pack(side="left", padx=(2, 0), pady=btn_pady)
+        if theme.is_xmas():
+            spk = ctk.CTkLabel(
+                self.btn_launch_all,
+                text="",
+                width=14,
+                height=14,
+                fg_color=launch_bg,
+                image=theme_xmas.make_sparkle_icon(14, theme_xmas.XMAS_GOLD_LIGHT),
+            )
+            spk.place(relx=1.0, rely=0.50, anchor="e", x=-8)
+            theme_xmas.bind_passthrough(spk, self.btn_launch_all)
 
-        ctk.CTkFrame(split, width=1, height=20, fg_color="#16A34A").pack(side="left", pady=8)
+        ctk.CTkFrame(
+            split,
+            width=1,
+            height=18,
+            fg_color="#236140" if theme.is_xmas() else "#16A34A",
+        ).pack(side="left", pady=(10, 6) if theme.is_xmas() else 8)
 
         self.btn_launch_menu = ctk.CTkButton(
             split,
             text="",
             image=theme.make_icon("chevron_down", "#FFFFFF", size=13),
-            width=28,
+            width=30 if theme.is_xmas() else 28,
             height=32,
-            corner_radius=6,
-            fg_color=theme.GREEN,
-            hover_color=theme.GREEN_HOVER,
+            corner_radius=8,
+            fg_color=launch_bg,
+            hover_color=launch_hov,
             command=self._show_launch_split_menu,
         )
-        self.btn_launch_menu.pack(side="left", padx=(0, 3), pady=2)
+        self.btn_launch_menu.pack(side="left", padx=(0, 2), pady=btn_pady)
+
+        if theme.is_xmas():
+            card_bg = theme.resolve(theme.CARD)
+            cap_h = 12
+            snow_btn = ctk.CTkLabel(
+                split,
+                text="",
+                width=168,
+                height=cap_h,
+                fg_color="transparent",
+                image=theme_xmas.make_snow_cap(
+                    168,
+                    cap_h,
+                    corner="split",
+                    bg_color=launch_bg,
+                    outer_bg=card_bg,
+                    radius=8,
+                ),
+            )
+            snow_btn.place(x=0, y=0, anchor="nw")
+            snow_btn.lift()
+            self._xmas_launch_cap_w = 168
+
+            def _sync_launch_cap(ev=None) -> None:
+                try:
+                    scale = ctk.ScalingTracker.get_widget_scaling(split) or 1.0
+                    raw_w = getattr(ev, "width", 0) or split.winfo_width()
+                    sw = int(round(raw_w / scale))
+                except Exception:
+                    return
+                if sw < 60 or abs(sw - self._xmas_launch_cap_w) < 1:
+                    return
+                self._xmas_launch_cap_w = sw
+                cap_img = theme_xmas.make_snow_cap(
+                    sw,
+                    cap_h,
+                    corner="split",
+                    bg_color=launch_bg,
+                    outer_bg=card_bg,
+                    radius=8,
+                )
+                theme.set_cfg(snow_btn, width=sw, image=cap_img)
+                snow_btn.lift()
+
+            def _on_launch_cap_click(ev) -> None:
+                try:
+                    w_now = int(split.winfo_width() or self._xmas_launch_cap_w)
+                    scale = ctk.ScalingTracker.get_widget_scaling(split) or 1.0
+                    menu_zone = int(round(34 * scale))
+                    if ev.x >= max(0, w_now - menu_zone):
+                        self._show_launch_split_menu()
+                    else:
+                        self.launch_all()
+                except Exception:
+                    pass
+
+            split.bind("<Configure>", _sync_launch_cap, add="+")
+            snow_btn.bind("<Button-1>", _on_launch_cap_click)
+            self.root.after_idle(_sync_launch_cap)
 
     def _build_accounts_view(self):
         view = ctk.CTkFrame(self.views_container, fg_color="transparent")
@@ -1217,34 +1618,70 @@ class App:
         )
         self.search_entry.pack(side="left", padx=(16, 0))
         self.search_entry.bind("<KeyRelease>", self._on_accounts_search_key)
+        if theme.is_xmas():
+            sf = ctk.CTkLabel(
+                self.search_entry,
+                text="",
+                width=16,
+                height=16,
+                fg_color=theme.CARD_2,
+                image=theme_xmas.make_snowflake_icon(14, theme.XMAS_ICE_FG),
+            )
+            sf.place(relx=1.0, rely=0.5, anchor="e", x=-8)
+            sf.bind("<Button-1>", lambda _e: self.search_entry.focus_set())
 
         self.btn_add = ctk.CTkButton(
             toolbar,
-            text=" Add account",
-            image=theme.make_icon("plus", "#FFFFFF", size=15),
+            text=" + Add account" if theme.is_xmas() else " Add account",
+            image=(
+                theme_xmas.make_gift(18)
+                if theme.is_xmas()
+                else theme.make_icon("plus", "#FFFFFF", size=15)
+            ),
             compound="left",
             height=34,
             corner_radius=8,
-            fg_color=theme.BLUE,
-            hover_color=theme.BLUE_HOVER,
+            fg_color=theme.accent("primary"),
+            hover_color=theme.accent_hover("primary"),
+            border_width=1 if theme.is_xmas() else 0,
+            border_color="#CE4B53" if theme.is_xmas() else theme.accent("primary"),
             text_color="#FFFFFF",
             font=(self.font, 13, "bold"),
             command=self.add_account,
         )
         self.btn_add.pack(side="right")
+        if theme.is_xmas():
+            add_cap = ctk.CTkLabel(
+                self.btn_add,
+                text="",
+                width=54,
+                height=13,
+                fg_color="transparent",
+                image=theme_xmas.make_snow_cap(
+                    54,
+                    13,
+                    corner="tr",
+                    bg_color=theme.XMAS_RED,
+                    outer_bg=theme.resolve(theme.BG),
+                    border_color="#CE4B53",
+                    radius=8,
+                ),
+            )
+            add_cap.place(relx=1.0, rely=0.0, anchor="ne", x=0, y=0)
+            theme_xmas.bind_passthrough(add_cap, self.btn_add)
 
         self.btn_rejoin = ctk.CTkButton(
             toolbar,
             text=" Rejoin",
-            image=theme.make_icon("rejoin", theme.CYAN_FG, size=15),
+            image=theme.make_icon("rejoin", theme.XMAS_ICE_FG if theme.is_xmas() else theme.CYAN_FG, size=15),
             compound="left",
             height=34,
             corner_radius=8,
-            fg_color=theme.CARD_2,
-            hover_color=theme.CHIP_CYAN_BG,
+            fg_color=theme.XMAS_ICE if theme.is_xmas() else theme.CARD_2,
+            hover_color=theme.XMAS_ICE_HOVER if theme.is_xmas() else theme.CHIP_CYAN_BG,
             border_width=1,
-            border_color=theme.BORDER,
-            text_color=theme.TEXT,
+            border_color="#46728A" if theme.is_xmas() else theme.BORDER,
+            text_color="#FFFFFF" if theme.is_xmas() else theme.TEXT,
             font=(self.font, 13, "bold"),
             command=self.rejoin,
         )
@@ -1254,15 +1691,15 @@ class App:
         self.btn_hop = ctk.CTkButton(
             toolbar,
             text=" Hop selected",
-            image=theme.make_icon("hop", theme.PURPLE_FG, size=15),
+            image=theme.make_icon("hop", "#FFFFFF" if theme.is_xmas() else theme.PURPLE_FG, size=15),
             compound="left",
             height=34,
             corner_radius=8,
-            fg_color=theme.CARD_2,
-            hover_color=theme.CHIP_PURPLE_BG,
+            fg_color=theme.XMAS_BURGUNDY if theme.is_xmas() else theme.CARD_2,
+            hover_color=theme.XMAS_BURGUNDY_HOVER if theme.is_xmas() else theme.CHIP_PURPLE_BG,
             border_width=1,
-            border_color=theme.BORDER,
-            text_color=theme.TEXT,
+            border_color="#A8444B" if theme.is_xmas() else theme.BORDER,
+            text_color="#FFFFFF" if theme.is_xmas() else theme.TEXT,
             font=(self.font, 13, "bold"),
             command=self.hop_server,
         )
@@ -1282,44 +1719,145 @@ class App:
         list_card.grid_rowconfigure(2, weight=1)
 
         # Table header
-        self._table_hdr = ctk.CTkFrame(list_card, fg_color="transparent", height=36)
-        self._table_hdr.grid(row=0, column=0, sticky="ew", padx=(10, 26), pady=(6, 4))
-        self._apply_table_cols(self._table_hdr)
+        if theme.is_xmas():
+            hdr_h = 42
+            hdr_bg_hex = "#1A2C26"
+            self._table_hdr = ctk.CTkFrame(list_card, fg_color=hdr_bg_hex, corner_radius=0, height=hdr_h)
+            self._table_hdr.grid(row=0, column=0, sticky="ew")
+            self._table_hdr.grid_propagate(False)
+            self._table_hdr.grid_rowconfigure(0, weight=1)
+            # Match row column alignment (accounts_scroll padx=4 + row padx=6 = 10px left, +16 scrollbar = 26px right)
+            self._table_hdr.grid_columnconfigure(0, minsize=46, weight=0)
+            self._table_hdr.grid_columnconfigure(1, minsize=200, weight=1)
+            self._table_hdr.grid_columnconfigure(2, minsize=150, weight=0)
+            self._table_hdr.grid_columnconfigure(3, minsize=86, weight=0)
+            self._table_hdr.grid_columnconfigure(4, minsize=142, weight=0)
+            self._table_hdr.grid_columnconfigure(5, minsize=182, weight=0)
 
-        self.select_all_var = tk.BooleanVar(value=False)
-        ctk.CTkCheckBox(
-            self._table_hdr,
-            text="",
-            width=20,
-            checkbox_width=18,
-            checkbox_height=18,
-            corner_radius=4,
-            variable=self.select_all_var,
-            command=self._toggle_select_all,
-            fg_color=theme.BLUE,
-            hover_color=theme.BLUE_HOVER,
-        ).grid(row=0, column=0, sticky="w", padx=(6, 8))
-
-        self._hdr_labels: dict[int, ctk.CTkLabel] = {}
-        for col_idx, col_name in ((1, "Account"), (2, "Server"), (3, "Session"), (4, "Status")):
-            lbl = ctk.CTkLabel(
+            self._xmas_tbl_hdr_w = 880
+            hdr_bg_lbl = ctk.CTkLabel(
                 self._table_hdr,
-                text=col_name,
-                font=(self.font, 12, "bold"),
-                text_color=theme.TEXT_DIM,
-                anchor="w",
+                text="",
+                height=hdr_h,
+                fg_color="transparent",
+                image=theme_xmas.make_frosted_table_header(
+                    self._xmas_tbl_hdr_w,
+                    hdr_h,
+                    header_bg=hdr_bg_hex,
+                    outer_bg=theme.resolve(theme.BG),
+                    border_color=theme.resolve(theme.BORDER),
+                    radius=12,
+                ),
             )
-            lbl.grid(row=0, column=col_idx, sticky="w", padx=4)
-            self._hdr_labels[col_idx] = lbl
+            hdr_bg_lbl.place(x=0, y=0, relwidth=1.0, relheight=1.0)
 
-        ctk.CTkFrame(list_card, height=1, fg_color=theme.BORDER).grid(row=1, column=0, sticky="ew")
+            def _sync_tbl_hdr_bg(ev=None) -> None:
+                try:
+                    scale = ctk.ScalingTracker.get_widget_scaling(self._table_hdr) or 1.0
+                    raw_w = getattr(ev, "width", 0) or self._table_hdr.winfo_width()
+                    hw = int(round(raw_w / scale))
+                except Exception:
+                    return
+                if hw < 120 or abs(hw - self._xmas_tbl_hdr_w) < 2:
+                    return
+                self._xmas_tbl_hdr_w = hw
+                img = theme_xmas.make_frosted_table_header(
+                    hw,
+                    hdr_h,
+                    header_bg=hdr_bg_hex,
+                    outer_bg=theme.resolve(theme.BG),
+                    border_color=theme.resolve(theme.BORDER),
+                    radius=12,
+                )
+                theme.set_cfg(hdr_bg_lbl, width=hw, image=img)
 
-        self.accounts_scroll = ctk.CTkScrollableFrame(
-            list_card, fg_color="transparent", corner_radius=0
-        )
-        self.accounts_scroll.grid(row=2, column=0, sticky="nsew", padx=4, pady=4)
-        self.accounts_scroll.grid_columnconfigure(0, weight=1)
-        theme.enable_smooth_scroll(self.accounts_scroll)
+            self._table_hdr.bind("<Configure>", _sync_tbl_hdr_bg, add="+")
+            self.root.after_idle(_sync_tbl_hdr_bg)
+
+            self.select_all_var = tk.BooleanVar(value=False)
+            cb_all = ctk.CTkCheckBox(
+                self._table_hdr,
+                text="",
+                width=20,
+                height=20,
+                checkbox_width=18,
+                checkbox_height=18,
+                corner_radius=4,
+                variable=self.select_all_var,
+                command=self._toggle_select_all,
+                bg_color=hdr_bg_hex,
+                fg_color=theme.BLUE,
+                hover_color=theme.BLUE_HOVER,
+                border_color="#98ACA5",
+            )
+            cb_all.grid(row=0, column=0, sticky="w", padx=(16, 8))
+            cb_all.lift()
+
+            self._hdr_labels: dict[int, ctk.CTkLabel] = {}
+            for col_idx, col_name in ((1, "Account"), (2, "Server"), (3, "Session"), (4, "Status")):
+                lbl = ctk.CTkLabel(
+                    self._table_hdr,
+                    text=col_name,
+                    font=(self.font, 12, "bold"),
+                    text_color="#B2C6BE",
+                    fg_color=hdr_bg_hex,
+                    anchor="w",
+                )
+                lbl.grid(row=0, column=col_idx, sticky="w", padx=4)
+                lbl.lift()
+                self._hdr_labels[col_idx] = lbl
+
+            self.accounts_scroll = ctk.CTkScrollableFrame(
+                list_card, fg_color="transparent", corner_radius=0
+            )
+            self.accounts_scroll.grid(row=2, column=0, sticky="nsew", padx=4, pady=4)
+            self.accounts_scroll.grid_columnconfigure(0, weight=1)
+            theme.enable_smooth_scroll(self.accounts_scroll)
+            self._add_frost_corners(list_card, corners=("bl", "br"), size=24, below=self.accounts_scroll)
+        else:
+            self._table_hdr = ctk.CTkFrame(list_card, fg_color="transparent", height=36)
+            self._table_hdr.grid(row=0, column=0, sticky="ew", padx=(10, 26), pady=(6, 4))
+            self._apply_table_cols(self._table_hdr)
+
+            self.select_all_var = tk.BooleanVar(value=False)
+            ctk.CTkCheckBox(
+                self._table_hdr,
+                text="",
+                width=20,
+                checkbox_width=18,
+                checkbox_height=18,
+                corner_radius=4,
+                variable=self.select_all_var,
+                command=self._toggle_select_all,
+                fg_color=theme.BLUE,
+                hover_color=theme.BLUE_HOVER,
+            ).grid(row=0, column=0, sticky="w", padx=(6, 8))
+
+            self._hdr_labels: dict[int, ctk.CTkLabel] = {}
+            for col_idx, col_name in ((1, "Account"), (2, "Server"), (3, "Session"), (4, "Status")):
+                lbl = ctk.CTkLabel(
+                    self._table_hdr,
+                    text=col_name,
+                    font=(self.font, 12, "bold"),
+                    text_color=theme.TEXT_DIM,
+                    anchor="w",
+                )
+                lbl.grid(row=0, column=col_idx, sticky="w", padx=4)
+                self._hdr_labels[col_idx] = lbl
+
+            ctk.CTkFrame(
+                list_card,
+                height=1,
+                corner_radius=0,
+                fg_color=theme.BORDER,
+            ).grid(row=1, column=0, sticky="ew", padx=1)
+
+            self.accounts_scroll = ctk.CTkScrollableFrame(
+                list_card, fg_color="transparent", corner_radius=0
+            )
+            self.accounts_scroll.grid(row=2, column=0, sticky="nsew", padx=4, pady=4)
+            self.accounts_scroll.grid_columnconfigure(0, weight=1)
+            theme.enable_smooth_scroll(self.accounts_scroll)
 
     def _build_friends_view(self):
         view = ctk.CTkFrame(self.views_container, fg_color="transparent")
@@ -1368,8 +1906,8 @@ class App:
             width=102,
             height=34,
             corner_radius=8,
-            fg_color=theme.BLUE,
-            hover_color=theme.BLUE_HOVER,
+            fg_color=theme.accent("primary"),
+            hover_color=theme.accent_hover("primary"),
             text_color="#FFFFFF",
             font=(self.font, 13, "bold"),
             command=self.refresh_friends,
@@ -1438,6 +1976,7 @@ class App:
         self.friends_scroll.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
         self.friends_scroll.grid_columnconfigure(0, weight=1)
         theme.enable_smooth_scroll(self.friends_scroll)
+        self._add_frost_corners(card, size=20)
 
     def _build_saved_servers_view(self):
         view = ctk.CTkFrame(self.views_container, fg_color="transparent")
@@ -1457,8 +1996,8 @@ class App:
             compound="left",
             height=34,
             corner_radius=8,
-            fg_color=theme.BLUE,
-            hover_color=theme.BLUE_HOVER,
+            fg_color=theme.accent("primary"),
+            hover_color=theme.accent_hover("primary"),
             text_color="#FFFFFF",
             font=(self.font, 13, "bold"),
             command=self.save_current_server,
@@ -1479,6 +2018,7 @@ class App:
         self.saved_scroll.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
         self.saved_scroll.grid_columnconfigure(0, weight=1)
         theme.enable_smooth_scroll(self.saved_scroll)
+        self._add_frost_corners(card, size=20)
 
     def _build_activity_view(self):
         view = ctk.CTkFrame(self.views_container, fg_color="transparent")
@@ -1533,6 +2073,7 @@ class App:
         self.full_log_box.configure(yscrollcommand=scroll.set)
         self.full_log_box.grid(row=0, column=0, sticky="nsew", padx=(4, 0), pady=4)
         scroll.grid(row=0, column=1, sticky="ns", padx=(0, 4), pady=4)
+        self._add_frost_corners(card, size=20)
 
     def _build_settings_view(self):
         view = ctk.CTkFrame(self.views_container, fg_color="transparent")
@@ -1586,8 +2127,8 @@ class App:
             compound="left",
             height=34,
             corner_radius=8,
-            fg_color=theme.BLUE,
-            hover_color=theme.BLUE_HOVER,
+            fg_color=theme.accent("primary"),
+            hover_color=theme.accent_hover("primary"),
             text_color="#FFFFFF",
             font=(self.font, 13, "bold"),
             command=self.add_game,
@@ -1615,10 +2156,11 @@ class App:
             corner_radius=12,
         )
         card.grid(row=next_row, column=0, sticky="ew", padx=6, pady=(0, 12))
+        self._add_frost_corners(card, size=18)
         next_row += 1
 
         row1 = ctk.CTkFrame(card, fg_color="transparent")
-        row1.pack(fill="x", padx=16, pady=14)
+        row1.pack(fill="x", padx=16, pady=(14, 10))
         left1 = ctk.CTkFrame(row1, fg_color="transparent")
         left1.pack(side="left", fill="x", expand=True)
         ctk.CTkLabel(
@@ -1626,26 +2168,52 @@ class App:
         ).pack(anchor="w")
         ctk.CTkLabel(
             left1,
-            text="Switch between Dark and Light mode.",
+            text="Switch between Light, Dark, and Christmas themes.",
             font=(self.font, 12),
             text_color=theme.TEXT_DIM,
         ).pack(anchor="w")
 
-        self.theme_seg_var = tk.StringVar(value="Dark" if self.storage.theme == "dark" else "Light")
+        cur_theme_choice = (
+            "🎄 Christmas"
+            if self.storage.skin == "christmas"
+            else ("Dark" if self.storage.theme == "dark" else "Light")
+        )
+        self.theme_seg_var = tk.StringVar(value=cur_theme_choice)
         ctk.CTkSegmentedButton(
             row1,
-            values=["Light", "Dark"],
+            values=["Light", "Dark", "🎄 Christmas"],
             variable=self.theme_seg_var,
             command=self._on_theme_selected,
             height=32,
             corner_radius=8,
             fg_color=theme.CARD_2,
-            selected_color=theme.BLUE,
-            selected_hover_color=theme.BLUE_HOVER,
+            selected_color=theme.accent("primary"),
+            selected_hover_color=theme.accent_hover("primary"),
             unselected_color=theme.CARD_2,
             unselected_hover_color=theme.HOVER,
             font=(self.font, 12, "bold"),
         ).pack(side="right")
+
+        twinkle_row = ctk.CTkFrame(card, fg_color="transparent")
+        twinkle_row.pack(fill="x", padx=16, pady=(0, 14))
+        self.xmas_twinkle_var = tk.BooleanVar(value=bool(self.storage.xmas_twinkle))
+        self.xmas_twinkle_cb = ctk.CTkCheckBox(
+            twinkle_row,
+            text="Twinkling lights (Christmas only)",
+            variable=self.xmas_twinkle_var,
+            command=self._on_xmas_twinkle_toggled,
+            checkbox_width=18,
+            checkbox_height=18,
+            corner_radius=5,
+            border_width=2,
+            fg_color=theme.accent("primary"),
+            hover_color=theme.accent_hover("primary"),
+            border_color=theme.BORDER,
+            text_color=theme.TEXT if theme.is_xmas() else theme.TEXT_DIM,
+            font=(self.font, 12),
+            state="normal" if theme.is_xmas() else "disabled",
+        )
+        self.xmas_twinkle_cb.pack(side="left")
 
         # App Update Card (Hybrid in-app version updater)
         update_card = self._build_app_update_card(scroll)
@@ -3018,13 +3586,15 @@ class App:
             hud.overrideredirect(True)
             border = tk.Frame(hud, bg=accent, padx=2, pady=2)
             border.pack(fill="both", expand=True)
-            body = tk.Frame(border, bg="#14171C", padx=14, pady=7)
+            hud_bg = theme.resolve(theme.SIDE)
+            hud_fg = theme.resolve(theme.TEXT)
+            body = tk.Frame(border, bg=hud_bg, padx=14, pady=7)
             body.pack(fill="both", expand=True)
             tk.Label(
                 body,
                 text=message,
-                bg="#14171C",
-                fg="#F3F4F6",
+                bg=hud_bg,
+                fg=hud_fg,
                 font=(self.font, 11, "bold"),
             ).pack()
 
@@ -3260,28 +3830,83 @@ class App:
         self.show_toast(msg, kind="info")
         self.show_ingame_hud(f"⇄ {msg}", kind="hop", duration_ms=3200)
 
+    def _sync_xmas_nav_pill(self, key: str) -> None:
+        if not theme.is_xmas():
+            return
+        pill = self._xmas_nav_pills.get(key)
+        btn = self._nav_buttons.get(key)
+        if pill is None:
+            return
+        try:
+            scale = ctk.ScalingTracker.get_widget_scaling(pill) or 1.0
+            row_w = int(round(pill.master.winfo_width() / scale))
+            row_h = int(round(pill.master.winfo_height() / scale))
+        except Exception:
+            row_w, row_h = 0, 0
+        pw = max(160, row_w) if row_w > 40 else 188
+        ph = max(34, row_h) if row_h > 20 else 38
+        if getattr(pill, "_last_pill_size", None) == (pw, ph) and pill.winfo_manager():
+            return
+        setattr(pill, "_last_pill_size", (pw, ph))
+        pill_img = theme_xmas.make_dashed_pill(
+            pw,
+            ph,
+            fill=theme.XMAS_RED,
+            dash_color=theme.SNOW,
+            bg_color=theme.resolve(theme.SIDE),
+            radius=9,
+        )
+        theme.set_cfg(pill, width=pw, height=ph, image=pill_img)
+        pill.place(x=0, y=0, relwidth=1.0, relheight=1.0)
+        if btn is not None:
+            pill.lower(btn)
+            btn.lift()
+
     def _style_nav_item(self, key: str, is_active: bool) -> None:
         btn = self._nav_buttons.get(key)
+        is_xmas = theme.is_xmas()
+        if is_xmas:
+            pill = self._xmas_nav_pills.get(key)
+            if pill is not None:
+                if is_active:
+                    self._sync_xmas_nav_pill(key)
+                else:
+                    pill.place_forget()
         if btn is not None:
             ico_name = self._nav_icon_names.get(key, "dot")
-            theme.set_cfg(
-                btn,
-                fg_color=theme.CARD_2 if is_active else "transparent",
-                text_color=theme.TEXT if is_active else theme.TEXT_DIM,
-                image=theme.make_icon(ico_name, theme.BLUE_FG if is_active else theme.TEXT_DIM, size=16),
-            )
+            if is_xmas and is_active:
+                theme.set_cfg(
+                    btn,
+                    fg_color=theme.XMAS_RED,
+                    hover_color=theme.XMAS_RED_HOVER,
+                    text_color="#FFFFFF",
+                    image=theme.make_icon(ico_name, "#FFFFFF", size=16),
+                )
+            else:
+                theme.set_cfg(
+                    btn,
+                    fg_color=(theme.CARD_2 if is_active else "transparent"),
+                    hover_color=theme.CARD_2,
+                    text_color=theme.TEXT if is_active else theme.TEXT_DIM,
+                    image=theme.make_icon(ico_name, theme.BLUE_FG if is_active else theme.TEXT_DIM, size=16),
+                )
         badge = self._nav_badges.get(key)
         if badge is not None:
-            theme.set_cfg(
-                badge,
-                fg_color=theme.CARD_2 if is_active else theme.SIDE,
-                text_color=theme.TEXT if is_active else theme.TEXT_DIM,
-            )
+            if is_xmas and is_active:
+                theme.set_cfg(badge, fg_color=theme.XMAS_RED, text_color="#FFFFFF")
+            else:
+                theme.set_cfg(
+                    badge,
+                    fg_color=theme.CARD_2 if is_active else theme.SIDE,
+                    text_color=theme.TEXT if is_active else theme.TEXT_DIM,
+                )
         if key == "farm" and hasattr(self, "_nav_farm_dot"):
-            theme.set_cfg(
-                self._nav_farm_dot,
-                fg_color=theme.CARD_2 if is_active else theme.SIDE,
+            dot_bg = (
+                theme.XMAS_RED
+                if (is_xmas and is_active)
+                else (theme.CARD_2 if is_active else theme.SIDE)
             )
+            theme.set_cfg(self._nav_farm_dot, fg_color=dot_bg)
 
     def _switch_nav(self, key: str):
         if key == self._active_nav:
@@ -3332,9 +3957,14 @@ class App:
         if not hasattr(self, "_nav_farm_dot"):
             return
         if running:
+            dot_bg = (
+                theme.XMAS_RED
+                if (theme.is_xmas() and self._active_nav == "farm")
+                else (theme.CARD_2 if self._active_nav == "farm" else theme.SIDE)
+            )
             theme.set_cfg(
                 self._nav_farm_dot,
-                fg_color=theme.CARD_2 if self._active_nav == "farm" else theme.SIDE,
+                fg_color=dot_bg,
             )
             if not self._nav_farm_dot.winfo_manager():
                 self._nav_farm_dot.place(relx=0.92, rely=0.5, anchor="e")
@@ -3343,8 +3973,96 @@ class App:
                 self._nav_farm_dot.place_forget()
 
     # ---------- theme ----------
+    def _restart_app(self) -> None:
+        """Cleanly release mutex/farm and relaunch the application (frozen or source mode)."""
+        def _relaunch() -> None:
+            try:
+                flags = getattr(subprocess, "DETACHED_PROCESS", 0)
+                if getattr(sys, "frozen", False):
+                    cmd = [sys.executable]
+                else:
+                    main_py = Path(__file__).resolve().parent / "main.py"
+                    cmd = [sys.executable, str(main_py)]
+                subprocess.Popen(cmd, creationflags=flags, close_fds=True)
+            except Exception as exc:
+                self._append_log(f"[Theme] Failed to relaunch: {exc}")
+                return
+            if self._close_handler is not None:
+                self._close_handler()
+            else:
+                self.farm.shutdown()
+                self.root.destroy()
+
+        self.root.after(150, _relaunch)
+
+    def _on_xmas_twinkle_toggled(self) -> None:
+        enabled = bool(self.xmas_twinkle_var.get())
+        self.storage.xmas_twinkle = enabled
+        try:
+            self.storage.save()
+        except Exception as e:
+            self._append_log(f"Could not save twinkle preference: {e}")
+        if enabled:
+            self._start_xmas_twinkle()
+        else:
+            self._stop_xmas_twinkle()
+            self._xmas_twinkle_phase = 0
+            self._render_xmas_garland(self._xmas_garland_w)
+
+    def _maybe_show_xmas_hint(self) -> None:
+        if not self.root.winfo_exists():
+            return
+        if self.storage.skin != "default":
+            return
+        today = datetime.date.today()
+        in_season = (today.month == 12) or (today.month == 1 and today.day <= 6)
+        if not in_season or self.storage.xmas_hint_shown_year == today.year:
+            return
+        self.storage.xmas_hint_shown_year = today.year
+        try:
+            self.storage.save()
+        except Exception:
+            pass
+        self.show_toast("🎄 Christmas theme available in Settings → Appearance", kind="info")
+
     def _on_theme_selected(self, choice: str):
+        want_xmas = choice == "🎄 Christmas"
+        if want_xmas:
+            if self.storage.skin == "christmas":
+                return
+            self.storage.skin = "christmas"
+            try:
+                self.storage.save()
+            except Exception as e:
+                self._append_log(f"Could not save theme preference: {e}")
+            if messagebox.askyesno(
+                "Restart required",
+                "Restart now to apply the Christmas theme?",
+                parent=self.root,
+            ):
+                self._restart_app()
+            else:
+                self.show_toast("Christmas theme saved — restart to apply.", kind="info")
+            return
+
         new_mode = "dark" if choice == "Dark" else "light"
+        if self.storage.skin == "christmas":
+            self.storage.skin = "default"
+            self.storage.theme = new_mode
+            try:
+                self.storage.save()
+            except Exception as e:
+                self._append_log(f"Could not save theme preference: {e}")
+            if messagebox.askyesno(
+                "Restart required",
+                f"Restart now to switch back to {choice} theme?",
+                parent=self.root,
+            ):
+                self._restart_app()
+            else:
+                self.show_toast(f"{choice} theme saved — restart to apply.", kind="info")
+            return
+
         if new_mode != self.storage.theme:
             self.toggle_theme()
 
@@ -3826,7 +4544,7 @@ class App:
         cache_key = f"{acc.id}:{bool(raw)}:{acc.label[:1]}"
         if cache_key not in self._avatar_imgs:
             self._avatar_imgs[cache_key] = theme.make_avatar_image(
-                raw, acc.label, theme.avatar_color(acc.id), size=36
+                raw, acc.label, theme.avatar_color(acc.id), size=36, seed=acc.id
             )
         return self._avatar_imgs[cache_key]
 
@@ -4266,11 +4984,11 @@ class App:
         more_btn = ctk.CTkButton(
             acts,
             text="",
-            image=theme.make_icon("more", theme.TEXT_DIM, size=15),
+            image=theme.make_icon("more", theme.TEXT if theme.is_xmas() else theme.TEXT_DIM, size=15),
             width=32,
             height=30,
             corner_radius=8,
-            fg_color="transparent",
+            fg_color=theme.CARD_2 if theme.is_xmas() else "transparent",
             hover_color=theme.HOVER,
             border_width=1,
             border_color=theme.BORDER,
@@ -4287,7 +5005,7 @@ class App:
                 width=32,
                 height=30,
                 corner_radius=8,
-                fg_color="transparent",
+                fg_color=theme.CARD_2 if theme.is_xmas() else "transparent",
                 hover_color=hov,
                 border_width=1,
                 border_color=theme.BORDER,
@@ -4424,7 +5142,18 @@ class App:
         theme.set_cfg(refs["sess_lbl"], text=sess_text)
 
         chip_bg, chip_fg, chip_text = self._status_chip_style(status)
-        theme.set_cfg(refs["chip"], fg_color=chip_bg)
+        if theme.is_xmas():
+            if status == RUNNING:
+                chip_bdr = theme.XMAS_CHIP_RUN_BORDER
+            elif status == LAUNCHING:
+                chip_bdr = theme.XMAS_CHIP_LCH_BORDER
+            elif status in (ERROR, EXPIRED):
+                chip_bdr = theme.XMAS_CHIP_ERR_BORDER
+            else:
+                chip_bdr = theme.XMAS_CHIP_IDL_BORDER
+            theme.set_cfg(refs["chip"], fg_color=chip_bg, border_width=1, border_color=chip_bdr)
+        else:
+            theme.set_cfg(refs["chip"], fg_color=chip_bg)
         theme.set_cfg(refs["chip_lbl"], text=chip_text, text_color=chip_fg)
 
         if refs["is_running"] != is_running:
@@ -4474,11 +5203,11 @@ class App:
         card.pack(side="bottom", fill="x", padx=12, pady=(0, 0))
 
         head = ctk.CTkFrame(card, fg_color="transparent")
-        head.pack(fill="x", padx=12, pady=(10, 0))
+        head.pack(fill="x", padx=12, pady=(17 if theme.is_xmas() else 10, 0))
         ctk.CTkLabel(
             head,
             text=" All eggs reset",
-            image=theme.make_icon("clock", theme.BLUE_FG, size=14),
+            image=theme.make_icon("clock", theme.XMAS_ICE_FG if theme.is_xmas() else theme.BLUE_FG, size=14),
             compound="left",
             height=18,
             font=(self.font, 12, "bold"),
@@ -4493,23 +5222,113 @@ class App:
         )
         self.event_period_lbl.pack(side="right")
 
+        time_row = ctk.CTkFrame(card, fg_color="transparent")
+        time_row.pack(fill="x", padx=12, pady=(2, 4))
         self.event_time_lbl = ctk.CTkLabel(
-            card,
+            time_row,
             text="in --",
             font=(self.font, 22, "bold"),
             text_color=theme.TEXT,
         )
-        self.event_time_lbl.pack(anchor="w", padx=12, pady=(2, 4))
+        self.event_time_lbl.pack(side="left")
+        if theme.is_xmas():
+            ctk.CTkLabel(
+                time_row,
+                text="",
+                image=theme_xmas.make_snowflake_icon(18, theme.XMAS_ICE_FG),
+                fg_color="transparent",
+            ).pack(side="right")
 
-        self.event_progress = ctk.CTkProgressBar(
-            card,
-            height=6,
-            corner_radius=999,
-            fg_color=theme.CARD_2,
-            progress_color=theme.BLUE,
-        )
-        self.event_progress.set(0)
-        self.event_progress.pack(fill="x", padx=12, pady=(0, 12))
+        if theme.is_xmas():
+            self._xmas_event_bar_w = 164
+            self._xmas_event_bar = ctk.CTkLabel(
+                card,
+                text="",
+                height=10,
+                fg_color="transparent",
+                image=theme_xmas.make_candy_cane_bar(
+                    self._xmas_event_bar_w,
+                    10,
+                    0.0,
+                    track_color=theme.resolve(theme.CARD_2),
+                    bg_color=theme.resolve(theme.CARD),
+                ),
+            )
+            self._xmas_event_bar.pack(fill="x", padx=12, pady=(4, 12))
+            self.event_progress = None
+
+            def _sync_event_bar_w(ev=None) -> None:
+                try:
+                    scale = ctk.ScalingTracker.get_widget_scaling(card) or 1.0
+                    cw = int(round((getattr(ev, "width", 0) or card.winfo_width()) / scale))
+                except Exception:
+                    return
+                inner_w = max(80, cw - 26)
+                if cw < 60 or abs(inner_w - self._xmas_event_bar_w) < 2:
+                    return
+                self._xmas_event_bar_w = inner_w
+                self._xmas_event_pct = -1  # force redraw at exact width
+                period = max(10, int(self.storage.event_period or 300))
+                rem = self._event_remaining()
+                frac_now = max(0.0, min(1.0, 1.0 - (rem / period)))
+                bar_img = theme_xmas.make_candy_cane_bar(
+                    self._xmas_event_bar_w,
+                    10,
+                    frac_now,
+                    track_color=theme.resolve(theme.CARD_2),
+                    bg_color=theme.resolve(theme.CARD),
+                )
+                theme.set_cfg(self._xmas_event_bar, width=self._xmas_event_bar_w, image=bar_img)
+
+            card.bind("<Configure>", _sync_event_bar_w, add="+")
+            self.root.after_idle(_sync_event_bar_w)
+            card_bg = theme.resolve(theme.CARD)
+            side_bg = theme.resolve(theme.SIDE)
+            bdr_col = theme.resolve(theme.BORDER)
+            cap_e_l = ctk.CTkLabel(
+                card,
+                text="",
+                width=74,
+                height=15,
+                fg_color="transparent",
+                image=theme_xmas.make_snow_cap(
+                    74,
+                    15,
+                    corner="tl",
+                    bg_color=card_bg,
+                    outer_bg=side_bg,
+                    border_color=bdr_col,
+                    radius=12,
+                ),
+            )
+            cap_e_l.place(relx=0.0, rely=0.0, anchor="nw", x=0, y=0)
+            cap_e_r = ctk.CTkLabel(
+                card,
+                text="",
+                width=60,
+                height=14,
+                fg_color="transparent",
+                image=theme_xmas.make_snow_cap(
+                    60,
+                    14,
+                    corner="tr",
+                    bg_color=card_bg,
+                    outer_bg=side_bg,
+                    border_color=bdr_col,
+                    radius=12,
+                ),
+            )
+            cap_e_r.place(relx=1.0, rely=0.0, anchor="ne", x=0, y=0)
+        else:
+            self.event_progress = ctk.CTkProgressBar(
+                card,
+                height=6,
+                corner_radius=999,
+                fg_color=theme.CARD_2,
+                progress_color=theme.BLUE,
+            )
+            self.event_progress.set(0)
+            self.event_progress.pack(fill="x", padx=12, pady=(0, 12))
 
         self._event_last_remaining: int | None = None
         self._tick_event_timer()
@@ -4525,17 +5344,32 @@ class App:
         period = max(10, int(self.storage.event_period or 300))
         remaining = self._event_remaining()
         urgent = remaining <= 30
+        frac = max(0.0, min(1.0, 1.0 - (remaining / period)))
         try:
             theme.set_cfg(
                 self.event_time_lbl,
                 text=f"in {_format_countdown(remaining)}",
-                text_color=theme.AMBER if urgent else theme.TEXT,
+                text_color=(theme.XMAS_GOLD if theme.is_xmas() else theme.AMBER) if urgent else theme.TEXT,
             )
-            theme.set_cfg(
-                self.event_progress,
-                progress_color=theme.AMBER if urgent else theme.BLUE,
-            )
-            theme.set_progress(self.event_progress, 1.0 - (remaining / period))
+            if self._xmas_event_bar is not None:
+                pct = int(round(frac * 100))
+                if pct != self._xmas_event_pct:
+                    self._xmas_event_pct = pct
+                    bar_w = getattr(self, "_xmas_event_bar_w", 164)
+                    bar_img = theme_xmas.make_candy_cane_bar(
+                        bar_w,
+                        10,
+                        frac,
+                        track_color=theme.resolve(theme.CARD_2),
+                        bg_color=theme.resolve(theme.CARD),
+                    )
+                    theme.set_cfg(self._xmas_event_bar, image=bar_img)
+            elif self.event_progress is not None:
+                theme.set_cfg(
+                    self.event_progress,
+                    progress_color=theme.AMBER if urgent else theme.BLUE,
+                )
+                theme.set_progress(self.event_progress, frac)
         except Exception:
             pass
         last = self._event_last_remaining
@@ -4781,6 +5615,7 @@ class App:
                 dname,
                 theme.avatar_color(uname or str(fid)),
                 size=36,
+                seed=str(fid),
             )
             self._friends_avatar_imgs[fid] = av_img
         theme.set_cfg(refs["av_lbl"], image=av_img)
@@ -5728,6 +6563,8 @@ class App:
 
     def _on_server_mode_changed(self, _choice: str) -> None:
         """Warm standby server pool when the user switches Server Mode while clients are running."""
+        if theme.is_xmas():
+            self._sync_xmas_server_seg()
         running_id = next((a.id for a in self.storage.accounts if self.status.get(a.id) == RUNNING), None)
         place_id = launcher.parse_place_id(self.place_var.get())
         if running_id and place_id:
