@@ -191,3 +191,55 @@ def test_storage_skin_roundtrip_and_legacy_fallback(tmp_path: Path):
 def test_patch_packager_includes_theme_xmas():
     rels = [rel for _, rel in collect_patch_files(ROOT)]
     assert "theme_xmas.py" in rels
+
+
+def test_snow_card_bg_overlay_and_transparent_candy_bar():
+    bg1 = theme_xmas.render_snow_card_bg_pil(188, 104)
+    bg2 = theme_xmas.render_snow_card_bg_pil(188, 104)
+    assert bg1.mode == "RGBA"
+    assert bg1.size == (188, 104)
+    assert bg1 is bg2
+
+    ov1 = theme_xmas.render_snow_card_overlay_pil(188, 104)
+    ov2 = theme_xmas.render_snow_card_overlay_pil(188, 104)
+    assert ov1.mode == "RGBA"
+    assert ov1.size == (188, 104)
+    assert ov1 is ov2
+    # Center of the overlay must stay fully transparent so snow & text show through
+    assert ov1.getpixel((94, 52))[3] == 0
+    # Outer corner pixel is opaque outer_bg to clip snowflakes to rounded corners
+    assert ov1.getpixel((0, 0))[3] == 255
+
+    # Transparent-corner candy-cane bar for compositing over live snow
+    bar = theme_xmas.render_candy_cane_bar_pil(164, 10, 0.65, bg_color=None)
+    assert bar.mode == "RGBA"
+    assert bar.size == (164, 10)
+    assert bar.getpixel((0, 0))[3] <= 8
+
+
+@pytest.mark.parametrize("kind", ["dot", "crystal"])
+@pytest.mark.parametrize("tint", ["white", "ice", "gold"])
+def test_snow_particle_renderer_and_cache(kind: str, tint: str):
+    p1 = theme_xmas.render_snow_particle_pil(8, kind=kind, alpha=200, tint=tint)
+    p2 = theme_xmas.render_snow_particle_pil(8, kind=kind, alpha=200, tint=tint)
+    assert p1.mode == "RGBA"
+    assert p1.size == (8, 8)
+    assert p1 is p2
+    assert p1.getbbox() is not None
+
+
+def test_snowflake_physics_fall_sway_respawn_and_fade():
+    flakes = theme_xmas.create_snowflakes(188, 104, count=22, seed=42)
+    assert len(flakes) == 22
+    tiers = {f.tier for f in flakes}
+    assert tiers == {0, 1, 2}
+
+    # Place one flake near bottom to verify clean respawn at top + fade envelope
+    flakes[0].y = 100.0
+    prev_y_mid = flakes[10].y
+    theme_xmas.step_snowflakes(flakes, 0.2, 188, 104, wind_time=1.0, speed_mult=1.0)
+    assert flakes[0].y < 20.0
+    assert flakes[10].y != prev_y_mid
+    for f in flakes:
+        assert 0.0 <= f.opacity <= 1.0
+        assert 4.0 <= f.x <= 184.0

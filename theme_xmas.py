@@ -6,12 +6,16 @@ edges stay crisp on high-DPI Windows displays without shipping heavy PNG assets.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hashlib
 import math
+import random
+import time
+import tkinter as tk
 from typing import Any
 
 import customtkinter as ctk
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageTk
 
 # Shared caches: PIL images (for headless unit tests) and CTkImages (for UI)
 _PIL_CACHE: dict[tuple[Any, ...], Image.Image] = {}
@@ -1598,14 +1602,14 @@ def render_candy_cane_bar_pil(
     fraction: float = 0.5,
     *,
     track_color: str = CARD_2_DARK,
-    bg_color: str = CARD_DARK,
+    bg_color: str | None = CARD_DARK,
 ) -> Image.Image:
     """Render a 4x supersampled glossy 3D peppermint candy-cane progress bar."""
     w = max(12, int(width))
     h = max(4, int(height))
     frac = max(0.0, min(1.0, float(fraction)))
     pct = int(round(frac * 100))
-    key = ("candy_bar", w, h, pct, track_color, bg_color)
+    key = ("candy_bar", w, h, pct, track_color, bg_color or "")
     cached = _PIL_CACHE.get(key)
     if cached is not None:
         return cached
@@ -1614,7 +1618,8 @@ def render_candy_cane_bar_pil(
     sw, sh = w * scale, h * scale
     rad = sh // 2
 
-    canvas = Image.new("RGBA", (sw, sh), _hex_rgba(bg_color, 255))
+    base_fill = _hex_rgba(bg_color, 255) if bg_color else (0, 0, 0, 0)
+    canvas = Image.new("RGBA", (sw, sh), base_fill)
     draw = ImageDraw.Draw(canvas)
 
     # Recessed pill track with subtle frosted pine inner rim
@@ -1933,3 +1938,852 @@ def bind_passthrough(overlay: ctk.CTkLabel, target: Any) -> None:
             pass
 
     overlay.bind("<Button-1>", _forward)
+
+
+# ---------------------------------------------------------------------------
+# 12. Animated Snowfall ("Snow Down") Event Timer Card
+# ---------------------------------------------------------------------------
+
+def render_snow_card_bg_pil(
+    width: int,
+    height: int = 104,
+    *,
+    bg_color: str = CARD_DARK,
+    outer_bg: str = SIDE_DARK,
+    border_color: str = "#2B4239",
+    radius: int = 12,
+) -> Image.Image:
+    """Render the winter-atmosphere rounded background for the snowfall event card.
+
+    Draws at 2x supersampling with a deep evergreen base, a gentle cool winter mist
+    under the top snowdrifts, and a whisper of soft frost along the bottom inner rim.
+    """
+    w = max(60, int(width))
+    h = max(48, int(height))
+    rad = max(0, int(radius))
+    key = ("snow_card_bg", w, h, bg_color, outer_bg, border_color, rad)
+    cached = _PIL_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    scale = 2
+    sw, sh = w * scale, h * scale
+    srad = min(rad * scale, sw // 2, sh // 2)
+
+    canvas = Image.new("RGBA", (sw, sh), _hex_rgba(outer_bg, 255))
+    card_mask = Image.new("L", (sw, sh), 0)
+    ImageDraw.Draw(card_mask).rounded_rectangle((0, 0, sw - 1, sh - 1), radius=srad, fill=255)
+
+    br, bg_g, bb, _ = _hex_rgba(bg_color, 255)
+    interior = Image.new("RGBA", (sw, sh), (br, bg_g, bb, 255))
+    idraw = ImageDraw.Draw(interior)
+
+    # Subtle wintry sky-frost gradient near the top fading seamlessly into card_bg
+    top_band = max(1, int(sh * 0.44))
+    for ry in range(top_band):
+        t = (1.0 - ry / float(top_band)) ** 1.7
+        r = max(0, min(255, int(round(br + t * 8))))
+        g = max(0, min(255, int(round(bg_g + t * 14))))
+        b = max(0, min(255, int(round(bb + t * 16))))
+        idraw.line([(0, ry), (sw - 1, ry)], fill=(r, g, b, 255))
+
+    # Very subtle icy glow mist under both top snow caps
+    mist = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+    mdraw = ImageDraw.Draw(mist)
+    mdraw.ellipse((-sw * 0.05, -sh * 0.16, sw * 0.48, sh * 0.34), fill=(176, 224, 240, 26))
+    mdraw.ellipse((sw * 0.56, -sh * 0.16, sw * 1.05, sh * 0.32), fill=(176, 224, 240, 22))
+    # Delicate settled frost sheen hugging the bottom inner rim
+    mdraw.ellipse((sw * 0.04, sh * 0.86, sw * 0.96, sh * 1.12), fill=(210, 238, 248, 28))
+    mist = mist.filter(ImageFilter.GaussianBlur(radius=max(4.0, sh * 0.07)))
+    interior.alpha_composite(mist)
+
+    canvas.paste(interior, (0, 0), card_mask)
+
+    if border_color:
+        ImageDraw.Draw(canvas).rounded_rectangle(
+            (0, 0, sw - 1, sh - 1),
+            radius=srad,
+            outline=_hex_rgba(border_color, 255),
+            width=max(2, scale),
+        )
+
+    out = canvas.resize((w, h), Image.Resampling.LANCZOS)
+    _PIL_CACHE[key] = out
+    return out
+
+
+def render_snow_card_overlay_pil(
+    width: int,
+    height: int = 104,
+    *,
+    outer_bg: str = SIDE_DARK,
+    border_color: str = "#2B4239",
+    radius: int = 12,
+) -> Image.Image:
+    """Render the transparent-interior top frame overlay for the snowfall event card.
+
+    Provides:
+    1. Pixel-perfect rounded-corner clip mask in `outer_bg` so falling flakes stay
+       strictly inside the rounded silhouette.
+    2. Crisp continuous 1px card border.
+    3. Plump billowy top-left and top-right snow caps with cool shading & soft cast
+       shadow so snowflakes appear to emerge naturally from underneath the snowdrifts.
+    """
+    w = max(60, int(width))
+    h = max(48, int(height))
+    rad = max(0, int(radius))
+    key = ("snow_card_overlay", w, h, outer_bg, border_color, rad)
+    cached = _PIL_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    scale = 2
+    sw, sh = w * scale, h * scale
+    srad = min(rad * scale, sw // 2, sh // 2)
+
+    # 1. Outer rounded-corner clip mask (opaque outside rounded rect, fully transparent inside)
+    canvas = Image.new("RGBA", (sw, sh), _hex_rgba(outer_bg, 255))
+    inner_hole = Image.new("L", (sw, sh), 255)
+    ImageDraw.Draw(inner_hole).rounded_rectangle((0, 0, sw - 1, sh - 1), radius=srad, fill=0)
+    canvas.putalpha(inner_hole)
+
+    # 2. Crisp continuous 1px card border
+    if border_color:
+        b_layer = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+        ImageDraw.Draw(b_layer).rounded_rectangle(
+            (0, 0, sw - 1, sh - 1),
+            radius=srad,
+            outline=_hex_rgba(border_color, 255),
+            width=max(2, scale),
+        )
+        canvas.alpha_composite(b_layer)
+
+    # 3. Plump billowy snow caps perched cleanly on top-left and top-right corners
+    snow_layer = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+    sdraw = ImageDraw.Draw(snow_layer)
+
+    cap_h = max(14 * scale, int(sh * 0.165))
+    cap_l_w = min(int(sw * 0.43), int(80 * scale))
+    cap_r_w = min(int(sw * 0.35), int(66 * scale))
+
+    snow_main = _hex_rgba(SNOW, 255)
+    snow_shade = (182, 208, 222, 232)
+    snow_hi = (255, 255, 255, 255)
+    drop_shadow = (10, 22, 18, 95)
+
+    def _draw_cap_mounds(mounds: list[tuple[float, float, float, float]]) -> None:
+        sh_drop = max(2, int(2.4 * scale))
+        sh_off = max(1, int(1.4 * scale))
+        for cx, cy, rx, ry in mounds:
+            sdraw.ellipse((cx - rx, cy - ry + sh_drop, cx + rx, cy + ry + sh_drop), fill=drop_shadow)
+        for cx, cy, rx, ry in mounds:
+            sdraw.ellipse((cx - rx, cy - ry + sh_off, cx + rx, cy + ry + sh_off), fill=snow_shade)
+        for cx, cy, rx, ry in mounds:
+            sdraw.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=snow_main)
+        for cx, cy, rx, ry in mounds:
+            sdraw.ellipse((cx - rx * 0.72, cy - ry * 0.78, cx + rx * 0.72, cy + ry * 0.12), fill=snow_hi)
+
+    # Left billowy snowbank hugging the top-left rounded corner cleanly
+    _draw_cap_mounds([
+        (cap_l_w * 0.13, cap_h * 0.62, cap_l_w * 0.10, cap_h * 0.28),
+        (cap_l_w * 0.29, cap_h * 0.40, cap_l_w * 0.21, cap_h * 0.34),
+        (cap_l_w * 0.54, cap_h * 0.32, cap_l_w * 0.21, cap_h * 0.26),
+        (cap_l_w * 0.78, cap_h * 0.22, cap_l_w * 0.17, cap_h * 0.16),
+    ])
+
+    # Right billowy snowbank hugging the top-right rounded corner cleanly
+    rx0 = sw - cap_r_w
+    _draw_cap_mounds([
+        (rx0 + cap_r_w * 0.22, cap_h * 0.22, cap_r_w * 0.17, cap_h * 0.16),
+        (rx0 + cap_r_w * 0.46, cap_h * 0.32, cap_r_w * 0.21, cap_h * 0.26),
+        (rx0 + cap_r_w * 0.71, cap_h * 0.40, cap_r_w * 0.21, cap_h * 0.34),
+        (rx0 + cap_r_w * 0.87, cap_h * 0.62, cap_r_w * 0.10, cap_h * 0.28),
+    ])
+
+    # Subtle frosty rim along the bottom inner curve for a cozy snow-globe feel
+    rim = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+    rdraw = ImageDraw.Draw(rim)
+    rdraw.ellipse((sw * 0.04, sh - 5 * scale, sw * 0.96, sh + 5 * scale), fill=(218, 240, 250, 34))
+    rim = rim.filter(ImageFilter.GaussianBlur(radius=max(2.0, 2.6 * scale)))
+    rim_mask = Image.new("L", (sw, sh), 0)
+    ImageDraw.Draw(rim_mask).rounded_rectangle(
+        (scale, scale, sw - 1 - scale, sh - 1 - scale),
+        radius=max(1, srad - scale),
+        fill=255,
+    )
+    rim_clipped = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+    rim_clipped.paste(rim, (0, 0), rim_mask)
+    canvas.alpha_composite(rim_clipped)
+
+    canvas.alpha_composite(snow_layer)
+    out = canvas.resize((w, h), Image.Resampling.LANCZOS)
+    _PIL_CACHE[key] = out
+    return out
+
+
+def render_snow_particle_pil(
+    diameter: int = 6,
+    *,
+    kind: str = "dot",
+    alpha: int = 220,
+    tint: str = "white",
+) -> Image.Image:
+    """Render an anti-aliased RGBA falling-snow sprite ('dot' or 6-point 'crystal').
+
+    Cached by parameters so the live canvas animation creates zero Pillow images per frame.
+    """
+    d = max(3, int(diameter))
+    k = "crystal" if kind == "crystal" else "dot"
+    a = max(0, min(255, int(alpha)))
+    t = tint if tint in ("white", "ice", "gold") else "white"
+    key = ("snow_particle", d, k, a, t)
+    cached = _PIL_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    palette = {
+        "white": ((248, 253, 255), (195, 230, 245)),
+        "ice": ((214, 238, 248), (156, 206, 224)),
+        "gold": ((255, 242, 194), (242, 198, 108)),
+    }
+    core_rgb, halo_rgb = palette[t]
+
+    scale = 4
+    s = d * scale
+    cx = cy = s / 2.0
+    canvas = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+
+    if k == "crystal":
+        # Soft outer winter glow halo
+        halo = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+        hdraw = ImageDraw.Draw(halo)
+        hr = s * 0.36
+        hdraw.ellipse((cx - hr, cy - hr, cx + hr, cy + hr), fill=(*halo_rgb, int(a * 0.38)))
+        halo = halo.filter(ImageFilter.GaussianBlur(radius=max(1.2, s * 0.08)))
+        canvas.alpha_composite(halo)
+
+        draw = ImageDraw.Draw(canvas)
+        sw_main = max(2, int(round(s * 0.075)))
+        sw_br = max(1, int(round(s * 0.055)))
+        r_arm = s * 0.38
+        r_br = s * 0.13
+        col = (*core_rgb, a)
+        for deg in (0, 60, 120, 180, 240, 300):
+            rad_a = math.radians(deg)
+            ex, ey = cx + r_arm * math.cos(rad_a), cy + r_arm * math.sin(rad_a)
+            draw.line([(cx, cy), (ex, ey)], fill=col, width=sw_main)
+            bx, by = cx + r_arm * 0.58 * math.cos(rad_a), cy + r_arm * 0.58 * math.sin(rad_a)
+            for delta in (-45, 45):
+                brad = math.radians(deg + delta)
+                draw.line(
+                    [(bx, by), (bx + r_br * math.cos(brad), by + r_br * math.sin(brad))],
+                    fill=col,
+                    width=sw_br,
+                )
+        cr = s * 0.09
+        draw.ellipse((cx - cr, cy - cr, cx + cr, cy + cr), fill=(255, 255, 255, a))
+    else:
+        # Soft-glow snow orb with bright core and gentle feathered halo
+        halo = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+        hdraw = ImageDraw.Draw(halo)
+        hr = s * 0.38
+        hdraw.ellipse((cx - hr, cy - hr, cx + hr, cy + hr), fill=(*halo_rgb, int(a * 0.52)))
+        halo = halo.filter(ImageFilter.GaussianBlur(radius=max(1.0, s * 0.10)))
+        canvas.alpha_composite(halo)
+
+        core = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+        cdraw = ImageDraw.Draw(core)
+        cr = s * 0.25
+        cdraw.ellipse((cx - cr, cy - cr, cx + cr, cy + cr), fill=(*core_rgb, a))
+        core = core.filter(ImageFilter.GaussianBlur(radius=max(0.5, s * 0.04)))
+        canvas.alpha_composite(core)
+
+    out = canvas.resize((d, d), Image.Resampling.LANCZOS)
+    _PIL_CACHE[key] = out
+    return out
+
+
+@dataclass
+class SnowflakeState:
+    """Mutable state for a single parallax falling snowflake."""
+
+    x: float
+    y: float
+    base_x: float
+    vy: float
+    sway_amp: float
+    sway_freq: float
+    sway_phase: float
+    tier: int  # 0=far mist, 1=mid glow, 2=hero crystal
+    diameter: int
+    kind: str  # "dot" | "crystal"
+    max_alpha: int
+    tint: str  # "ice" | "white" | "gold"
+    age: float = 0.0
+    opacity: float = 1.0
+
+
+def _pick_snow_spawn_x(width: float, rng: random.Random) -> float:
+    """Bias spawns under the left and right snow caps so snow drifts off the caps."""
+    margin = max(6.0, width * 0.04)
+    inner_w = max(12.0, width - margin * 2)
+    roll = rng.random()
+    if roll < 0.36:
+        # Under left snow cap
+        return rng.uniform(margin, margin + inner_w * 0.40)
+    if roll < 0.68:
+        # Under right snow cap
+        return rng.uniform(width - margin - inner_w * 0.36, width - margin)
+    # Across middle open gap
+    return rng.uniform(margin, width - margin)
+
+
+def _compute_flake_opacity(y: float, height: float) -> float:
+    """Smoothly fade flakes in beneath the snow caps and out above the bottom rim."""
+    top_start = 4.0
+    top_fade = max(10.0, height * 0.16)
+    bot_end = max(top_start + 8.0, height - 4.0)
+    bot_fade = max(12.0, height * 0.18)
+    fade_in = max(0.0, min(1.0, (y - top_start) / top_fade))
+    fade_out = max(0.0, min(1.0, (bot_end - y) / bot_fade))
+    return min(fade_in, fade_out)
+
+
+def create_snowflakes(
+    width: float,
+    height: float,
+    *,
+    count: int = 22,
+    seed: int = 2026,
+) -> list[SnowflakeState]:
+    """Create a 3-tier parallax set of falling snowflakes evenly pre-populated across the card."""
+    w = max(40.0, float(width))
+    h = max(36.0, float(height))
+    n = max(6, int(count))
+    rng = random.Random(seed)
+
+    flakes: list[SnowflakeState] = []
+    # Tier split: ~36% far mist, ~41% mid glowing dots, ~23% foreground hero crystals
+    n_hero = max(2, int(round(n * 0.23)))
+    n_far = max(2, int(round(n * 0.36)))
+    n_mid = max(2, n - n_hero - n_far)
+
+    tier_specs = (
+        # (tier, count, size_choices, vy_range, sway_amp, sway_freq, kind, max_alpha, tint)
+        (0, n_far, (4, 5), (12.0, 18.0), (2.5, 4.5), (0.8, 1.4), "dot", 98, "ice"),
+        (1, n_mid, (5, 6, 7), (20.0, 30.0), (3.8, 6.5), (1.1, 1.9), "dot", 156, "white"),
+        (2, n_hero, (7, 8, 9), (27.0, 38.0), (5.0, 8.5), (1.2, 2.1), "crystal", 184, "white"),
+    )
+    for tier, tier_count, sizes, vy_rng, amp_rng, freq_rng, kind, max_a, tint in tier_specs:
+        for idx in range(tier_count):
+            bx = _pick_snow_spawn_x(w, rng)
+            # Even vertical stratification with organic jitter so frame 0 looks full & balanced
+            y = 6.0 + ((idx + rng.uniform(0.1, 0.9)) / max(1, tier_count)) * max(10.0, h - 14.0)
+            phase = rng.uniform(0.0, math.tau)
+            amp = rng.uniform(*amp_rng)
+            freq = rng.uniform(*freq_rng)
+            age = rng.uniform(0.0, 8.0)
+            x = max(5.0, min(w - 5.0, bx + math.sin(age * freq + phase) * amp))
+            flakes.append(
+                SnowflakeState(
+                    x=x,
+                    y=y,
+                    base_x=bx,
+                    vy=rng.uniform(*vy_rng),
+                    sway_amp=amp,
+                    sway_freq=freq,
+                    sway_phase=phase,
+                    tier=tier,
+                    diameter=rng.choice(sizes),
+                    kind=kind,
+                    max_alpha=max_a,
+                    tint=tint,
+                    age=age,
+                    opacity=_compute_flake_opacity(y, h),
+                )
+            )
+    return flakes
+
+
+def step_snowflakes(
+    flakes: list[SnowflakeState],
+    dt: float,
+    width: float,
+    height: float,
+    *,
+    wind_time: float = 0.0,
+    speed_mult: float = 1.0,
+    rng: random.Random | None = None,
+) -> None:
+    """Advance all snowflakes by `dt` seconds with cohesive winter breeze sway & soft fade."""
+    w = max(40.0, float(width))
+    h = max(36.0, float(height))
+    step_dt = max(0.0, min(0.25, float(dt)))
+    mult = max(0.2, min(4.0, float(speed_mult)))
+    rand = rng if rng is not None else random
+    # Gentle cohesive breeze that waves softly left/right with a subtle rightward drift
+    wind = (2.8 + 2.4 * math.sin(wind_time * 0.55)) * mult
+    margin = 5.0
+    inner_span = max(8.0, w - margin * 2)
+
+    for f in flakes:
+        f.age += step_dt
+        f.y += f.vy * mult * step_dt
+        f.base_x += wind * (0.35 + 0.30 * f.tier) * step_dt
+        # Wrap gently horizontally if breeze carries a flake past edge
+        if f.base_x > w - margin:
+            f.base_x = margin + ((f.base_x - margin) % inner_span)
+        elif f.base_x < margin:
+            f.base_x = w - margin - ((margin - f.base_x) % inner_span)
+
+        if f.y >= h - 3.5:
+            f.y = rand.uniform(4.0, 8.5)
+            f.base_x = _pick_snow_spawn_x(w, rand)
+            f.sway_phase = rand.uniform(0.0, math.tau)
+
+        f.x = max(margin, min(w - margin, f.base_x + math.sin(f.age * f.sway_freq + f.sway_phase) * f.sway_amp))
+        f.opacity = _compute_flake_opacity(f.y, h)
+
+
+class SnowfallEventCard(ctk.CTkFrame):
+    """Christmas 'All eggs reset' sidebar card with multi-depth parallax falling snow.
+
+    Uses a single layered tk.Canvas so snowflakes drift seamlessly behind the text,
+    icons, and candy-cane bar with zero opaque widget seams, emerging from underneath
+    the top snow caps and clipping cleanly inside the rounded card corners.
+    """
+
+    _ALPHA_LEVELS: tuple[float, ...] = (0.18, 0.38, 0.58, 0.78, 1.0)
+    _FRAME_MS: int = 40  # ~25 FPS smooth snowfall
+
+    def __init__(
+        self,
+        master: Any,
+        *,
+        font_family: str = "Segoe UI",
+        period_text: str = "every 5m",
+        card_bg: str = CARD_DARK,
+        track_bg: str = CARD_2_DARK,
+        outer_bg: str = SIDE_DARK,
+        border_color: str = "#2B4239",
+        text_color: str = "#F1F5F2",
+        text_dim: str = "#9FB5AA",
+        urgent_color: str = XMAS_GOLD,
+        ice_fg: str = XMAS_ICE_FG,
+        clock_pil_factory: Any = None,
+        card_height: int = 104,
+    ) -> None:
+        super().__init__(
+            master,
+            fg_color=outer_bg,
+            border_width=0,
+            corner_radius=0,
+            height=card_height,
+        )
+        self.pack_propagate(False)
+
+        self._font_family = font_family
+        self._card_bg = card_bg
+        self._track_bg = track_bg
+        self._outer_bg = outer_bg
+        self._border_color = border_color
+        self._text_color = text_color
+        self._text_dim = text_dim
+        self._urgent_color = urgent_color
+        self._ice_fg = ice_fg
+        self._clock_pil_factory = clock_pil_factory
+        self._logical_h = card_height
+
+        self._remaining_text = "in --"
+        self._period_text = period_text
+        self._fraction = 0.0
+        self._bar_pct = -1
+        self._urgent = False
+
+        self._px_w = 188
+        self._px_h = card_height
+        self._scale = 1.0
+        self._rng = random.Random(20261224)
+        self._flakes: list[SnowflakeState] = []
+        self._flake_items: list[int] = []
+        self._flake_bucket: list[int] = []
+        self._sprite_photos: dict[tuple[int, str, str, int], ImageTk.PhotoImage] = {}
+
+        self._bg_photo: ImageTk.PhotoImage | None = None
+        self._overlay_photo: ImageTk.PhotoImage | None = None
+        self._clock_photo: ImageTk.PhotoImage | None = None
+        self._snowflake_photo: ImageTk.PhotoImage | None = None
+        self._bar_photo: ImageTk.PhotoImage | None = None
+
+        self._bg_item: int | None = None
+        self._overlay_item: int | None = None
+        self._clock_item: int | None = None
+        self._title_item: int | None = None
+        self._period_shadow_item: int | None = None
+        self._period_item: int | None = None
+        self._time_shadow_item: int | None = None
+        self._time_item: int | None = None
+        self._flake_icon_item: int | None = None
+        self._bar_item: int | None = None
+
+        self._anim_after: str | None = None
+        self._last_tick = time.monotonic()
+        self._wind_time = 0.0
+        self._flurry_until = 0.0
+        self._built_size: tuple[int, int] = (0, 0)
+
+        self._canvas = tk.Canvas(
+            self,
+            bg=outer_bg,
+            highlightthickness=0,
+            bd=0,
+            relief="flat",
+        )
+        self._canvas.pack(fill="both", expand=True)
+        self._canvas.bind("<Configure>", self._on_configure)
+        self.bind("<Destroy>", self._on_destroy, add="+")
+        self.after_idle(self._ensure_built_and_start)
+
+    def _get_scale(self) -> float:
+        try:
+            s = float(ctk.ScalingTracker.get_widget_scaling(self) or 1.0)
+            return s if s > 0.2 else 1.0
+        except Exception:
+            return 1.0
+
+    def _ensure_built_and_start(self) -> None:
+        if not self.winfo_exists():
+            return
+        w = self._canvas.winfo_width()
+        h = self._canvas.winfo_height()
+        if w >= 60 and h >= 48 and (w, h) != self._built_size:
+            self._rebuild_scene(w, h)
+        if self._anim_after is None:
+            self._last_tick = time.monotonic()
+            self._schedule_next_frame()
+
+    def _on_configure(self, event=None) -> None:
+        w = int(getattr(event, "width", 0) or self._canvas.winfo_width())
+        h = int(getattr(event, "height", 0) or self._canvas.winfo_height())
+        if w < 60 or h < 48:
+            return
+        if abs(w - self._built_size[0]) < 2 and abs(h - self._built_size[1]) < 2:
+            return
+        self._rebuild_scene(w, h)
+
+    def _get_sprite_photo(self, diameter: int, kind: str, tint: str, max_alpha: int, bucket: int) -> ImageTk.PhotoImage:
+        key = (diameter, kind, tint, bucket)
+        cached = self._sprite_photos.get(key)
+        if cached is not None:
+            return cached
+        eff_alpha = max(12, int(round(max_alpha * self._ALPHA_LEVELS[bucket])))
+        pil = render_snow_particle_pil(diameter, kind=kind, alpha=eff_alpha, tint=tint)
+        photo = ImageTk.PhotoImage(pil)
+        self._sprite_photos[key] = photo
+        return photo
+
+    def _rebuild_scene(self, px_w: int, px_h: int) -> None:
+        self._built_size = (px_w, px_h)
+        self._px_w = px_w
+        self._px_h = px_h
+        self._scale = self._get_scale()
+        s = self._scale
+        rad = max(8, int(round(12 * s)))
+
+        self._canvas.delete("all")
+        self._sprite_photos.clear()
+
+        # Layer 0: Winter card background
+        bg_pil = render_snow_card_bg_pil(
+            px_w,
+            px_h,
+            bg_color=self._card_bg,
+            outer_bg=self._outer_bg,
+            border_color=self._border_color,
+            radius=rad,
+        )
+        self._bg_photo = ImageTk.PhotoImage(bg_pil)
+        self._bg_item = self._canvas.create_image(0, 0, anchor="nw", image=self._bg_photo, tags=("bg",))
+
+        # Layer 1: Multi-depth parallax falling snowflakes
+        if not self._flakes:
+            self._flakes = create_snowflakes(px_w, px_h, count=22, seed=2026)
+        else:
+            for f in self._flakes:
+                f.base_x = max(5.0, min(px_w - 5.0, f.base_x))
+                f.x = max(5.0, min(px_w - 5.0, f.x))
+                f.y = max(4.0, min(px_h - 5.0, f.y))
+
+        self._flake_items = []
+        self._flake_bucket = []
+        for idx, f in enumerate(self._flakes):
+            scaled_d = max(3, int(round(f.diameter * s)))
+            tint = "gold" if (self._urgent and f.tier == 2 and idx % 2 == 0) else f.tint
+            bkt = self._opacity_to_bucket(f.opacity)
+            photo = self._get_sprite_photo(scaled_d, f.kind, tint, f.max_alpha, max(0, bkt))
+            item = self._canvas.create_image(
+                f.x,
+                f.y,
+                anchor="center",
+                image=photo,
+                state="hidden" if bkt < 0 else "normal",
+                tags=("snow",),
+            )
+            self._flake_items.append(item)
+            self._flake_bucket.append(bkt)
+
+        # Layer 2: Crisp card typography, icons, and candy-cane bar (above snow!)
+        pad_x = int(round(12 * s))
+        head_y = int(round(26 * s))
+        time_y = int(round(56 * s))
+        bar_y = px_h - int(round(17 * s))
+
+        # Clock icon + "All eggs reset"
+        icon_sz = max(12, int(round(14 * s)))
+        if callable(self._clock_pil_factory):
+            try:
+                clock_pil = self._clock_pil_factory(icon_sz)
+            except Exception:
+                clock_pil = None
+        else:
+            clock_pil = None
+
+        text_x = pad_x
+        if clock_pil is not None:
+            self._clock_photo = ImageTk.PhotoImage(clock_pil)
+            self._clock_item = self._canvas.create_image(
+                pad_x,
+                head_y,
+                anchor="w",
+                image=self._clock_photo,
+                tags=("content",),
+            )
+            text_x = pad_x + icon_sz + int(round(5 * s))
+
+        head_font = (self._font_family, -max(10, int(round(12 * s))), "bold")
+        period_font = (self._font_family, -max(9, int(round(11 * s))))
+        time_font = (self._font_family, -max(16, int(round(22 * s))), "bold")
+        sh_off = max(1, int(round(1 * s)))
+
+        self._canvas.create_text(
+            text_x + sh_off,
+            head_y + sh_off,
+            anchor="w",
+            text="All eggs reset",
+            font=head_font,
+            fill="#0A1410",
+            tags=("content",),
+        )
+        self._title_item = self._canvas.create_text(
+            text_x,
+            head_y,
+            anchor="w",
+            text="All eggs reset",
+            font=head_font,
+            fill=self._text_dim,
+            tags=("content",),
+        )
+        self._period_shadow_item = self._canvas.create_text(
+            px_w - pad_x + sh_off,
+            head_y + sh_off,
+            anchor="e",
+            text=self._period_text,
+            font=period_font,
+            fill="#0A1410",
+            tags=("content",),
+        )
+        self._period_item = self._canvas.create_text(
+            px_w - pad_x,
+            head_y,
+            anchor="e",
+            text=self._period_text,
+            font=period_font,
+            fill=self._text_dim,
+            tags=("content",),
+        )
+
+        # Subtle dark drop shadow behind countdown digits so bright snow never reduces contrast
+        time_col = self._urgent_color if self._urgent else self._text_color
+        self._time_shadow_item = self._canvas.create_text(
+            pad_x + sh_off,
+            time_y + sh_off,
+            anchor="w",
+            text=self._remaining_text,
+            font=time_font,
+            fill="#0A1410",
+            tags=("content",),
+        )
+        self._time_item = self._canvas.create_text(
+            pad_x,
+            time_y,
+            anchor="w",
+            text=self._remaining_text,
+            font=time_font,
+            fill=time_col,
+            tags=("content",),
+        )
+
+        # Right-side snowflake emblem
+        flake_sz = max(14, int(round(18 * s)))
+        flake_pil = render_snowflake_icon_pil(flake_sz, self._ice_fg)
+        self._snowflake_photo = ImageTk.PhotoImage(flake_pil)
+        self._flake_icon_item = self._canvas.create_image(
+            px_w - pad_x,
+            time_y,
+            anchor="e",
+            image=self._snowflake_photo,
+            tags=("content",),
+        )
+
+        # Glossy 3D peppermint candy-cane bar (transparent corners over snow!)
+        bar_w = max(60, px_w - pad_x * 2)
+        bar_h = max(8, int(round(10 * s)))
+        self._bar_pct = -1
+        self._bar_item = self._canvas.create_image(
+            pad_x,
+            bar_y,
+            anchor="w",
+            tags=("content",),
+        )
+        self._redraw_bar(bar_w, bar_h, self._fraction)
+
+        # Layer 3: Top-most rounded corner clip mask, border, and billowy snow caps
+        ov_pil = render_snow_card_overlay_pil(
+            px_w,
+            px_h,
+            outer_bg=self._outer_bg,
+            border_color=self._border_color,
+            radius=rad,
+        )
+        self._overlay_photo = ImageTk.PhotoImage(ov_pil)
+        self._overlay_item = self._canvas.create_image(0, 0, anchor="nw", image=self._overlay_photo, tags=("overlay",))
+
+    def _redraw_bar(self, bar_w: int, bar_h: int, fraction: float) -> None:
+        pct = int(round(max(0.0, min(1.0, float(fraction))) * 100))
+        if pct == self._bar_pct and self._bar_photo is not None:
+            return
+        self._bar_pct = pct
+        bar_pil = render_candy_cane_bar_pil(
+            bar_w,
+            bar_h,
+            pct / 100.0,
+            track_color=self._track_bg,
+            bg_color=None,
+        )
+        self._bar_photo = ImageTk.PhotoImage(bar_pil)
+        if self._bar_item is not None:
+            self._canvas.itemconfigure(self._bar_item, image=self._bar_photo)
+
+    @classmethod
+    def _opacity_to_bucket(cls, opacity: float) -> int:
+        if opacity <= 0.04:
+            return -1
+        idx = int(round(max(0.0, min(1.0, opacity)) * (len(cls._ALPHA_LEVELS) - 1)))
+        return max(0, min(len(cls._ALPHA_LEVELS) - 1, idx))
+
+    def update_timer(
+        self,
+        remaining_text: str,
+        *,
+        fraction: float,
+        urgent: bool = False,
+        period_text: str | None = None,
+    ) -> None:
+        """Update displayed countdown text, urgency color, and candy-cane bar progress."""
+        self._remaining_text = remaining_text
+        self._fraction = max(0.0, min(1.0, float(fraction)))
+        urgent_changed = bool(urgent) != self._urgent
+        self._urgent = bool(urgent)
+        if period_text is not None:
+            self._period_text = period_text
+        if not self.winfo_exists() or self._time_item is None:
+            return
+
+        time_col = self._urgent_color if self._urgent else self._text_color
+        self._canvas.itemconfigure(self._time_shadow_item, text=self._remaining_text)
+        self._canvas.itemconfigure(self._time_item, text=self._remaining_text, fill=time_col)
+        if period_text is not None and self._period_item is not None:
+            if self._period_shadow_item is not None:
+                self._canvas.itemconfigure(self._period_shadow_item, text=self._period_text)
+            self._canvas.itemconfigure(self._period_item, text=self._period_text)
+
+        pad_x = int(round(12 * self._scale))
+        bar_w = max(60, self._px_w - pad_x * 2)
+        bar_h = max(8, int(round(10 * self._scale)))
+        self._redraw_bar(bar_w, bar_h, self._fraction)
+
+        if urgent_changed and self._flake_items:
+            # Force hero flakes to refresh tint smoothly when entering/leaving urgent mode
+            self._flake_bucket = [-2] * len(self._flake_items)
+
+    def trigger_flurry(self, duration: float = 2.6) -> None:
+        """Briefly boost snowfall speed for a cozy flurry burst when a new cycle begins."""
+        self._flurry_until = max(self._flurry_until, time.monotonic() + max(0.5, float(duration)))
+
+    def stop(self) -> None:
+        if self._anim_after is not None:
+            try:
+                self.after_cancel(self._anim_after)
+            except Exception:
+                pass
+            self._anim_after = None
+
+    def _on_destroy(self, _event=None) -> None:
+        self.stop()
+
+    def _schedule_next_frame(self) -> None:
+        if not self.winfo_exists():
+            return
+        self._anim_after = self.after(self._FRAME_MS, self._animate_tick)
+
+    def _animate_tick(self) -> None:
+        self._anim_after = None
+        if not self.winfo_exists():
+            return
+
+        now = time.monotonic()
+        dt = max(0.005, min(0.12, now - self._last_tick))
+        self._last_tick = now
+
+        # Pause animation cleanly when the app window is minimized (0% idle CPU)
+        try:
+            top = self.winfo_toplevel()
+            if top.state() == "iconic" or not self.winfo_viewable():
+                self._anim_after = self.after(250, self._animate_tick)
+                return
+        except Exception:
+            pass
+
+        if self._flake_items and self._px_w >= 60 and self._px_h >= 48:
+            self._wind_time += dt
+            mult = 1.25 if self._urgent else 1.0
+            if now < self._flurry_until:
+                rem = self._flurry_until - now
+                mult += min(1.0, rem / 2.6) * 0.95
+
+            step_snowflakes(
+                self._flakes,
+                dt,
+                self._px_w,
+                self._px_h,
+                wind_time=self._wind_time,
+                speed_mult=mult * self._scale,
+                rng=self._rng,
+            )
+
+            s = self._scale
+            canvas = self._canvas
+            for idx, (f, item) in enumerate(zip(self._flakes, self._flake_items)):
+                canvas.coords(item, f.x, f.y)
+                bkt = self._opacity_to_bucket(f.opacity)
+                if bkt != self._flake_bucket[idx]:
+                    self._flake_bucket[idx] = bkt
+                    if bkt < 0:
+                        canvas.itemconfigure(item, state="hidden")
+                    else:
+                        scaled_d = max(3, int(round(f.diameter * s)))
+                        tint = "gold" if (self._urgent and f.tier == 2 and idx % 2 == 0) else f.tint
+                        photo = self._get_sprite_photo(scaled_d, f.kind, tint, f.max_alpha, bkt)
+                        canvas.itemconfigure(item, state="normal", image=photo)
+
+        self._schedule_next_frame()

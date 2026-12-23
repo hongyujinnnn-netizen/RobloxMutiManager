@@ -860,6 +860,7 @@ class App:
         self._xmas_twinkle_after: str | None = None
         self._xmas_nav_pills: dict[str, ctk.CTkLabel] = {}
         self._xmas_seg_bow: ctk.CTkLabel | None = None
+        self._xmas_event_card: theme_xmas.SnowfallEventCard | None = None
         self._xmas_event_bar: ctk.CTkLabel | None = None
         self._xmas_event_pct: int = -1
 
@@ -3945,6 +3946,8 @@ class App:
                 return
             if target_key in ("farm", "settings") and "farm" in self._views:
                 self._views["farm"].refresh_targets()
+                if target_key == "farm" and hasattr(self._views["farm"], "refresh_live_status_from_json"):
+                    self._views["farm"].refresh_live_status_from_json(reload_from_disk=True)
             elif target_key == "friends":
                 self._sync_friends_account_menu()
                 self._update_friends_target_hint()
@@ -5190,6 +5193,31 @@ class App:
 
     # ---------- event countdown timer ----------
     def _build_event_timer_card(self):
+        if theme.is_xmas():
+            self._xmas_event_card = theme_xmas.SnowfallEventCard(
+                self.sidebar,
+                font_family=self.font,
+                period_text=f"every {_format_countdown(self.storage.event_period)}",
+                card_bg=theme.resolve(theme.CARD),
+                track_bg=theme.resolve(theme.CARD_2),
+                outer_bg=theme.resolve(theme.SIDE),
+                border_color=theme.resolve(theme.BORDER),
+                text_color=theme.resolve(theme.TEXT),
+                text_dim=theme.resolve(theme.TEXT_DIM),
+                urgent_color=theme.XMAS_GOLD,
+                ice_fg=theme.XMAS_ICE_FG,
+                clock_pil_factory=lambda sz: theme._render_vector_icon("clock", theme.XMAS_ICE_FG, sz),
+                card_height=104,
+            )
+            self._xmas_event_card.pack(side="bottom", fill="x", padx=12, pady=(0, 0))
+            self.event_period_lbl = None
+            self.event_time_lbl = None
+            self.event_progress = None
+            self._xmas_event_bar = None
+            self._event_last_remaining: int | None = None
+            self._tick_event_timer()
+            return
+
         card = ctk.CTkFrame(
             self.sidebar,
             fg_color=theme.CARD,
@@ -5200,11 +5228,11 @@ class App:
         card.pack(side="bottom", fill="x", padx=12, pady=(0, 0))
 
         head = ctk.CTkFrame(card, fg_color="transparent")
-        head.pack(fill="x", padx=12, pady=(17 if theme.is_xmas() else 10, 0))
+        head.pack(fill="x", padx=12, pady=(10, 0))
         ctk.CTkLabel(
             head,
             text=" All eggs reset",
-            image=theme.make_icon("clock", theme.XMAS_ICE_FG if theme.is_xmas() else theme.BLUE_FG, size=14),
+            image=theme.make_icon("clock", theme.BLUE_FG, size=14),
             compound="left",
             height=18,
             font=(self.font, 12, "bold"),
@@ -5228,104 +5256,16 @@ class App:
             text_color=theme.TEXT,
         )
         self.event_time_lbl.pack(side="left")
-        if theme.is_xmas():
-            ctk.CTkLabel(
-                time_row,
-                text="",
-                image=theme_xmas.make_snowflake_icon(18, theme.XMAS_ICE_FG),
-                fg_color="transparent",
-            ).pack(side="right")
 
-        if theme.is_xmas():
-            self._xmas_event_bar_w = 164
-            self._xmas_event_bar = ctk.CTkLabel(
-                card,
-                text="",
-                height=10,
-                fg_color="transparent",
-                image=theme_xmas.make_candy_cane_bar(
-                    self._xmas_event_bar_w,
-                    10,
-                    0.0,
-                    track_color=theme.resolve(theme.CARD_2),
-                    bg_color=theme.resolve(theme.CARD),
-                ),
-            )
-            self._xmas_event_bar.pack(fill="x", padx=12, pady=(4, 12))
-            self.event_progress = None
-
-            def _sync_event_bar_w(ev=None) -> None:
-                try:
-                    scale = ctk.ScalingTracker.get_widget_scaling(card) or 1.0
-                    cw = int(round((getattr(ev, "width", 0) or card.winfo_width()) / scale))
-                except Exception:
-                    return
-                inner_w = max(80, cw - 26)
-                if cw < 60 or abs(inner_w - self._xmas_event_bar_w) < 2:
-                    return
-                self._xmas_event_bar_w = inner_w
-                self._xmas_event_pct = -1  # force redraw at exact width
-                period = max(10, int(self.storage.event_period or 300))
-                rem = self._event_remaining()
-                frac_now = max(0.0, min(1.0, 1.0 - (rem / period)))
-                bar_img = theme_xmas.make_candy_cane_bar(
-                    self._xmas_event_bar_w,
-                    10,
-                    frac_now,
-                    track_color=theme.resolve(theme.CARD_2),
-                    bg_color=theme.resolve(theme.CARD),
-                )
-                theme.set_cfg(self._xmas_event_bar, width=self._xmas_event_bar_w, image=bar_img)
-
-            card.bind("<Configure>", _sync_event_bar_w, add="+")
-            self.root.after_idle(_sync_event_bar_w)
-            card_bg = theme.resolve(theme.CARD)
-            side_bg = theme.resolve(theme.SIDE)
-            bdr_col = theme.resolve(theme.BORDER)
-            cap_e_l = ctk.CTkLabel(
-                card,
-                text="",
-                width=74,
-                height=15,
-                fg_color="transparent",
-                image=theme_xmas.make_snow_cap(
-                    74,
-                    15,
-                    corner="tl",
-                    bg_color=card_bg,
-                    outer_bg=side_bg,
-                    border_color=bdr_col,
-                    radius=12,
-                ),
-            )
-            cap_e_l.place(relx=0.0, rely=0.0, anchor="nw", x=0, y=0)
-            cap_e_r = ctk.CTkLabel(
-                card,
-                text="",
-                width=60,
-                height=14,
-                fg_color="transparent",
-                image=theme_xmas.make_snow_cap(
-                    60,
-                    14,
-                    corner="tr",
-                    bg_color=card_bg,
-                    outer_bg=side_bg,
-                    border_color=bdr_col,
-                    radius=12,
-                ),
-            )
-            cap_e_r.place(relx=1.0, rely=0.0, anchor="ne", x=0, y=0)
-        else:
-            self.event_progress = ctk.CTkProgressBar(
-                card,
-                height=6,
-                corner_radius=999,
-                fg_color=theme.CARD_2,
-                progress_color=theme.BLUE,
-            )
-            self.event_progress.set(0)
-            self.event_progress.pack(fill="x", padx=12, pady=(0, 12))
+        self.event_progress = ctk.CTkProgressBar(
+            card,
+            height=6,
+            corner_radius=999,
+            fg_color=theme.CARD_2,
+            progress_color=theme.BLUE,
+        )
+        self.event_progress.set(0)
+        self.event_progress.pack(fill="x", padx=12, pady=(0, 12))
 
         self._event_last_remaining: int | None = None
         self._tick_event_timer()
@@ -5343,36 +5283,36 @@ class App:
         urgent = remaining <= 30
         frac = max(0.0, min(1.0, 1.0 - (remaining / period)))
         try:
-            theme.set_cfg(
-                self.event_time_lbl,
-                text=f"in {_format_countdown(remaining)}",
-                text_color=(theme.XMAS_GOLD if theme.is_xmas() else theme.AMBER) if urgent else theme.TEXT,
-            )
-            if self._xmas_event_bar is not None:
-                pct = int(round(frac * 100))
-                if pct != self._xmas_event_pct:
-                    self._xmas_event_pct = pct
-                    bar_w = getattr(self, "_xmas_event_bar_w", 164)
-                    bar_img = theme_xmas.make_candy_cane_bar(
-                        bar_w,
-                        10,
-                        frac,
-                        track_color=theme.resolve(theme.CARD_2),
-                        bg_color=theme.resolve(theme.CARD),
-                    )
-                    theme.set_cfg(self._xmas_event_bar, image=bar_img)
-            elif self.event_progress is not None:
-                theme.set_cfg(
-                    self.event_progress,
-                    progress_color=theme.AMBER if urgent else theme.BLUE,
+            if self._xmas_event_card is not None:
+                self._xmas_event_card.update_timer(
+                    f"in {_format_countdown(remaining)}",
+                    fraction=frac,
+                    urgent=urgent,
+                    period_text=f"every {_format_countdown(period)}",
                 )
-                theme.set_progress(self.event_progress, frac)
+            else:
+                theme.set_cfg(
+                    self.event_time_lbl,
+                    text=f"in {_format_countdown(remaining)}",
+                    text_color=theme.AMBER if urgent else theme.TEXT,
+                )
+                if self.event_progress is not None:
+                    theme.set_cfg(
+                        self.event_progress,
+                        progress_color=theme.AMBER if urgent else theme.BLUE,
+                    )
+                    theme.set_progress(self.event_progress, frac)
         except Exception:
             pass
         last = self._event_last_remaining
         # Countdown wrapped around -> a new cycle started.
         if last is not None and remaining > last and last <= 5:
             self._append_log("Event timer: new event cycle started.")
+            if self._xmas_event_card is not None:
+                try:
+                    self._xmas_event_card.trigger_flurry()
+                except Exception:
+                    pass
             try:
                 self.show_toast("Event is happening now!", kind="info")
             except Exception:
