@@ -24,6 +24,7 @@ _TASK_FISHING_LABEL = "Fishing"
 _TASK_AUTO_MINE_LABEL = "Auto Mine"
 _MINI_LOG_MAX_LINES = 60
 _SAVE_DEBOUNCE_MS = 600
+_FISHING_RECENT_RENDER_LIMIT = 50
 
 
 class FarmView(ctk.CTkFrame):
@@ -2942,14 +2943,25 @@ class FarmView(ctk.CTkFrame):
         hdr = ctk.CTkFrame(self.status_panel, fg_color="transparent")
         hdr.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 0))
 
+        hdr_top = ctk.CTkFrame(hdr, fg_color="transparent")
+        hdr_top.pack(fill="x")
         ctk.CTkLabel(
-            hdr,
+            hdr_top,
             text="LIVE STATUS",
             height=14,
             font=(self.font, 11, "bold"),
             text_color=theme.TEXT_DIM,
             anchor="w",
-        ).pack(anchor="w")
+        ).pack(side="left")
+        self._st_sync_badge_lbl = ctk.CTkLabel(
+            hdr_top,
+            text="● Saved",
+            height=14,
+            font=(self.font, 10, "bold"),
+            text_color=theme.TEXT_DIM,
+            anchor="e",
+        )
+        self._st_sync_badge_lbl.pack(side="right")
 
         self._st_state_lbl = ctk.CTkLabel(
             hdr,
@@ -2967,7 +2979,7 @@ class FarmView(ctk.CTkFrame):
         rt_row.pack(fill="x", pady=(3, 0))
         ctk.CTkLabel(
             rt_row,
-            text="Runtime",
+            text="Total runtime",
             height=17,
             font=(self.font, 12),
             text_color=theme.TEXT_DIM,
@@ -2982,6 +2994,26 @@ class FarmView(ctk.CTkFrame):
             anchor="e",
         )
         self._st_runtime_lbl.pack(side="right")
+
+        # Shown while running right beneath Total runtime
+        self._st_session_row = ctk.CTkFrame(hdr, fg_color="transparent")
+        ctk.CTkLabel(
+            self._st_session_row,
+            text="Session",
+            height=16,
+            font=(self.font, 11),
+            text_color=theme.TEXT_DIM,
+            anchor="w",
+        ).pack(side="left")
+        self._st_session_lbl = ctk.CTkLabel(
+            self._st_session_row,
+            text="00:00:00",
+            height=16,
+            font=("Consolas", 11, "bold"),
+            text_color=theme.CHIP_RUN_FG,
+            anchor="e",
+        )
+        self._st_session_lbl.pack(side="right")
 
         # Row 1: Divider
         ctk.CTkFrame(
@@ -3102,6 +3134,24 @@ class FarmView(ctk.CTkFrame):
         )
         self._st_fi_items_total_lbl.pack(side="right")
 
+        self._st_fi_view_var = tk.StringVar(value="Recent")
+        self._st_fi_view_seg = ctk.CTkSegmentedButton(
+            self._st_fi_group,
+            values=["Recent", "Summary"],
+            variable=self._st_fi_view_var,
+            command=self._st_on_fi_view_changed,
+            height=24,
+            corner_radius=6,
+            fg_color=theme.CARD_2,
+            selected_color=theme.accent("primary"),
+            selected_hover_color=theme.accent_hover("primary"),
+            unselected_color=theme.CARD_2,
+            unselected_hover_color=theme.HOVER,
+            text_color=theme.TEXT,
+            font=(self.font, 11, "bold"),
+        )
+        self._st_fi_view_seg.pack(fill="x", pady=(0, 4))
+
         self._st_fi_items_wrap = ctk.CTkFrame(
             self._st_fi_group,
             fg_color=theme.CARD_2,
@@ -3110,7 +3160,7 @@ class FarmView(ctk.CTkFrame):
             border_color=theme.BORDER,
         )
         self._st_fi_items_wrap.pack(fill="x", pady=(2, 0))
-        # Height tuned to show exactly 10 catch history rows (~20px/row) with smooth scroll for all catches
+        # Height tuned to show ~10 rows with smooth scroll
         self._st_fi_items_scroll = ctk.CTkScrollableFrame(
             self._st_fi_items_wrap,
             height=200,
@@ -3121,9 +3171,12 @@ class FarmView(ctk.CTkFrame):
         )
         self._st_fi_items_scroll.pack(fill="both", expand=True, padx=2, pady=2)
         theme.enable_smooth_scroll(self._st_fi_items_scroll, px_per_detent=44)
-        self._st_fi_history_snapshot: tuple[tuple[str, str, int], ...] | None = None
+        self._st_fi_history_snapshot: Any = None
+        self._st_fi_last_history: list[tuple[str, str, int]] = []
+        self._st_fi_last_items: dict[str, int] = {}
+        self._st_fi_last_total_catches: int = 0
         self._last_fishing_stop_reason: str = ""
-        self._st_update_fishing_history([])
+        self._st_render_fishing_items([], {}, total_catches=0)
 
         # -- Auto Mine stat group --
         self._st_am_group = ctk.CTkFrame(
@@ -3165,10 +3218,15 @@ class FarmView(ctk.CTkFrame):
             corner_radius=0,
         ).grid(row=3, column=0, sticky="ew", padx=14, pady=(8, 8))
 
-        # Row 4: Reset stats button
+        # Row 4: Scoped Reset stats buttons (active task + reset all)
+        reset_row = ctk.CTkFrame(self.status_panel, fg_color="transparent")
+        reset_row.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 14))
+        reset_row.grid_columnconfigure(0, weight=1)
+        reset_row.grid_columnconfigure(1, weight=0)
+
         self._st_reset_btn = ctk.CTkButton(
-            self.status_panel,
-            text="Reset stats",
+            reset_row,
+            text=f"Reset {self._task_label()}",
             height=30,
             corner_radius=8,
             fg_color=theme.CARD_2,
@@ -3179,7 +3237,23 @@ class FarmView(ctk.CTkFrame):
             font=(self.font, 12, "bold"),
             command=self._on_reset_stats,
         )
-        self._st_reset_btn.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 14))
+        self._st_reset_btn.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+
+        self._st_reset_all_btn = ctk.CTkButton(
+            reset_row,
+            text="All",
+            width=54,
+            height=30,
+            corner_radius=8,
+            fg_color=theme.CARD_2,
+            hover_color=theme.HOVER,
+            border_width=1,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT_DIM,
+            font=(self.font, 11, "bold"),
+            command=self._on_reset_all_stats,
+        )
+        self._st_reset_all_btn.grid(row=0, column=1, sticky="e")
 
     def _st_make_stat_row(
         self,
@@ -3240,19 +3314,35 @@ class FarmView(ctk.CTkFrame):
         mins, secs = divmod(rem, 60)
         return f"{hrs:02d}:{mins:02d}:{secs:02d}"
 
+    def _st_update_runtime_labels(self) -> None:
+        if not getattr(self, "_st_built", False):
+            return
+        task_val = self._active_task_value()
+        total_sec = self.controller.get_total_runtime_sec(task_val)
+        theme.set_cfg(
+            self._st_runtime_lbl,
+            text=self._st_format_duration(total_sec),
+        )
+        if self._running:
+            sess_sec = self.controller.get_session_elapsed()
+            if sess_sec <= 0.0 and self._runtime_fallback_start is not None:
+                sess_sec = max(0.0, time.monotonic() - self._runtime_fallback_start)
+            theme.set_cfg(
+                self._st_session_lbl,
+                text=self._st_format_duration(sess_sec),
+            )
+            if not self._st_session_row.winfo_manager():
+                self._st_session_row.pack(fill="x", pady=(1, 0))
+        else:
+            if self._st_session_row.winfo_manager():
+                self._st_session_row.pack_forget()
+
     def _start_runtime_timer(self) -> None:
         if not getattr(self, "_st_built", False):
             return
         self._stop_runtime_timer()
-        now = time.monotonic()
-        self._runtime_fallback_start = now
-        start_ts = self.controller.started_at
-        if start_ts is None:
-            start_ts = now
-        theme.set_cfg(
-            self._st_runtime_lbl,
-            text=self._st_format_duration(now - start_ts),
-        )
+        self._runtime_fallback_start = time.monotonic()
+        self._st_update_runtime_labels()
         try:
             self._runtime_after_id = self.after(1000, self._tick_runtime)
         except Exception:
@@ -3267,6 +3357,12 @@ class FarmView(ctk.CTkFrame):
                 pass
             self._runtime_after_id = None
         self._runtime_fallback_start = None
+        if getattr(self, "_st_built", False) and hasattr(self, "_st_session_row"):
+            try:
+                if self._st_session_row.winfo_exists() and self._st_session_row.winfo_manager():
+                    self._st_session_row.pack_forget()
+            except Exception:
+                pass
 
     def _tick_runtime(self) -> None:
         prev_id = getattr(self, "_runtime_after_id", None)
@@ -3284,22 +3380,39 @@ class FarmView(ctk.CTkFrame):
         except Exception:
             return
 
-        start_ts = self.controller.started_at
-        if start_ts is None:
-            start_ts = self._runtime_fallback_start
-        elapsed = (time.monotonic() - start_ts) if start_ts is not None else 0.0
-        theme.set_cfg(self._st_runtime_lbl, text=self._st_format_duration(elapsed))
+        self._st_update_runtime_labels()
 
         try:
             self._runtime_after_id = self.after(1000, self._tick_runtime)
         except Exception:
             self._runtime_after_id = None
 
+    def _st_on_fi_view_changed(self, _value: str) -> None:
+        self._st_render_fishing_items(
+            self._st_fi_last_history,
+            self._st_fi_last_items,
+            total_catches=self._st_fi_last_total_catches,
+            force=True,
+        )
+
     def _st_update_fishing_history(
         self,
         history: list[tuple[str, str, int]] | None,
+        items_total: dict[str, int] | None = None,
+        *,
+        total_catches: int | None = None,
     ) -> None:
-        """Render scrollable chronological catch history under Fishing Live Status (newest first, 10 visible)."""
+        self._st_render_fishing_items(history, items_total, total_catches=total_catches)
+
+    def _st_render_fishing_items(
+        self,
+        history: list[tuple[str, str, int]] | None,
+        items_total: dict[str, int] | None = None,
+        *,
+        total_catches: int | None = None,
+        force: bool = False,
+    ) -> None:
+        """Render Caught Items in `Recent` (capped to latest 50 rows) or `Summary` (totals per item)."""
         if not getattr(self, "_st_built", False) or not hasattr(self, "_st_fi_items_scroll"):
             return
 
@@ -3317,79 +3430,163 @@ class FarmView(ctk.CTkFrame):
                 if name:
                     entries.append((ts_txt, name, max(0, qty)))
 
-        snapshot = tuple(entries)
-        if snapshot == self._st_fi_history_snapshot:
+        clean_items: dict[str, int] = {}
+        if isinstance(items_total, dict):
+            for k, v in items_total.items():
+                name = str(k or "").strip()
+                if not name:
+                    continue
+                try:
+                    clean_items[name] = max(0, int(v))
+                except (TypeError, ValueError):
+                    pass
+
+        self._st_fi_last_history = entries
+        self._st_fi_last_items = clean_items
+        eff_catches = (
+            max(0, int(total_catches))
+            if total_catches is not None
+            else len(entries)
+        )
+        self._st_fi_last_total_catches = eff_catches
+
+        mode = self._st_fi_view_var.get() if hasattr(self, "_st_fi_view_var") else "Recent"
+        if mode == "Summary":
+            sorted_items = sorted(clean_items.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+            snapshot: Any = ("Summary", tuple(sorted_items))
+        else:
+            visible_entries = entries[-_FISHING_RECENT_RENDER_LIMIT:]
+            snapshot = ("Recent", eff_catches, len(entries), tuple(visible_entries))
+
+        if not force and snapshot == self._st_fi_history_snapshot:
             return
         self._st_fi_history_snapshot = snapshot
-
-        count = len(entries)
-        theme.set_cfg(
-            self._st_fi_items_total_lbl,
-            text=f"{count:,} {'catch' if count == 1 else 'catches'}",
-            text_color=theme.TEXT if count > 0 else theme.TEXT_DIM,
-        )
 
         box = self._st_fi_items_scroll
         for child in box.winfo_children():
             child.destroy()
 
-        if not entries:
-            ctk.CTkLabel(
-                box,
-                text="No catches yet",
-                height=18,
-                font=(self.font, 11),
-                text_color=theme.TEXT_DIM,
-                anchor="w",
-            ).pack(fill="x", padx=8, pady=6)
-            return
-
-        # Render newest first (#N down to #1); 10 items fit in viewport, scroll down to view all
-        total_n = len(entries)
-        for rev_idx, (ts_txt, name, qty) in enumerate(reversed(entries)):
-            catch_num = total_n - rev_idx
-            is_newest = rev_idx == 0
-            row = ctk.CTkFrame(
-                box,
-                height=20,
-                fg_color=theme.HOVER if is_newest else "transparent",
-                corner_radius=5,
+        if mode == "Summary":
+            item_types = len(clean_items)
+            theme.set_cfg(
+                self._st_fi_items_total_lbl,
+                text=f"{item_types:,} {'item' if item_types == 1 else 'items'}",
+                text_color=theme.TEXT if item_types > 0 else theme.TEXT_DIM,
             )
-            row.pack(fill="x", padx=2, pady=1)
+            if not clean_items:
+                ctk.CTkLabel(
+                    box,
+                    text="No items recorded yet",
+                    height=18,
+                    font=(self.font, 11),
+                    text_color=theme.TEXT_DIM,
+                    anchor="w",
+                ).pack(fill="x", padx=8, pady=6)
+                return
 
-            ctk.CTkLabel(
-                row,
-                text=f"#{catch_num}",
-                width=26,
-                height=18,
-                font=("Consolas", 10, "bold"),
-                text_color=theme.CHIP_RUN_FG if is_newest else theme.TEXT_DIM,
-                anchor="w",
-            ).pack(side="left", padx=(4, 2))
+            sorted_items = sorted(clean_items.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+            for idx, (name, qty) in enumerate(sorted_items):
+                row = ctk.CTkFrame(
+                    box,
+                    height=22,
+                    fg_color=theme.HOVER if idx == 0 else "transparent",
+                    corner_radius=5,
+                )
+                row.pack(fill="x", padx=2, pady=1)
 
-            label_txt = f"{qty}x {name}" if qty > 0 else name
-            if len(label_txt) > 19:
-                label_txt = label_txt[:18] + "…"
-            ctk.CTkLabel(
-                row,
-                text=label_txt,
-                height=18,
-                font=(self.font, 11, "bold" if is_newest else "normal"),
-                text_color=theme.TEXT if qty > 0 else theme.TEXT_DIM,
-                anchor="w",
-            ).pack(side="left", fill="x", expand=True)
-
-            if ts_txt:
+                display_name = name if len(name) <= 22 else (name[:21] + "…")
                 ctk.CTkLabel(
                     row,
-                    text=ts_txt,
+                    text=display_name,
                     height=18,
-                    font=("Consolas", 10),
-                    text_color=theme.TEXT_DIM,
-                    anchor="e",
-                ).pack(side="right", padx=(4, 4))
+                    font=(self.font, 11, "bold" if idx == 0 else "normal"),
+                    text_color=theme.TEXT,
+                    anchor="w",
+                ).pack(side="left", fill="x", expand=True, padx=(6, 4))
 
-        # Keep viewport scrolled to top (newest catch) whenever a new catch arrives
+                ctk.CTkLabel(
+                    row,
+                    text=f"{qty:,}x",
+                    height=18,
+                    font=("Consolas", 11, "bold"),
+                    text_color=theme.CHIP_RUN_FG if idx == 0 else theme.BLUE_FG,
+                    anchor="e",
+                ).pack(side="right", padx=(4, 6))
+        else:
+            count = max(eff_catches, len(entries))
+            theme.set_cfg(
+                self._st_fi_items_total_lbl,
+                text=f"{count:,} {'catch' if count == 1 else 'catches'}",
+                text_color=theme.TEXT if count > 0 else theme.TEXT_DIM,
+            )
+            if not entries:
+                ctk.CTkLabel(
+                    box,
+                    text="No catches yet",
+                    height=18,
+                    font=(self.font, 11),
+                    text_color=theme.TEXT_DIM,
+                    anchor="w",
+                ).pack(fill="x", padx=8, pady=6)
+                return
+
+            # Render newest first (capped to latest 50 rows so long sessions stay fast)
+            visible = entries[-_FISHING_RECENT_RENDER_LIMIT:]
+            total_n = max(eff_catches, len(entries))
+            for rev_idx, (ts_txt, name, qty) in enumerate(reversed(visible)):
+                catch_num = max(1, total_n - rev_idx)
+                is_newest = rev_idx == 0
+                row = ctk.CTkFrame(
+                    box,
+                    height=20,
+                    fg_color=theme.HOVER if is_newest else "transparent",
+                    corner_radius=5,
+                )
+                row.pack(fill="x", padx=2, pady=1)
+
+                ctk.CTkLabel(
+                    row,
+                    text=f"#{catch_num}",
+                    width=30,
+                    height=18,
+                    font=("Consolas", 10, "bold"),
+                    text_color=theme.CHIP_RUN_FG if is_newest else theme.TEXT_DIM,
+                    anchor="w",
+                ).pack(side="left", padx=(4, 2))
+
+                label_txt = f"{qty}x {name}" if qty > 0 else name
+                if len(label_txt) > 19:
+                    label_txt = label_txt[:18] + "…"
+                ctk.CTkLabel(
+                    row,
+                    text=label_txt,
+                    height=18,
+                    font=(self.font, 11, "bold" if is_newest else "normal"),
+                    text_color=theme.TEXT if qty > 0 else theme.TEXT_DIM,
+                    anchor="w",
+                ).pack(side="left", fill="x", expand=True)
+
+                if ts_txt:
+                    ctk.CTkLabel(
+                        row,
+                        text=ts_txt,
+                        height=18,
+                        font=("Consolas", 10),
+                        text_color=theme.TEXT_DIM,
+                        anchor="e",
+                    ).pack(side="right", padx=(4, 4))
+
+            if len(entries) > _FISHING_RECENT_RENDER_LIMIT:
+                ctk.CTkLabel(
+                    box,
+                    text=f"Showing latest {_FISHING_RECENT_RENDER_LIMIT} of {len(entries):,} saved",
+                    height=18,
+                    font=(self.font, 10),
+                    text_color=theme.TEXT_DIM,
+                    anchor="center",
+                ).pack(fill="x", padx=6, pady=(4, 2))
+
+        # Keep viewport scrolled to top whenever the list updates
         try:
             canvas = getattr(box, "_parent_canvas", None)
             if canvas is not None:
@@ -3397,25 +3594,91 @@ class FarmView(ctk.CTkFrame):
         except Exception:
             pass
 
-    def _on_reset_stats(self) -> None:
-        if not self.controller.available:
+    def refresh_live_status_from_json(self, *, reload_from_disk: bool = True) -> None:
+        """Read saved stats from `data/farm_stats.json` and render them in Live Status."""
+        if not self.controller.available or not getattr(self, "_st_built", False):
             return
-        self.controller.reset_stats()
-        if not getattr(self, "_st_built", False):
+        stats = self.controller.get_saved_stats(reload_from_disk=reload_from_disk)
+        if stats is None:
             return
-        theme.set_cfg(self._st_swings_lbl, text="0")
-        theme.set_cfg(self._st_loops_lbl, text="0")
-        theme.set_cfg(self._st_hps_lbl, text="0.0")
-        theme.set_cfg(self._st_kills_lbl, text="0")
-        theme.set_cfg(self._st_casts_lbl, text="0")
-        theme.set_cfg(self._st_catches_lbl, text="0")
-        self._st_update_fishing_history([])
-        theme.set_cfg(self._st_ores_mined_lbl, text="0")
-        theme.set_cfg(self._st_ores_vis_lbl, text="0")
+
+        # Switch Hit saved stats
+        sh = stats.switch_hit
+        theme.set_cfg(self._st_swings_lbl, text=f"{sh.swings:,}")
+        theme.set_cfg(self._st_loops_lbl, text=f"{sh.loops:,}")
         if not self._running:
+            theme.set_cfg(self._st_hps_lbl, text=f"{sh.last_hits_per_sec:.1f}")
+        kills_txt = (
+            f"{sh.kills:,}  ({sh.avg_ttk:.1f}s)"
+            if (sh.kills > 0 and sh.avg_ttk > 0.0)
+            else f"{sh.kills:,}"
+        )
+        theme.set_cfg(self._st_kills_lbl, text=kills_txt)
+
+        # Fishing saved stats
+        fi = stats.fishing
+        theme.set_cfg(self._st_casts_lbl, text=f"{fi.casts:,}")
+        if fi.casts > 0:
+            pct = round((fi.catches / fi.casts) * 100)
+            catches_txt = f"{fi.catches:,}  ({pct}%)"
+        else:
+            catches_txt = f"{fi.catches:,}"
+        theme.set_cfg(self._st_catches_lbl, text=catches_txt)
+        self._st_render_fishing_items(
+            fi.history_tuples(),
+            fi.items_total,
+            total_catches=fi.catches,
+        )
+
+        # Auto Mine saved stats
+        am = stats.auto_mine
+        theme.set_cfg(self._st_ores_mined_lbl, text=f"{am.ores_mined:,}")
+        if not self._running:
+            theme.set_cfg(self._st_ores_vis_lbl, text="0")
             self._st_set_active_slot("")
             self._st_set_move_status("")
-            theme.set_cfg(self._st_runtime_lbl, text="00:00:00")
+            saved_state = stats.last_state_for(self._active_task_value())
+            theme.set_cfg(
+                self._st_state_lbl,
+                text=saved_state if saved_state and saved_state != "Stopped" else "Idle",
+            )
+            theme.set_cfg(
+                self._st_sync_badge_lbl,
+                text="● Saved",
+                text_color=theme.TEXT_DIM,
+            )
+
+        self._st_update_runtime_labels()
+
+    def _on_reset_stats(self) -> None:
+        """Reset only the currently active Farm task in Engine + JSON."""
+        if not self.controller.available:
+            return
+        task_val = self._active_task_value()
+        task_name = self._task_label()
+        self.controller.reset_stats(task_val)
+        if not getattr(self, "_st_built", False):
+            return
+        self._st_fi_history_snapshot = None
+        if self._running:
+            self._runtime_fallback_start = time.monotonic()
+        self.refresh_live_status_from_json(reload_from_disk=False)
+        if hasattr(self.app, "show_toast"):
+            self.app.show_toast(f"Reset {task_name} stats.", kind="ok")
+
+    def _on_reset_all_stats(self) -> None:
+        """Reset all Farm tasks (Switch Hit, Fishing, Auto Mine) in Engine + JSON."""
+        if not self.controller.available:
+            return
+        self.controller.reset_stats(None)
+        if not getattr(self, "_st_built", False):
+            return
+        self._st_fi_history_snapshot = None
+        if self._running:
+            self._runtime_fallback_start = time.monotonic()
+        self.refresh_live_status_from_json(reload_from_disk=False)
+        if hasattr(self.app, "show_toast"):
+            self.app.show_toast("Reset all Farm stats.", kind="ok")
 
     def _sync_status_group(self) -> None:
         """Toggle Switch Hit / Fishing / Auto Mine stats group in `self.status_panel`."""
@@ -3424,18 +3687,22 @@ class FarmView(ctk.CTkFrame):
         target_group = self._active_task_value()
         if target_group not in ("switch_hit", "fishing", "auto_mine"):
             target_group = "switch_hit"
-        if self._st_shown_group == target_group:
-            return
-        self._st_shown_group = target_group
-        self._st_sh_group.grid_forget()
-        self._st_fi_group.grid_forget()
-        self._st_am_group.grid_forget()
-        if target_group == "switch_hit":
-            self._st_sh_group.grid(row=0, column=0, sticky="ew")
-        elif target_group == "fishing":
-            self._st_fi_group.grid(row=0, column=0, sticky="ew")
-        else:
-            self._st_am_group.grid(row=0, column=0, sticky="ew")
+        if hasattr(self, "_st_reset_btn"):
+            theme.set_cfg(self._st_reset_btn, text=f"Reset {self._task_label()}")
+        if self._st_shown_group != target_group:
+            self._st_shown_group = target_group
+            self._st_sh_group.grid_forget()
+            self._st_fi_group.grid_forget()
+            self._st_am_group.grid_forget()
+            if target_group == "switch_hit":
+                self._st_sh_group.grid(row=0, column=0, sticky="ew")
+            elif target_group == "fishing":
+                self._st_fi_group.grid(row=0, column=0, sticky="ew")
+            else:
+                self._st_am_group.grid(row=0, column=0, sticky="ew")
+        self._st_update_runtime_labels()
+        if not self._running:
+            self.refresh_live_status_from_json(reload_from_disk=True)
 
     # ------------------------------------------------------------------
     # Task switching & config propagation
@@ -3863,8 +4130,15 @@ class FarmView(ctk.CTkFrame):
                 )
             if not was_running:
                 self._start_runtime_timer()
-            if getattr(self, "_st_built", False) and state_label:
-                theme.set_cfg(self._st_state_lbl, text=state_label)
+            if getattr(self, "_st_built", False):
+                if state_label:
+                    theme.set_cfg(self._st_state_lbl, text=state_label)
+                if hasattr(self, "_st_sync_badge_lbl"):
+                    theme.set_cfg(
+                        self._st_sync_badge_lbl,
+                        text="● Live",
+                        text_color=theme.CHIP_RUN_FG,
+                    )
         else:
             theme.set_cfg(self._status_pill_frame, fg_color=theme.CHIP_IDL_BG)
             theme.set_cfg(
@@ -3877,6 +4151,13 @@ class FarmView(ctk.CTkFrame):
                 theme.set_cfg(self._st_state_lbl, text=state_label or "Idle")
                 self._st_set_active_slot("")
                 self._st_set_move_status("")
+                if hasattr(self, "_st_sync_badge_lbl"):
+                    theme.set_cfg(
+                        self._st_sync_badge_lbl,
+                        text="● Saved",
+                        text_color=theme.TEXT_DIM,
+                    )
+                self._st_update_runtime_labels()
 
         self._refresh_start_button_state()
 
@@ -3895,13 +4176,36 @@ class FarmView(ctk.CTkFrame):
             text=state_label or ("Running" if running else "Idle"),
         )
 
+        # Read persisted JSON snapshot as source of truth, overlaid with live fields
+        saved = self.controller.get_saved_stats(reload_from_disk=False)
+
         # Switch Hit stats
         active_slot = str(getattr(st, "active_slot", "") or "").strip() if running else ""
-        total_swings = int(getattr(st, "total_swings", 0) or 0)
-        total_loops = int(getattr(st, "total_loops", 0) or 0)
-        hits_per_sec = float(getattr(st, "hits_per_sec", 0.0) or 0.0)
-        kills = int(getattr(st, "kills", 0) or 0)
-        avg_ttk = float(getattr(st, "avg_ttk", 0.0) or 0.0)
+        total_swings = (
+            saved.switch_hit.swings
+            if saved is not None
+            else int(getattr(st, "total_swings", 0) or 0)
+        )
+        total_loops = (
+            saved.switch_hit.loops
+            if saved is not None
+            else int(getattr(st, "total_loops", 0) or 0)
+        )
+        hits_per_sec = (
+            float(getattr(st, "hits_per_sec", 0.0) or 0.0)
+            if running
+            else (saved.switch_hit.last_hits_per_sec if saved is not None else 0.0)
+        )
+        kills = (
+            saved.switch_hit.kills
+            if saved is not None
+            else int(getattr(st, "kills", 0) or 0)
+        )
+        avg_ttk = (
+            saved.switch_hit.avg_ttk
+            if saved is not None
+            else float(getattr(st, "avg_ttk", 0.0) or 0.0)
+        )
         move_status = str(getattr(st, "move_status", "") or "").strip() if running else ""
 
         self._st_set_active_slot(active_slot)
@@ -3913,8 +4217,16 @@ class FarmView(ctk.CTkFrame):
         self._st_set_move_status(move_status)
 
         # Fishing stats
-        casts = int(getattr(st, "fishing_loops", 0) or 0)
-        catches = int(getattr(st, "fishing_catches", 0) or 0)
+        casts = (
+            saved.fishing.casts
+            if saved is not None
+            else int(getattr(st, "fishing_loops", 0) or 0)
+        )
+        catches = (
+            saved.fishing.catches
+            if saved is not None
+            else int(getattr(st, "fishing_catches", 0) or 0)
+        )
         theme.set_cfg(self._st_casts_lbl, text=f"{casts:,}")
         if casts > 0:
             pct = round((catches / casts) * 100)
@@ -3922,9 +4234,20 @@ class FarmView(ctk.CTkFrame):
         else:
             catches_txt = f"{catches:,}"
         theme.set_cfg(self._st_catches_lbl, text=catches_txt)
-        self._st_update_fishing_history(
-            getattr(st, "fishing_item_history", None),
-        )
+
+        if saved is not None:
+            self._st_render_fishing_items(
+                saved.fishing.history_tuples(),
+                saved.fishing.items_total,
+                total_catches=catches,
+            )
+        else:
+            self._st_render_fishing_items(
+                getattr(st, "fishing_item_history", None),
+                getattr(st, "fishing_items", None),
+                total_catches=catches,
+            )
+
         stop_reason = str(getattr(st, "fishing_stop_reason", "") or "").strip()
         if running:
             self._last_fishing_stop_reason = ""
@@ -3935,11 +4258,16 @@ class FarmView(ctk.CTkFrame):
             )
 
         # Auto Mine stats
-        ores_mined = int(getattr(st, "ores_mined", 0) or 0)
+        ores_mined = (
+            saved.auto_mine.ores_mined
+            if saved is not None
+            else int(getattr(st, "ores_mined", 0) or 0)
+        )
         ores_vis = int(getattr(st, "ores_detected", 0) or 0) if running else 0
         theme.set_cfg(self._st_ores_mined_lbl, text=f"{ores_mined:,}")
         theme.set_cfg(self._st_ores_vis_lbl, text=f"{ores_vis:,}")
 
+        self._st_update_runtime_labels()
         self._sync_status_group()
 
     def on_log(self, msg: str) -> None:
@@ -3995,5 +4323,6 @@ class FarmView(ctk.CTkFrame):
             self._am_populate()
             self._safety_populate()
             self._sync_task_panel()
+            self.refresh_live_status_from_json(reload_from_disk=True)
         finally:
             self._populating = False

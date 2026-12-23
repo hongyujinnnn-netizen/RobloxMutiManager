@@ -3,6 +3,7 @@ accounts.json
 accounts.tmp
 cookies.vault
 cookies.tmp
+data/farm_stats.json
 *.vault
 *.tmp
 *.secret

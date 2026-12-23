@@ -16,6 +16,7 @@ import numpy as np
 from PIL import Image
 
 from core.capture import bgr_to_pil, capture_region_bgr, resolve_scan_rect
+from core.farm_stats import FarmStatsData, MAX_FISHING_HISTORY
 from core.fishing import (
     CaughtItem,
     ClickFastDetector,
@@ -77,6 +78,8 @@ class EngineStatus:
     fishing_stop_reason: str = ""
     kills: int = 0
     avg_ttk: float = 0.0
+    ttk_sum_sec: float = 0.0
+    ttk_count: int = 0
     ores_mined: int = 0
     ores_detected: int = 0
 
@@ -177,21 +180,51 @@ class FarmEngine:
             self._screen_rule = screen_rule
             self._settings = settings
 
-    def reset_stats(self) -> None:
-        self._total_swings = 0
-        self._total_loops = 0
-        self._fishing_loops = 0
-        self._fishing_catches = 0
-        self._fishing_items.clear()
-        self._fishing_item_history.clear()
-        self._fishing_last_item = ""
-        self._fishing_water_misses = 0
-        self._fishing_stop_reason = ""
-        self._screen_triggers = 0
-        self._active_slot = ""
-        self._ores_detected = 0
-        self._hunt.reset_stats()
-        self._mine.reset_stats()
+    def load_stats(self, stats: FarmStatsData) -> None:
+        """Hydrate cumulative engine counters from persisted JSON stats."""
+        with self._lock:
+            self._total_swings = max(0, int(stats.switch_hit.swings))
+            self._total_loops = max(0, int(stats.switch_hit.loops))
+            self._hunt.hydrate_stats(
+                stats.switch_hit.kills,
+                stats.switch_hit.ttk_sum_sec,
+                stats.switch_hit.ttk_count,
+            )
+
+            self._fishing_loops = max(0, int(stats.fishing.casts))
+            self._fishing_catches = max(0, int(stats.fishing.catches))
+            self._fishing_items = {
+                str(k): max(0, int(v))
+                for k, v in stats.fishing.items_total.items()
+                if str(k).strip()
+            }
+            self._fishing_item_history = list(stats.fishing.history_tuples()[-MAX_FISHING_HISTORY:])
+            self._fishing_last_item = str(stats.fishing.last_item or "")
+            self._fishing_stop_reason = str(stats.fishing.last_stop_reason or "")
+            self._fishing_water_misses = 0
+
+            self._mine.ores_mined = max(0, int(stats.auto_mine.ores_mined))
+
+    def reset_stats(self, task: TaskMode | None = None) -> None:
+        """Reset stats for all tasks (task=None) or a single TaskMode."""
+        with self._lock:
+            if task is None or task == TaskMode.SWITCH_HIT:
+                self._total_swings = 0
+                self._total_loops = 0
+                self._screen_triggers = 0
+                self._active_slot = ""
+                self._hunt.reset_stats()
+            if task is None or task == TaskMode.FISHING:
+                self._fishing_loops = 0
+                self._fishing_catches = 0
+                self._fishing_items.clear()
+                self._fishing_item_history.clear()
+                self._fishing_last_item = ""
+                self._fishing_water_misses = 0
+                self._fishing_stop_reason = ""
+            if task is None or task == TaskMode.AUTO_MINE:
+                self._ores_detected = 0
+                self._mine.reset_stats()
 
     def _log(self, msg: str) -> None:
         if self._on_log:
@@ -219,6 +252,8 @@ class FarmEngine:
                     fishing_stop_reason=self._fishing_stop_reason,
                     kills=self._hunt.kills,
                     avg_ttk=self._hunt.avg_ttk,
+                    ttk_sum_sec=self._hunt.ttk_sum_sec,
+                    ttk_count=self._hunt.ttk_count,
                     ores_mined=self._mine.ores_mined,
                     ores_detected=self._ores_detected if running else 0,
                 )
@@ -355,7 +390,7 @@ class FarmEngine:
         if was_running or emergency:
             prefix = "EMERGENCY STOP" if emergency else "STOPPED"
             self._log(f"{prefix} — all keys released.")
-        self._emit_status(False, "Stopped", 0.0)
+            self._emit_status(False, "Stopped", 0.0)
 
     def test_single_rule(
         self,
@@ -1961,6 +1996,8 @@ class FarmEngine:
                                 self._fishing_item_history.append(
                                     (ts_str, caught_item.item_name, caught_item.quantity)
                                 )
+                                if len(self._fishing_item_history) > MAX_FISHING_HISTORY:
+                                    del self._fishing_item_history[:-MAX_FISHING_HISTORY]
                                 self._fishing_last_item = caught_item.display_text
                                 self._emit_status(True, f"CAUGHT {caught_item.display_text}", 0.0)
                                 self._log(
@@ -1970,6 +2007,8 @@ class FarmEngine:
                                 )
                             else:
                                 self._fishing_item_history.append((ts_str, "Unknown catch", 0))
+                                if len(self._fishing_item_history) > MAX_FISHING_HISTORY:
+                                    del self._fishing_item_history[:-MAX_FISHING_HISTORY]
                                 self._emit_status(True, "CAUGHT ITEM", 0.0)
                                 self._log(
                                     f"[FISHING][Loop #{loop_num}] Completed reel burst! Catches: {self._fishing_catches}"

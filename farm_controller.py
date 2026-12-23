@@ -6,12 +6,14 @@ Keeps all `core.*` imports lazy and isolated so missing optional dependencies
 
 from __future__ import annotations
 
+from pathlib import Path
 import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
     from core.engine import EngineStatus, FarmEngine
+    from core.farm_stats import FarmStatsData, FarmStatsStore
     from core.hotkey_registry import HotkeyConfig
     from core.hotkeys import ArmedBinding, GlobalHotkeyManager
     from core.input_controller import RobloxInputController
@@ -31,6 +33,7 @@ class FarmController:
     """Thread-safe controller wrapping `core.engine.FarmEngine` and profile storage."""
 
     STATUS_THROTTLE_SEC: float = 0.125  # max ~8 status updates/sec
+    STATS_FLUSH_INTERVAL_SEC: float = 5.0  # periodic disk flush while running
 
     def __init__(
         self,
@@ -38,6 +41,7 @@ class FarmController:
         *,
         enable_hotkeys: bool = True,
         hotkeys_config: HotkeyConfig | None = None,
+        stats_path: Path | None = None,
     ) -> None:
         self._post = post
 
@@ -54,8 +58,14 @@ class FarmController:
 
         self._target_pid: int | None = None
         self._engine: FarmEngine | None = None
+        self._stats_store: FarmStatsStore | None = None
         self._hotkeys: GlobalHotkeyManager | None = None
         self._initialized: bool = False
+
+        # Runtime & periodic JSON flush tracking
+        self._runtime_last_tick: float | None = None
+        self._running_task_mode: Any = None
+        self._last_stats_flush: float = 0.0
 
         # Core module / class handles populated on successful lazy import
         self._core_capture: Any = None
@@ -111,6 +121,7 @@ class FarmController:
             import core.storage as core_storage
             import core.window_manager as core_wm
             from core.engine import FarmEngine
+            from core.farm_stats import FarmStatsStore
             from core.fishing import ClickFastDetector
             from core.mining import OreDetector
             from core.models import (
@@ -149,10 +160,14 @@ class FarmController:
 
         self.load(self.profile_name)
 
+        self._stats_store = FarmStatsStore(path=stats_path)
+        saved_stats = self._stats_store.load()
+
         self._engine = FarmEngine(
             on_log=self._on_engine_log,
             on_status=self._on_engine_status,
         )
+        self._engine.load_stats(saved_stats)
         self._initialized = True
 
         if enable_hotkeys:
@@ -166,12 +181,36 @@ class FarmController:
         self._post("farm_log", msg)
 
     def _on_engine_status(self, st: EngineStatus) -> None:
-        if not st.running:
-            self.started_at = None
-
         to_emit: EngineStatus | None = None
         with self._status_lock:
             now = time.monotonic()
+
+            # Account elapsed runtime and sync stats into JSON store
+            runtime_delta = 0.0
+            if self._runtime_last_tick is not None:
+                runtime_delta = max(0.0, now - self._runtime_last_tick)
+                self._runtime_last_tick = now if st.running else None
+
+            if not st.running:
+                self.started_at = None
+                self._running_task_mode = None
+
+            if self._stats_store is not None:
+                due_flush = (
+                    (not st.running)
+                    or (now - self._last_stats_flush) >= self.STATS_FLUSH_INTERVAL_SEC
+                )
+                try:
+                    milestone = self._stats_store.sync_from_engine_status(
+                        st,
+                        runtime_delta_sec=runtime_delta,
+                        persist=due_flush,
+                    )
+                    if due_flush or milestone:
+                        self._last_stats_flush = now
+                except Exception as exc:
+                    self._post("log", f"[Farm] Could not save live status: {exc}")
+
             running_changed = (
                 self._last_status_running is None
                 or st.running != self._last_status_running
@@ -254,7 +293,20 @@ class FarmController:
                 "warn",
             )
 
-        self.started_at = time.monotonic()
+        # Pick up any external JSON edits before starting a new run
+        if self._stats_store is not None:
+            try:
+                if self._stats_store.reload_if_changed():
+                    self._engine.load_stats(self._stats_store.snapshot())
+            except Exception:
+                pass
+
+        now = time.monotonic()
+        with self._status_lock:
+            self.started_at = now
+            self._runtime_last_tick = now
+            self._running_task_mode = self.active_task
+            self._last_stats_flush = now
         ok = self._engine.start(
             self.switch_hit,
             self.screen_rule,
@@ -265,7 +317,10 @@ class FarmController:
             estop_key_label=self.get_hotkey_display("farm_estop"),
         )
         if not ok:
-            self.started_at = None
+            with self._status_lock:
+                self.started_at = None
+                self._runtime_last_tick = None
+                self._running_task_mode = None
             self._post("toast", "Could not start farm engine.", "warn")
             return False
 
@@ -274,10 +329,31 @@ class FarmController:
     def stop(self, emergency: bool = False) -> None:
         if not self.available or self._engine is None:
             return
+        was_running = self.is_running()
         try:
-            self._engine.stop(emergency=emergency)
+            if was_running or emergency:
+                self._engine.stop(emergency=emergency)
         finally:
-            self.started_at = None
+            with self._status_lock:
+                if self._runtime_last_tick is not None and self._stats_store is not None:
+                    delta = max(0.0, time.monotonic() - self._runtime_last_tick)
+                    task_to_credit = (
+                        self._running_task_mode
+                        if self._running_task_mode is not None
+                        else self.active_task
+                    )
+                    try:
+                        self._stats_store.add_runtime(task_to_credit, delta, persist=True)
+                    except Exception:
+                        pass
+                elif was_running and self._stats_store is not None:
+                    try:
+                        self._stats_store.save()
+                    except Exception:
+                        pass
+                self.started_at = None
+                self._runtime_last_tick = None
+                self._running_task_mode = None
             self.save()
 
     def toggle(self) -> bool:
@@ -326,10 +402,77 @@ class FarmController:
                 return None
         return self._fallback_controller
 
-    def reset_stats(self) -> None:
+    def _coerce_task_mode(self, task: Any) -> Any:
+        if task is None or self._TaskMode is None:
+            return None
+        if isinstance(task, self._TaskMode):
+            return task
+        raw = str(getattr(task, "value", task) or "").strip().lower()
+        try:
+            return self._TaskMode(raw)
+        except ValueError:
+            return None
+
+    def get_saved_stats(self, *, reload_from_disk: bool = True) -> FarmStatsData | None:
+        """Read current Live Status stats from `data/farm_stats.json`."""
+        if not self.available or self._stats_store is None:
+            return None
+        reloaded = False
+        if reload_from_disk and not self.is_running():
+            try:
+                reloaded = self._stats_store.reload_if_changed()
+            except Exception:
+                reloaded = False
+        snap = self._stats_store.snapshot(reload_from_disk=False)
+        if reloaded and self._engine is not None and not self.is_running():
+            self._engine.load_stats(snap)
+        return snap
+
+    def get_stats_path(self) -> Path | None:
+        if self._stats_store is None:
+            return None
+        return self._stats_store.path
+
+    def get_session_elapsed(self) -> float:
+        with self._status_lock:
+            if self.started_at is None:
+                return 0.0
+            return max(0.0, time.monotonic() - self.started_at)
+
+    def get_total_runtime_sec(self, task: Any = None) -> float:
+        """Return total saved runtime for `task` plus any uncredited live delta."""
+        if not self.available or self._stats_store is None:
+            return 0.0
+        target = task if task is not None else self.active_task
+        target_val = str(getattr(target, "value", target) or "switch_hit").strip().lower()
+        with self._status_lock:
+            base = self._stats_store.runtime_exact(target_val)
+            if self._runtime_last_tick is not None and self._running_task_mode is not None:
+                run_val = str(
+                    getattr(self._running_task_mode, "value", self._running_task_mode) or ""
+                ).strip().lower()
+                if run_val == target_val:
+                    base += max(0.0, time.monotonic() - self._runtime_last_tick)
+            return base
+
+    def reset_stats(self, task: Any = None) -> FarmStatsData | None:
+        """Reset stats for one task (e.g. `TaskMode.FISHING`) or all tasks (`task=None`)."""
         if not self.available or self._engine is None:
-            return
-        self._engine.reset_stats()
+            return None
+        target_mode = self._coerce_task_mode(task)
+        self._engine.reset_stats(target_mode)
+        with self._status_lock:
+            now = time.monotonic()
+            if self.is_running():
+                if target_mode is None or target_mode == self._running_task_mode:
+                    self.started_at = now
+                    self._runtime_last_tick = now
+                    self._last_stats_flush = now
+            if self._stats_store is None:
+                return None
+            if target_mode is None:
+                return self._stats_store.reset_all()
+            return self._stats_store.reset_task(target_mode)
 
     # ------------------------------------------------------------------
     # Target window selection & lookup

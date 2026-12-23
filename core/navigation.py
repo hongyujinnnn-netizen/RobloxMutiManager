@@ -3068,6 +3068,8 @@ class KillConfirmer:
         self.kills: int = 0
         self.last_kill_t: float = -1e9
         self.ttk_history: deque[float] = deque(maxlen=50)
+        self.ttk_sum_sec: float = 0.0
+        self.ttk_count: int = 0
         self.recent_cues: list[tuple[float, str, bool]] = []  # (t, cue_name, is_strong)
         self._last_flash_t: float = -1e9
 
@@ -3093,9 +3095,23 @@ class KillConfirmer:
 
     @property
     def avg_ttk(self) -> float:
+        if self.ttk_count > 0:
+            return self.ttk_sum_sec / float(self.ttk_count)
         if not self.ttk_history:
             return 0.0
         return sum(self.ttk_history) / float(len(self.ttk_history))
+
+    def record_ttk(self, ttk: float) -> None:
+        val = max(0.0, float(ttk))
+        self.ttk_history.append(val)
+        self.ttk_sum_sec += val
+        self.ttk_count += 1
+
+    def hydrate_stats(self, kills: int, ttk_sum_sec: float = 0.0, ttk_count: int = 0) -> None:
+        self.kills = max(0, int(kills))
+        self.ttk_sum_sec = max(0.0, float(ttk_sum_sec))
+        self.ttk_count = max(0, int(ttk_count))
+        self.ttk_history.clear()
 
     def reset_target(self, track_id: int = -1, now: float = 0.0) -> None:
         self._active_track_id = track_id
@@ -3112,6 +3128,8 @@ class KillConfirmer:
         self.kills = 0
         self.last_kill_t = -1e9
         self.ttk_history.clear()
+        self.ttk_sum_sec = 0.0
+        self.ttk_count = 0
         self._sf_initialized = False
         self._sf_visible = False
         self._sf_absent_frames = 0
@@ -3359,7 +3377,7 @@ class KillConfirmer:
             ttk = max(0.0, now - self._target_first_engaged_t)
             self.kills += 1
             self.last_kill_t = now
-            self.ttk_history.append(ttk)
+            self.record_ttk(ttk)
             ev = KillEvent(
                 t=now,
                 cues=tuple(distinct_cues),

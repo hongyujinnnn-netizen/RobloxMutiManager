@@ -48,6 +48,7 @@ APP_EXCLUDES = [
     'core',
     'core.capture',
     'core.engine',
+    'core.farm_stats',
     'core.fishing',
     'core.hotbar',
     'core.hotkey_registry',

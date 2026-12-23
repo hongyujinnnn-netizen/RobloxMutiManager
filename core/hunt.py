@@ -238,9 +238,22 @@ class HuntStateMachine:
     def avg_ttk(self) -> float:
         return self.confirmer.avg_ttk
 
+    @property
+    def ttk_sum_sec(self) -> float:
+        return self.confirmer.ttk_sum_sec
+
+    @property
+    def ttk_count(self) -> int:
+        return self.confirmer.ttk_count
+
+    def hydrate_stats(self, kills: int, ttk_sum_sec: float = 0.0, ttk_count: int = 0) -> None:
+        self.confirmer.hydrate_stats(kills, ttk_sum_sec, ttk_count)
+
     def reset_stats(self) -> None:
         self.confirmer.kills = 0
         self.confirmer.ttk_history.clear()
+        self.confirmer.ttk_sum_sec = 0.0
+        self.confirmer.ttk_count = 0
 
     def notify_camera_rotate(self, direction: str, duration_ms: int) -> None:
         self.tracker.on_camera_rotate(direction, duration_ms)
@@ -736,7 +749,7 @@ class HuntStateMachine:
                     cues = tuple(pending + (["vanished"] if "vanished" not in pending else []))
                     self.confirmer.kills += 1
                     self.confirmer.last_kill_t = now
-                    self.confirmer.ttk_history.append(ttk)
+                    self.confirmer.record_ttk(ttk)
                     ev = KillEvent(t=now, cues=cues, track_id=self._confirm_track_id, ttk=ttk)
                     self.confirmer.reset_target(track_id=-1, now=now)
                     self._enter_loot_pause(ev, now, killed_tgt=ref_tgt)

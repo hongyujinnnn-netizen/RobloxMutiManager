@@ -72,6 +72,11 @@ def get_profiles_dir() -> Path:
     return profiles_dir
 
 
+def get_farm_stats_path() -> Path:
+    """Return path to the persisted Farm Live Status JSON file."""
+    return get_data_dir() / "farm_stats.json"
+
+
 def resolve_template_path(template_path: str) -> Path:
     """Resolve a template path stored relative to app dir or absolute."""
     p = Path(template_path)
