@@ -6,7 +6,7 @@ import os
 import re
 
 # Bump APP_VERSION for any Python/asset update (hot-patchable without rebuilding .exe)
-APP_VERSION: str = "1.1.1"
+APP_VERSION: str = "1.2.0"
 
 # Bump RUNTIME_VERSION only when binary/pip dependencies in requirements.txt change (.exe rebuild)
 RUNTIME_VERSION: str = "1.0.0"
