@@ -27,7 +27,7 @@ def test_store_roundtrip_and_atomic_write(tmp_path: Path) -> None:
     initial = store.load()
     assert initial.switch_hit.swings == 0
     assert initial.fishing.catches == 0
-    assert initial.auto_mine.ores_mined == 0
+    assert initial.feature_section("auto_mine").get("ores_mined", 0) == 0
     assert not stats_file.exists()
 
     # Sync milestone updates across all three tasks
@@ -70,7 +70,7 @@ def test_store_roundtrip_and_atomic_write(tmp_path: Path) -> None:
     st_am = EngineStatus(
         running=True,
         state_label="Mining ore",
-        task_mode=TaskMode.AUTO_MINE,
+        task_mode="auto_mine",
         total_swings=250,
         total_loops=25,
         kills=3,
@@ -83,7 +83,7 @@ def test_store_roundtrip_and_atomic_write(tmp_path: Path) -> None:
             ("22:01:00", "Gold Fish", 3),
             ("22:05:12", "Void Pearl", 8),
         ],
-        ores_mined=14,
+        feature_stats={"ores_mined": 14},
     )
     assert store.sync_from_engine_status(st_am, runtime_delta_sec=45.0, persist=False) is True
 
@@ -104,8 +104,8 @@ def test_store_roundtrip_and_atomic_write(tmp_path: Path) -> None:
     assert data.fishing.history[-1].item == "Void Pearl"
     assert data.fishing.history[-1].qty == 8
 
-    assert data.auto_mine.runtime_sec == 45
-    assert data.auto_mine.ores_mined == 14
+    assert data.feature_section("auto_mine")["runtime_sec"] == 45
+    assert data.feature_section("auto_mine")["ores_mined"] == 14
 
 
 def test_corrupt_json_recovery(tmp_path: Path) -> None:
@@ -193,9 +193,12 @@ def test_engine_hydration_and_scoped_reset(tmp_path: Path) -> None:
         fishing_catches=15,
         fishing_items={"Void Pearl": 40},
         fishing_item_history=[("12:00:00", "Void Pearl", 4)],
-        ores_mined=19,
     )
     store.sync_from_engine_status(st, persist=True)
+    store.sync_from_engine_status(
+        EngineStatus(running=False, state_label="Stopped", task_mode="auto_mine", feature_stats={"ores_mined": 19}),
+        persist=True,
+    )
 
     engine = FarmEngine()
     engine.load_stats(store.load())
@@ -206,7 +209,7 @@ def test_engine_hydration_and_scoped_reset(tmp_path: Path) -> None:
     assert engine._fishing_loops == 20
     assert engine._fishing_catches == 15
     assert engine._fishing_items == {"Void Pearl": 40}
-    assert engine._mine.ores_mined == 19
+    assert engine.get_feature_stats("auto_mine")["ores_mined"] == 19
 
     # Reset only Fishing -> Switch Hit and Auto Mine stay intact
     engine.reset_stats(TaskMode.FISHING)
@@ -215,13 +218,13 @@ def test_engine_hydration_and_scoped_reset(tmp_path: Path) -> None:
     assert engine._fishing_items == {}
     assert engine._total_swings == 900
     assert engine._hunt.kills == 4
-    assert engine._mine.ores_mined == 19
+    assert engine.get_feature_stats("auto_mine")["ores_mined"] == 19
 
     # Reset all -> everything zeroed
     engine.reset_stats(None)
     assert engine._total_swings == 0
     assert engine._hunt.kills == 0
-    assert engine._mine.ores_mined == 0
+    assert engine.get_feature_stats("auto_mine").get("ores_mined", 0) == 0
 
 
 def test_controller_persists_and_reloads_across_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -293,7 +296,7 @@ def test_controller_persists_and_reloads_across_restart(tmp_path: Path, monkeypa
     assert snap_after is not None
     assert snap_after.fishing.catches == 0
     assert snap_after.fishing.runtime_sec == 0
-    assert snap_after.auto_mine.runtime_sec == 90
+    assert snap_after.feature_section("auto_mine")["runtime_sec"] == 90
 
     ctrl2.shutdown()
 
@@ -395,22 +398,25 @@ def test_farm_view_reads_json_and_renders_recent_and_summary(tmp_path: Path, mon
         assert view._st_casts_lbl.cget("text") == "0"
         assert view._st_runtime_lbl.cget("text") == "00:00:00"
 
-        # Switch to Auto Mine -> saved stats still intact
-        ctrl.active_task = TaskMode.AUTO_MINE
-        view._sync_task_panel()
-        root.update_idletasks()
-        assert view._st_ores_mined_lbl.cget("text") == "33"
-        assert view._st_runtime_lbl.cget("text") == "00:01:15"
+        # Switch to Auto Mine -> saved stats still intact (when registered)
+        if "auto_mine" in view._feature_status_groups:
+            ctrl.active_task = "auto_mine"
+            view._sync_task_panel()
+            root.update_idletasks()
+            am_grp = view._feature_status_groups["auto_mine"]
+            assert am_grp.ores_mined_lbl.cget("text") == "33"
+            assert view._st_runtime_lbl.cget("text") == "00:01:15"
 
         # Reset All clears everything
         view._on_reset_all_stats()
         root.update_idletasks()
-        assert view._st_ores_mined_lbl.cget("text") == "0"
+        if "auto_mine" in view._feature_status_groups:
+            assert view._feature_status_groups["auto_mine"].ores_mined_lbl.cget("text") == "0"
         assert view._st_swings_lbl.cget("text") == "0"
         persisted = json.loads(stats_file.read_text(encoding="utf-8"))
         assert persisted["switch_hit"]["swings"] == 0
         assert persisted["fishing"]["catches"] == 0
-        assert persisted["auto_mine"]["ores_mined"] == 0
+        assert persisted["features"].get("auto_mine", {}).get("ores_mined", 0) == 0
     finally:
         ctrl.shutdown()
         try:

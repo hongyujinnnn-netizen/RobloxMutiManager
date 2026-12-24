@@ -9,7 +9,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import mss
 import numpy as np
@@ -34,7 +34,6 @@ from core.models import (
     HOTBAR_KEYS,
     ActionType,
     AppSettings,
-    AutoMineConfig,
     FarmRule,
     FishingConfig,
     HitMode,
@@ -45,7 +44,6 @@ from core.models import (
     TaskMode,
 )
 from core.hunt import HuntStateMachine, plan_search_miss_actions
-from core.mining import MineStateMachine, OreDetector
 from core.navigation import (
     LANDMARK_RETREAT_DIST,
     MonsterAppearanceDetector,
@@ -64,7 +62,7 @@ from rbx_manager.platform.window_manager import find_roblox_window, focus_window
 class EngineStatus:
     running: bool
     state_label: str
-    task_mode: TaskMode = TaskMode.SWITCH_HIT
+    task_mode: Any = TaskMode.SWITCH_HIT
     active_slot: str = ""
     total_swings: int = 0
     total_loops: int = 0
@@ -82,8 +80,8 @@ class EngineStatus:
     avg_ttk: float = 0.0
     ttk_sum_sec: float = 0.0
     ttk_count: int = 0
-    ores_mined: int = 0
-    ores_detected: int = 0
+    feature_stats: dict[str, Any] = field(default_factory=dict)
+    feature_live: dict[str, Any] = field(default_factory=dict)
 
 
 class FarmEngine:
@@ -108,10 +106,12 @@ class FarmEngine:
         self._ocr_fn_override = ocr_fn
 
         self._lock = threading.Lock()
-        self._active_task = TaskMode.SWITCH_HIT
+        self._active_task: Any = TaskMode.SWITCH_HIT
         self._switch_hit = SwitchHitConfig()
         self._fishing = FishingConfig()
-        self._auto_mine = AutoMineConfig()
+        self._feature_configs: dict[str, Any] = {}
+        self._feature_stats: dict[str, dict[str, Any]] = {}
+        self._feature_live: dict[str, dict[str, Any]] = {}
         self._screen_rule: FarmRule | None = None
         self._settings = AppSettings()
 
@@ -140,12 +140,8 @@ class FarmEngine:
         self._last_nogo_log = 0.0
         self._last_nogo_debug_save = 0.0
         self._hunt = HuntStateMachine()
-        self._mine = MineStateMachine()
-        self._ores_detected = 0
         self._last_hunt_debug_save = 0.0
-        self._last_mine_debug_save = 0.0
         self._last_approach_log = 0.0
-        self._last_mine_approach_log = 0.0
 
     @property
     def is_running(self) -> bool:
@@ -167,14 +163,31 @@ class FarmEngine:
         with self._lock:
             return self._settings
 
+    def _task_id(self, task: Any = None) -> str:
+        t = self._active_task if task is None else task
+        return str(getattr(t, "value", t) or feature_registry.DEFAULT_FEATURE_ID).strip().lower()
+
+    def _get_feature_config(self, feature_id: str, config_cls: type | None = None) -> Any:
+        with self._lock:
+            cfg = self._feature_configs.get(feature_id)
+            if cfg is None and config_cls is not None:
+                cfg = config_cls()
+                self._feature_configs[feature_id] = cfg
+            return cfg
+
+    def get_feature_stats(self, feature_id: str) -> dict[str, Any]:
+        key = str(getattr(feature_id, "value", feature_id) or "").strip().lower()
+        with self._lock:
+            return dict(self._feature_stats.get(key, {}))
+
     def update_config(
         self,
         switch_hit: SwitchHitConfig,
         screen_rule: FarmRule | None,
         settings: AppSettings,
         fishing: FishingConfig | None = None,
-        active_task: TaskMode | None = None,
-        auto_mine: AutoMineConfig | None = None,
+        active_task: Any | None = None,
+        feature_configs: dict[str, Any] | None = None,
     ) -> None:
         task_ref: FarmTask | None = None
         task_cfg = None
@@ -182,19 +195,25 @@ class FarmEngine:
             self._switch_hit = SwitchHitConfig.from_dict(switch_hit.to_dict())
             if fishing is not None:
                 self._fishing = FishingConfig.from_dict(fishing.to_dict())
-            if auto_mine is not None:
-                self._auto_mine = AutoMineConfig.from_dict(auto_mine.to_dict())
+            if isinstance(feature_configs, dict):
+                for fid, cfg in feature_configs.items():
+                    key = str(fid).strip().lower()
+                    if hasattr(cfg, "to_dict") and hasattr(cfg.__class__, "from_dict"):
+                        self._feature_configs[key] = cfg.__class__.from_dict(cfg.to_dict())
+                    else:
+                        self._feature_configs[key] = cfg
             if active_task is not None:
                 self._active_task = active_task
             self._screen_rule = screen_rule
             self._settings = settings
             task_ref = self._task
-            if self._active_task == TaskMode.FISHING:
+            active_id = self._task_id()
+            if active_id == "fishing":
                 task_cfg = self._fishing
-            elif self._active_task == TaskMode.AUTO_MINE:
-                task_cfg = self._auto_mine
-            else:
+            elif active_id == "switch_hit":
                 task_cfg = self._switch_hit
+            else:
+                task_cfg = self._feature_configs.get(active_id)
         if task_ref is not None:
             task_ref.on_config_changed(task_cfg)
 
@@ -221,18 +240,24 @@ class FarmEngine:
             self._fishing_stop_reason = str(stats.fishing.last_stop_reason or "")
             self._fishing_water_misses = 0
 
-            self._mine.ores_mined = max(0, int(stats.auto_mine.ores_mined))
+            self._feature_stats = {
+                str(k): dict(v)
+                for k, v in stats.feature_sections.items()
+                if isinstance(v, dict)
+            }
 
-    def reset_stats(self, task: TaskMode | None = None) -> None:
-        """Reset stats for all tasks (task=None) or a single TaskMode."""
+    def reset_stats(self, task: Any | None = None) -> None:
+        """Reset stats for all tasks (task=None) or a single feature ID / TaskMode."""
+        task_key = None if task is None else self._task_id(task)
+        task_ref: FarmTask | None = None
         with self._lock:
-            if task is None or task == TaskMode.SWITCH_HIT:
+            if task_key is None or task_key == "switch_hit":
                 self._total_swings = 0
                 self._total_loops = 0
                 self._screen_triggers = 0
                 self._active_slot = ""
                 self._hunt.reset_stats()
-            if task is None or task == TaskMode.FISHING:
+            if task_key is None or task_key == "fishing":
                 self._fishing_loops = 0
                 self._fishing_catches = 0
                 self._fishing_items.clear()
@@ -240,15 +265,43 @@ class FarmEngine:
                 self._fishing_last_item = ""
                 self._fishing_water_misses = 0
                 self._fishing_stop_reason = ""
-            if task is None or task == TaskMode.AUTO_MINE:
-                self._ores_detected = 0
-                self._mine.reset_stats()
+            if task_key is None:
+                self._feature_stats.clear()
+                self._feature_live.clear()
+                task_ref = self._task
+            elif task_key not in ("switch_hit", "fishing"):
+                self._feature_stats[task_key] = {}
+                self._feature_live.pop(task_key, None)
+                if self._task_id() == task_key:
+                    task_ref = self._task
+        if task_ref is not None and hasattr(task_ref, "reset_stats"):
+            task_ref.reset_stats()
 
     def _log(self, msg: str) -> None:
         if self._on_log:
             self._on_log(msg)
 
-    def _emit_status(self, running: bool, label: str, hps: float = 0.0) -> None:
+    def _emit_status(
+        self,
+        running: bool,
+        label: str,
+        hps: float = 0.0,
+        *,
+        move_status: str | None = None,
+        feature_stats: dict[str, Any] | None = None,
+        feature_live: dict[str, Any] | None = None,
+    ) -> None:
+        active_id = self._task_id()
+        if move_status is not None:
+            self._move_status = move_status
+        if isinstance(feature_stats, dict):
+            sec = self._feature_stats.setdefault(active_id, {})
+            sec.update(feature_stats)
+        if running and isinstance(feature_live, dict):
+            self._feature_live[active_id] = dict(feature_live)
+        elif not running:
+            self._feature_live.pop(active_id, None)
+
         if self._on_status:
             self._on_status(
                 EngineStatus(
@@ -272,8 +325,8 @@ class FarmEngine:
                     avg_ttk=self._hunt.avg_ttk,
                     ttk_sum_sec=self._hunt.ttk_sum_sec,
                     ttk_count=self._hunt.ttk_count,
-                    ores_mined=self._mine.ores_mined,
-                    ores_detected=self._ores_detected if running else 0,
+                    feature_stats=dict(self._feature_stats.get(active_id, {})),
+                    feature_live=dict(self._feature_live.get(active_id, {})) if running else {},
                 )
             )
 
@@ -283,8 +336,8 @@ class FarmEngine:
         screen_rule: FarmRule | None,
         settings: AppSettings,
         fishing: FishingConfig | None = None,
-        active_task: TaskMode = TaskMode.SWITCH_HIT,
-        auto_mine: AutoMineConfig | None = None,
+        active_task: Any = TaskMode.SWITCH_HIT,
+        feature_configs: dict[str, Any] | None = None,
         estop_key_label: str = "F8",
     ) -> bool:
         if self.is_running:
@@ -294,17 +347,19 @@ class FarmEngine:
         if fell_back:
             raw_id = getattr(active_task, "value", active_task)
             self._log(f"Unknown or disabled task '{raw_id}'; falling back to {feature.label}.")
-        resolved_task = TaskMode(feature.id)
+        try:
+            resolved_task: Any = TaskMode(feature.id)
+        except ValueError:
+            resolved_task = feature.id
 
         fish_cfg = fishing if fishing is not None else FishingConfig()
-        mine_cfg = auto_mine if auto_mine is not None else AutoMineConfig()
         self.update_config(
             switch_hit,
             screen_rule,
             settings,
             fishing=fish_cfg,
             active_task=resolved_task,
-            auto_mine=mine_cfg,
+            feature_configs=feature_configs,
         )
 
         if feature.id == "switch_hit":
@@ -333,18 +388,15 @@ class FarmEngine:
         self._last_nogo_log = 0.0
         self._last_nogo_debug_save = 0.0
         self._last_hunt_debug_save = 0.0
-        self._last_mine_debug_save = 0.0
         self._last_approach_log = 0.0
-        self._last_mine_approach_log = 0.0
-        self._ores_detected = 0
-        # Reset transient hunt & mine tracker state while preserving cumulative session stats
+        self._feature_live.pop(feature.id, None)
+        # Reset transient hunt tracker state while preserving cumulative session stats
         self._hunt.tracker.reset()
         self._hunt.confirmer.reset_target()
         self._hunt.state = "SEARCH"
         self._hunt.state_entered_t = time.monotonic()
         self._hunt.miss_scans = 0
         self._hunt.last_status_text = "Searching"
-        self._mine.reset_session(now=time.monotonic())
 
         if feature.id == "fishing":
             self._fishing_water_misses = 0
@@ -357,9 +409,13 @@ class FarmEngine:
             lock=self._lock,
             emit_status=self._emit_status,
             log=self._log,
-            stats=None,
+            stats=self._feature_stats.setdefault(feature.id, {}),
             get_settings=self._get_settings,
             capture=capture_region_bgr,
+            get_config=lambda fid=feature.id, cls=feature.config_cls: self._get_feature_config(fid, cls),
+            capture_pil_frame=lambda sct, s: self._capture_pil_frame(sct, s),
+            safe_move=lambda *a, **kw: self._safe_move(*a, **kw),
+            estop_key_label=estop_key_label,
             engine=self,
         )
         self._task = feature.create_task(ctx)
@@ -382,15 +438,7 @@ class FarmEngine:
             self._emit_status(True, "Starting Fishing...", 0.0)
             return True
 
-        if feature.id == "auto_mine":
-            cam_txt = "Smart Cam ON" if mine_cfg.smart_camera else "Smart Cam OFF"
-            early_txt = ", early-leave ON" if mine_cfg.early_leave_on_break else ""
-            self._log(
-                f"STARTED [AUTO MINE]: Wait {mine_cfg.mine_wait_sec:.1f}s{early_txt} | "
-                f"Step {mine_cfg.move_step_ms}ms | Near {mine_cfg.mine_radius:.2f} | {cam_txt}. "
-                f"Press {estop_key_label} for Emergency Stop."
-            )
-            self._emit_status(True, "Starting Auto Mine...", 0.0)
+        if feature.id != "switch_hit":
             return True
 
         wait_s = max(0.0, min(60.0, switch_hit.move_pause_ms / 1000.0))
@@ -428,7 +476,7 @@ class FarmEngine:
         self._task = None
         self._active_slot = ""
         self._move_status = ""
-        self._ores_detected = 0
+        self._feature_live.clear()
         if was_running or emergency:
             prefix = "EMERGENCY STOP" if emergency else "STOPPED"
             self._log(f"{prefix} — all keys released.")
@@ -2090,405 +2138,6 @@ class FarmEngine:
                 else "Stopped"
             )
             self._emit_status(False, stop_label, 0.0)
-
-    # ------------------------------------------------------------------
-    # Auto Mine Worker Loop (Move Closer to Ore + Smart Camera + Wait)
-    # ------------------------------------------------------------------
-
-    def _maybe_save_mine_debug(self, frame: Image.Image | None) -> None:
-        if os.environ.get("RMM_MINE_DEBUG") != "1" or frame is None:
-            return
-        now = time.monotonic()
-        if (now - self._last_mine_debug_save) < 0.5:
-            return
-        self._last_mine_debug_save = now
-        try:
-            debug_dir = Path("data") / "debug"
-            debug_dir.mkdir(parents=True, exist_ok=True)
-            safe_state = re.sub(r"[^a-zA-Z0-9_-]+", "_", self._mine.state.strip().lower()) or "state"
-            ts = f"{time.time():.2f}".replace(".", "_")
-            out_path = debug_dir / f"mine_{ts}_{safe_state}.png"
-            overlay = self._mine.render_debug(frame)
-            overlay.save(out_path)
-            existing = sorted(debug_dir.glob("mine_*.png"), key=lambda p: p.stat().st_mtime)
-            for old in existing[:-100]:
-                try:
-                    old.unlink()
-                except OSError:
-                    pass
-        except Exception:
-            pass
-
-    def _execute_mine_wall_escape(
-        self,
-        sct: mss.mss,
-        settings: AppSettings,
-        wall_helper: WallStuckHelper,
-        reason: str,
-        pre_img: Image.Image,
-        use_smart_cam: bool,
-    ) -> tuple[bool, bool]:
-        """Cave-safe wall recovery for Auto Mine: test camera first, then S -> S+A -> S+D -> W."""
-        _, occ_open_dir = MonsterDetector.analyze_view_occlusion(pre_img)
-        check_dir = wall_helper.next_camera_check_direction(occ_open_dir)
-        self._move_status = f"Wall-check ({check_dir})"
-        self._emit_status(True, self._move_status, 0.0)
-        self._log(f"[AUTO MINE] Wall-stuck check ({reason}) — testing camera ({check_dir}) first...")
-
-        pre_cam_bytes = MonsterDetector._downsample_bytes(pre_img)
-        ok_rot = self.controller.rotate_camera(check_dir, duration_ms=420, stop_event=self._stop_event)
-        if ok_rot:
-            self._mine.notify_camera_rotate(check_dir, 420)
-        if self._stop_event.is_set():
-            return False, False
-        if not interruptible_sleep(0.18, self._stop_event):
-            return False, False
-
-        after_cam_img = self._capture_pil_frame(sct, settings)
-        if self._stop_event.is_set():
-            return False, False
-
-        cam_delta = 0.0
-        still_occluded = False
-        if after_cam_img is not None:
-            after_cam_bytes = MonsterDetector._downsample_bytes(after_cam_img)
-            cam_delta = MonsterDetector.view_change_ratio_bytes(pre_cam_bytes, after_cam_bytes)
-            still_occluded, _ = MonsterDetector.analyze_view_occlusion(after_cam_img)
-            if (
-                ok_rot
-                and cam_delta >= WallStuckHelper.CAMERA_CHECK_MOVED_THRESHOLD
-                and not still_occluded
-                and wall_helper.failed_walk_streak < 2
-            ):
-                self._log(
-                    f"[AUTO MINE] Camera moved ({cam_delta * 100:.0f}%) — not stuck, scanning new view."
-                )
-                wall_helper.mark_camera_free(post_img=after_cam_img)
-                if not interruptible_sleep(0.15, self._stop_event):
-                    return False, False
-                return True, False
-            pre_img = after_cam_img
-
-        plan = wall_helper.build_escape_plan()
-        ref_bytes = MonsterDetector._downsample_bytes(pre_img)
-        post_img: Image.Image | None = None
-        any_moved = False
-        ore_spotted = False
-        tried_labels: list[str] = []
-
-        for keys, ux, uy, dur_ms in plan:
-            step_label = "+".join(keys)
-            self._move_status = f"Wall escape {step_label}"
-            self._emit_status(True, self._move_status, 0.0)
-            if not tried_labels:
-                self._log(f"[AUTO MINE] Wall-stuck confirmed — holding {step_label} ({dur_ms}ms).")
-            else:
-                self._log(f"[AUTO MINE] Still stuck after {tried_labels[-1]} — trying {step_label} ({dur_ms}ms).")
-            tried_labels.append(step_label)
-
-            ok_m, _skeys, m_ux, m_uy, m_dur = self._safe_move(
-                keys,
-                ux,
-                uy,
-                dur_ms,
-                None,
-                tag="AUTO MINE",
-                avoid_landmarks=False,
-                frame=post_img or pre_img,
-            )
-            if self._stop_event.is_set():
-                return False, True
-            if ok_m:
-                self._mine.notify_move(m_ux, m_uy, m_dur)
-            else:
-                break
-
-            if not interruptible_sleep(0.20, self._stop_event):
-                return False, True
-
-            img_p = self._capture_pil_frame(sct, settings)
-            if self._stop_event.is_set():
-                return False, True
-            if img_p is None:
-                any_moved = True
-                break
-
-            post_img = img_p
-            cur_bytes = MonsterDetector._downsample_bytes(img_p)
-            moved_r = MonsterDetector.view_change_ratio_bytes(ref_bytes, cur_bytes)
-            if moved_r >= WallStuckHelper.ESCAPE_MOVED_THRESHOLD:
-                any_moved = True
-            ref_bytes = cur_bytes
-
-            occ_post, _ = MonsterDetector.analyze_view_occlusion(img_p)
-            ores_post = OreDetector.detect(img_p)
-            if ores_post and not occ_post:
-                ore_spotted = True
-                any_moved = True
-                self._log(
-                    f"[AUTO MINE] Cleared wall via {step_label} ({moved_r * 100:.0f}% change, {len(ores_post)} ore spotted)."
-                )
-                break
-
-        broke_free = ore_spotted or any_moved
-        if use_smart_cam and not self._stop_event.is_set():
-            self.controller.zoom_camera("out", duration_ms=240, stop_event=self._stop_event)
-            if self._stop_event.is_set():
-                return False, True
-            need_rot = not broke_free
-            open_dir = "right"
-            if post_img is not None:
-                occ, open_dir = MonsterDetector.analyze_view_occlusion(post_img)
-                need_rot = need_rot or occ
-            if need_rot:
-                if self.controller.rotate_camera(open_dir, duration_ms=420, stop_event=self._stop_event):
-                    self._mine.notify_camera_rotate(open_dir, 420)
-                if self._stop_event.is_set():
-                    return False, True
-                img_after = self._capture_pil_frame(sct, settings)
-                if img_after is not None:
-                    post_img = img_after
-
-        wall_helper.finish_escape(post_img=post_img)
-        if not ore_spotted:
-            seq_label = " → ".join(tried_labels) if tried_labels else "S → S+A → S+D → W"
-            self._log(
-                f"[AUTO MINE] Finished {seq_label} recovery ({'moved' if any_moved else 'resuming scan'})."
-            )
-        interruptible_sleep(0.20, self._stop_event)
-        return True, True
-
-    def _run_mine_loop(self) -> None:
-        """Runs Auto Mine: Smart Camera -> Move closer to nearest ore -> Wait to mine -> Next."""
-        last_wait_log = 0.0
-        last_status_emit = 0.0
-        camera_setup_done = False
-        prev_frame: Image.Image | None = None
-        pre_walk_frame: Image.Image | None = None
-
-        with self._lock:
-            init_mine = self._auto_mine
-        wall_helper = WallStuckHelper(
-            timeout_sec=init_mine.wall_stuck_timeout_sec,
-            hold_ms=init_mine.wall_escape_hold_ms,
-        )
-
-        try:
-            with mss.mss() as sct:
-                while not self._stop_event.is_set():
-                    with self._lock:
-                        cfg = self._auto_mine
-                        settings = self._settings
-
-                    if self._input_paused.is_set():
-                        self.controller.release_movement_keys()
-                        interruptible_sleep(0.05, self._stop_event)
-                        continue
-
-                    if settings.only_when_roblox_focused and not is_roblox_focused():
-                        self.controller.release_movement_keys()
-                        now_m = time.monotonic()
-                        if now_m - last_wait_log > 6.0:
-                            self._log("[AUTO MINE] Paused: waiting for Roblox Player window to be focused...")
-                            last_wait_log = now_m
-                        self._move_status = "Paused (unfocused)"
-                        if now_m - last_status_emit >= 0.30:
-                            self._emit_status(True, "Waiting for Roblox focus", 0.0)
-                            last_status_emit = now_m
-                        interruptible_sleep(0.20, self._stop_event)
-                        continue
-
-                    use_smart_cam = bool(cfg.smart_camera)
-
-                    # One-time Smart Camera bird's-eye overview once Roblox is focused
-                    if not camera_setup_done and use_smart_cam:
-                        scan_rect, _ = resolve_scan_rect(settings.scan_target)
-                        self._move_status = "Setting Smart Camera..."
-                        self._emit_status(True, "Setting Smart Camera...", 0.0)
-                        self.controller.set_camera_overview(
-                            center_xy=scan_rect.center if scan_rect else None,
-                            stop_event=self._stop_event,
-                        )
-                        camera_setup_done = True
-                        self._log("[AUTO MINE] Smart Camera bird's-eye overview set.")
-                        if self._stop_event.is_set():
-                            break
-                        if not interruptible_sleep(0.20, self._stop_event):
-                            break
-
-                    self._mine.update_params(
-                        mine_wait_sec=cfg.mine_wait_sec,
-                        early_leave_on_break=cfg.early_leave_on_break,
-                        mine_radius=cfg.mine_radius,
-                        base_step_ms=cfg.move_step_ms,
-                        smart_camera=use_smart_cam,
-                    )
-                    wall_helper.timeout_sec = max(1.0, float(cfg.wall_stuck_timeout_sec))
-                    wall_helper.hold_ms = max(500, min(5000, int(cfg.wall_escape_hold_ms)))
-
-                    t0 = time.monotonic()
-                    img = self._capture_pil_frame(sct, settings)
-                    if self._stop_event.is_set():
-                        break
-                    if img is None:
-                        interruptible_sleep(0.35, self._stop_event)
-                        continue
-
-                    # 1. Wall-stuck safety (paused during intentional stationary MINE_WAIT)
-                    if self._mine.state == "MINE_WAIT":
-                        wall_helper.mark_camera_free(post_img=img, now=t0)
-                        pre_walk_frame = None
-                    else:
-                        if pre_walk_frame is not None:
-                            walk_ratio = MonsterDetector.view_change_ratio(pre_walk_frame, img)
-                            wall_helper.record_walk_result(moved=(walk_ratio >= 0.040), now=t0)
-                            pre_walk_frame = None
-                        c1 = wall_helper.observe_frame(img, now=t0)
-                        occ_now, _ = MonsterDetector.analyze_view_occlusion(img)
-                        wall_helper.observe_occlusion(occ_now, now=t0)
-                        wall_reason = wall_helper.check_trigger(now=t0, current_view_change=c1)
-                        if wall_reason is None and self._mine.need_wall_stuck_check:
-                            wall_reason = "ore approach stalled"
-                            self._mine.need_wall_stuck_check = False
-                        if wall_reason is not None:
-                            ok_esc, _did_escape = self._execute_mine_wall_escape(
-                                sct=sct,
-                                settings=settings,
-                                wall_helper=wall_helper,
-                                reason=wall_reason,
-                                pre_img=img,
-                                use_smart_cam=use_smart_cam,
-                            )
-                            if not ok_esc or self._stop_event.is_set():
-                                break
-                            self._mine.tracker.blacklist_locked(time.monotonic())
-                            self._mine.state = "SEARCH"
-                            self._mine.miss_scans = 0
-                            prev_frame = None
-                            pre_walk_frame = None
-                            continue
-
-                    # 2. Ore detection + state machine step
-                    cam_moved = False
-                    if prev_frame is not None:
-                        cam_moved = (
-                            MonsterDetector.view_change_ratio(prev_frame, img)
-                            > MonsterDetector.MAX_GLOBAL_CHANGE
-                        )
-
-                    cands = OreDetector.detect(img)
-                    self._ores_detected = len(cands)
-
-                    prev_state = self._mine.state
-                    now_step = time.monotonic()
-                    actions = self._mine.step(img, cands, cam_moved, now_step)
-                    self._move_status = self._mine.last_status_text
-
-                    if self._mine.state != prev_state:
-                        self._maybe_save_mine_debug(img)
-                        if self._mine.state == "MINE_WAIT":
-                            self._log(
-                                f"[AUTO MINE] Near ore — waiting {cfg.mine_wait_sec:.1f}s to mine..."
-                            )
-
-                    if self._mine.last_mined_event:
-                        self._log(
-                            f"[AUTO MINE] Finished ore #{self._mine.ores_mined} (visible ores: {len(cands)})."
-                        )
-                    if self._mine.last_blacklist_reason:
-                        self._log(
-                            f"[AUTO MINE] Skipped ore ({self._mine.last_blacklist_reason})."
-                        )
-
-                    # 3. Execute emitted movement / camera actions (no clicking / no hotbar switching)
-                    did_move_or_rot = False
-                    for act in actions:
-                        if self._stop_event.is_set():
-                            break
-                        if act.kind == "move" and act.keys and act.ms > 0:
-                            ok_m, skeys, sux, suy, sdur = self._safe_move(
-                                act.keys,
-                                act.ux,
-                                act.uy,
-                                act.ms,
-                                None,
-                                tag="AUTO MINE",
-                                avoid_landmarks=False,
-                                frame=img,
-                            )
-                            if self._stop_event.is_set():
-                                break
-                            if ok_m:
-                                self._mine.notify_move(sux, suy, sdur)
-                                pre_walk_frame = img
-                                did_move_or_rot = True
-                                if act.reason in ("approach", "detour") and (
-                                    now_step - self._last_mine_approach_log
-                                ) >= 2.5:
-                                    self._last_mine_approach_log = now_step
-                                    self._log(
-                                        f"[AUTO MINE] {self._mine.last_status_text} -> {'+'.join(skeys)} ({sdur}ms)"
-                                    )
-                        elif act.kind == "hold":
-                            self.controller.release_movement_keys()
-                        elif act.kind == "rotate" and act.dir:
-                            rot_ms = max(120, act.ms)
-                            if self.controller.rotate_camera(
-                                act.dir, duration_ms=rot_ms, stop_event=self._stop_event
-                            ):
-                                self._mine.notify_camera_rotate(act.dir, rot_ms)
-                                did_move_or_rot = True
-                                pre_walk_frame = None
-                        elif act.kind == "zoom":
-                            self.controller.zoom_camera(
-                                act.dir or "out",
-                                duration_ms=max(120, act.ms),
-                                stop_event=self._stop_event,
-                            )
-                            did_move_or_rot = True
-                            pre_walk_frame = None
-
-                    prev_frame = img
-
-                    now_emit = time.monotonic()
-                    if (now_emit - last_status_emit) >= 0.15 or self._mine.state != prev_state or self._mine.last_mined_event:
-                        self._emit_status(True, self._mine.last_status_text, 0.0)
-                        last_status_emit = now_emit
-
-                    # Anti-AFK heartbeat
-                    if (
-                        not self._stop_event.is_set()
-                        and settings.anti_afk_enabled
-                        and (time.monotonic() - self._last_anti_afk) >= settings.anti_afk_interval_sec
-                    ):
-                        self._last_anti_afk = time.monotonic()
-                        if not settings.only_when_roblox_focused or is_roblox_focused():
-                            self.controller.press_key(settings.anti_afk_key, stop_event=self._stop_event)
-                            self._log(f"[AUTO MINE] Anti-AFK heartbeat: pressed [{settings.anti_afk_key.upper()}]")
-
-                    # Responsive cadence per state
-                    elapsed_tick = time.monotonic() - t0
-                    pause_sec = max(0.0, min(5.0, cfg.move_pause_ms / 1000.0))
-                    if self._mine.state == "MINE_WAIT":
-                        sleep_s = max(0.04, 0.15 - elapsed_tick)
-                    elif self._mine.state == "APPROACH":
-                        sleep_s = 0.06 if did_move_or_rot else max(0.05, 0.12 - elapsed_tick)
-                    else:
-                        sleep_s = (
-                            max(0.12, min(0.45, pause_sec))
-                            if did_move_or_rot
-                            else max(0.10, 0.18 - elapsed_tick)
-                        )
-                    if not interruptible_sleep(sleep_s, self._stop_event):
-                        break
-        except Exception as exc:
-            if not self._stop_event.is_set():
-                self._log(f"[AUTO MINE] Error: {exc}")
-        finally:
-            self.controller.release_movement_keys()
-            self._move_status = ""
-            self._ores_detected = 0
-            self._emit_status(False, "Stopped", 0.0)
 
     # ------------------------------------------------------------------
     # Primary Switch Hit Worker Loop

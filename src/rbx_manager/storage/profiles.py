@@ -10,7 +10,6 @@ from pathlib import Path
 from core.models import (
     ActionType,
     AppSettings,
-    AutoMineConfig,
     FarmRule,
     FishingConfig,
     MatchMode,
@@ -31,7 +30,6 @@ _KNOWN_PROFILE_KEYS = frozenset(
         "settings",
         "switch_hit",
         "fishing",
-        "auto_mine",
         "screen_rule",
         "rules",
         "features",
@@ -77,12 +75,12 @@ def save_profile(
     screen_rule: FarmRule,
     settings: AppSettings,
     fishing: FishingConfig | None = None,
-    active_task: TaskMode = TaskMode.SWITCH_HIT,
-    auto_mine: AutoMineConfig | None = None,
+    active_task: Any = TaskMode.SWITCH_HIT,
+    feature_configs: dict[str, Any] | None = None,
 ) -> Path:
     path = get_profile_path(profile_name)
     fish_cfg = fishing if fishing is not None else FishingConfig()
-    mine_cfg = auto_mine if auto_mine is not None else AutoMineConfig()
+    active_task_val = str(getattr(active_task, "value", active_task) or feature_registry.DEFAULT_FEATURE_ID)
 
     existing: dict = {}
     if path.is_file():
@@ -102,22 +100,25 @@ def save_profile(
         {
             "version": 4,
             "profile_name": sanitize_profile_name(profile_name),
-            "active_task": active_task.value,
+            "active_task": active_task_val,
             "settings": settings.to_dict(),
             "switch_hit": switch_hit.to_dict(),
             "fishing": fish_cfg.to_dict(),
-            "auto_mine": mine_cfg.to_dict(),
             "screen_rule": screen_rule.to_dict(),
         }
     )
 
     existing_features = existing.get("features")
-    if isinstance(existing_features, dict):
-        merged_features = dict(existing_features)
-        merged_features["switch_hit"] = switch_hit.to_dict()
-        merged_features["fishing"] = fish_cfg.to_dict()
-        merged_features["auto_mine"] = mine_cfg.to_dict()
-        payload["features"] = merged_features
+    merged_features: dict = dict(existing_features) if isinstance(existing_features, dict) else {}
+    merged_features["switch_hit"] = switch_hit.to_dict()
+    merged_features["fishing"] = fish_cfg.to_dict()
+    if isinstance(feature_configs, dict):
+        for fid, cfg in feature_configs.items():
+            if hasattr(cfg, "to_dict"):
+                merged_features[str(fid)] = cfg.to_dict()
+            elif isinstance(cfg, dict):
+                merged_features[str(fid)] = dict(cfg)
+    payload["features"] = merged_features
 
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     return path
@@ -125,17 +126,20 @@ def save_profile(
 
 def load_profile(
     profile_name: str,
-) -> tuple[TaskMode, SwitchHitConfig, FishingConfig, FarmRule, AppSettings, AutoMineConfig]:
+) -> tuple[Any, SwitchHitConfig, FishingConfig, FarmRule, AppSettings, dict[str, Any]]:
     path = get_profile_path(profile_name)
     safe_name = sanitize_profile_name(profile_name)
     if not path.exists():
+        default_feature_configs = {
+            f.id: f.config_cls() for f in feature_registry.get_features()
+        }
         return (
             TaskMode.SWITCH_HIT,
             SwitchHitConfig(),
             FishingConfig(),
             create_default_screen_rule(),
             AppSettings(last_profile_name=safe_name),
-            AutoMineConfig(),
+            default_feature_configs,
         )
 
     raw = json.loads(path.read_text(encoding="utf-8"))
@@ -154,24 +158,31 @@ def load_profile(
             feature.id,
         )
     try:
-        active_task = TaskMode(feature.id)
+        active_task: Any = TaskMode(feature.id)
     except ValueError:
-        active_task = TaskMode.SWITCH_HIT
+        active_task = feature.id
 
     raw_features = raw.get("features") if isinstance(raw.get("features"), dict) else {}
 
     def _feature_cfg(fid: str) -> dict | None:
-        direct = raw.get(fid)
-        if isinstance(direct, dict):
-            return direct
         nested = raw_features.get(fid)
         if isinstance(nested, dict):
             return nested
+        direct = raw.get(fid)
+        if isinstance(direct, dict):
+            return direct
         return None
 
     switch_hit = SwitchHitConfig.from_dict(_feature_cfg("switch_hit"))
     fishing = FishingConfig.from_dict(_feature_cfg("fishing"))
-    auto_mine = AutoMineConfig.from_dict(_feature_cfg("auto_mine"))
+
+    feature_configs: dict[str, Any] = {}
+    for feat in feature_registry.get_features():
+        raw_cfg = _feature_cfg(feat.id)
+        if hasattr(feat.config_cls, "from_dict"):
+            feature_configs[feat.id] = feat.config_cls.from_dict(raw_cfg)
+        else:
+            feature_configs[feat.id] = feat.config_cls()
 
     if "screen_rule" in raw and isinstance(raw["screen_rule"], dict):
         screen_rule = FarmRule.from_dict(raw["screen_rule"])
@@ -180,4 +191,4 @@ def load_profile(
     else:
         screen_rule = create_default_screen_rule()
 
-    return active_task, switch_hit, fishing, screen_rule, settings, auto_mine
+    return active_task, switch_hit, fishing, screen_rule, settings, feature_configs

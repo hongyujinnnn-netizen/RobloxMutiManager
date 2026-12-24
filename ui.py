@@ -6100,9 +6100,9 @@ class App:
         elif kind == "farm_test":
             found, metrics = args[0], args[1]
             self._views["farm"].on_test_result(found, metrics)
-        elif kind == "farm_mine_test":
-            found, metrics = args[0], args[1]
-            self._views["farm"].on_mine_test_result(found, metrics)
+        elif kind == "feature_event":
+            feature_id, event, payload = args[0], args[1], args[2]
+            self._views["farm"].on_feature_event(feature_id, event, payload)
         elif kind == "hotkey":
             action_id = args[0] if args else ""
             phase = args[1] if len(args) > 1 else "fire"

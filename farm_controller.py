@@ -20,7 +20,6 @@ if TYPE_CHECKING:
     from rbx_manager.platform.keybinds import KeyConflict
     from core.models import (
         AppSettings,
-        AutoMineConfig,
         FarmRule,
         FishingConfig,
         SwitchHitConfig,
@@ -50,7 +49,7 @@ class FarmController:
         self.active_task: Any = None
         self.switch_hit: Any = None
         self.fishing: Any = None
-        self.auto_mine: Any = None
+        self.feature_configs: dict[str, Any] = {}
         self.settings: Any = None
         self.screen_rule: Any = None
         self.started_at: float | None = None
@@ -72,7 +71,6 @@ class FarmController:
         self._core_storage: Any = None
         self._core_wm: Any = None
         self._ClickFastDetector: Any = None
-        self._OreDetector: Any = None
         self._GlobalHotkeyManager: Any = None
         self._ArmedBinding: Any = None
         self._TaskMode: Any = None
@@ -123,14 +121,13 @@ class FarmController:
             from core.engine import FarmEngine
             from core.farm_stats import FarmStatsStore
             from core.fishing import ClickFastDetector
-            from core.mining import OreDetector
             from core.models import (
                 AppSettings,
-                AutoMineConfig,
                 FishingConfig,
                 SwitchHitConfig,
                 TaskMode,
             )
+            from rbx_manager.features import registry as feature_registry
         except Exception as exc:
             self.available = False
             self.import_error = str(exc)
@@ -143,8 +140,8 @@ class FarmController:
         self._core_storage = core_storage
         self._core_wm = core_wm
         self._ClickFastDetector = ClickFastDetector
-        self._OreDetector = OreDetector
         self._TaskMode = TaskMode
+        self._feature_registry = feature_registry
 
         self.available = True
         self.import_error = None
@@ -153,7 +150,9 @@ class FarmController:
         self.active_task = TaskMode.SWITCH_HIT
         self.switch_hit = SwitchHitConfig()
         self.fishing = FishingConfig()
-        self.auto_mine = AutoMineConfig()
+        self.feature_configs = {
+            f.id: f.config_cls() for f in feature_registry.get_features()
+        }
         self.screen_rule = core_storage.create_default_screen_rule()
         self.screen_rule.enabled = False
         self.settings = AppSettings(last_profile_name=self.profile_name)
@@ -313,7 +312,7 @@ class FarmController:
             self.settings,
             fishing=self.fishing,
             active_task=self.active_task,
-            auto_mine=self.auto_mine,
+            feature_configs=self.feature_configs,
             estop_key_label=self.get_hotkey_display("farm_estop"),
         )
         if not ok:
@@ -375,7 +374,7 @@ class FarmController:
             self.settings,
             fishing=self.fishing,
             active_task=self.active_task,
-            auto_mine=self.auto_mine,
+            feature_configs=self.feature_configs,
         )
         if self._initialized:
             self._revalidate_hotkeys(emit_change=True)
@@ -403,15 +402,32 @@ class FarmController:
         return self._fallback_controller
 
     def _coerce_task_mode(self, task: Any) -> Any:
-        if task is None or self._TaskMode is None:
+        if task is None:
             return None
-        if isinstance(task, self._TaskMode):
-            return task
         raw = str(getattr(task, "value", task) or "").strip().lower()
-        try:
-            return self._TaskMode(raw)
-        except ValueError:
+        if not raw:
             return None
+        if self._TaskMode is not None:
+            if isinstance(task, self._TaskMode):
+                return task
+            try:
+                return self._TaskMode(raw)
+            except ValueError:
+                return raw
+        return raw
+
+    def get_feature_config(self, feature_id: str) -> Any:
+        key = str(getattr(feature_id, "value", feature_id) or "").strip().lower()
+        cfg = self.feature_configs.get(key)
+        if cfg is None and hasattr(self, "_feature_registry"):
+            feat = self._feature_registry.get_feature(key)
+            if feat is not None:
+                cfg = feat.config_cls()
+                self.feature_configs[key] = cfg
+        return cfg
+
+    def post_feature_event(self, feature_id: str, event: str, payload: Any) -> None:
+        self._post("feature_event", str(feature_id), str(event), payload)
 
     def get_saved_stats(self, *, reload_from_disk: bool = True) -> FarmStatsData | None:
         """Read current Live Status stats from `data/farm_stats.json`."""
@@ -533,36 +549,6 @@ class FarmController:
 
         threading.Thread(target=_worker, name="FarmTestClickFast", daemon=True).start()
 
-    def test_ore_detection(self) -> None:
-        if not self.available or self._OreDetector is None:
-            self._post("farm_mine_test", False, "Farm engine unavailable.")
-            return
-
-        scan_target = self.settings.scan_target
-
-        def _worker() -> None:
-            try:
-                scan_rect, target_desc = self._core_capture.resolve_scan_rect(scan_target)
-                if scan_rect is None:
-                    self._post("farm_mine_test", False, str(target_desc))
-                    return
-                bgr = self._core_capture.capture_region_bgr(scan_rect)
-                if bgr is None:
-                    self._post("farm_mine_test", False, "Screen capture failed")
-                    return
-                img = self._core_capture.bgr_to_pil(bgr)
-                ores = self._OreDetector.detect(img)
-                if ores:
-                    nearest = ores[0]
-                    detail = f"{len(ores)} ore(s) found · nearest dist={nearest.dist_norm:.2f}"
-                    self._post("farm_mine_test", True, detail)
-                else:
-                    self._post("farm_mine_test", False, "0 ores visible in current frame")
-            except Exception as exc:
-                self._post("farm_mine_test", False, f"Detection error: {exc}")
-
-        threading.Thread(target=_worker, name="FarmTestOreDetect", daemon=True).start()
-
     # ------------------------------------------------------------------
     # Persistence
     # ------------------------------------------------------------------
@@ -572,14 +558,14 @@ class FarmController:
             return
         self.profile_name = profile
         try:
-            active_task, switch_hit, fishing, screen_rule, settings, auto_mine = (
+            active_task, switch_hit, fishing, screen_rule, settings, feature_configs = (
                 self._core_storage.load_profile(profile)
             )
             screen_rule.enabled = False
             self.active_task = active_task
             self.switch_hit = switch_hit
             self.fishing = fishing
-            self.auto_mine = auto_mine
+            self.feature_configs = dict(feature_configs or {})
             self.screen_rule = screen_rule
             self.settings = settings
             if self._initialized:
@@ -600,7 +586,7 @@ class FarmController:
                 self.settings,
                 fishing=self.fishing,
                 active_task=self.active_task,
-                auto_mine=self.auto_mine,
+                feature_configs=self.feature_configs,
             )
         except Exception as exc:
             self._post("log", f"[Farm] Could not save profile: {exc}")

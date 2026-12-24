@@ -235,13 +235,13 @@ Same for Christmas: delete `ui/themes/seasonal/xmas/` + its registry line (and `
 - [x] Stats stored per feature section; old flat keys migrated on load
 
 ### Phase 3: Extract Auto Mine (pilot)
-- [ ] `features/auto_mine/config.py` ← `AutoMineConfig`, `AUTO_MINE_WAIT_PRESETS` from `core/models.py`
-- [ ] `features/auto_mine/detector.py` + `state_machine.py` ← `core/mining.py`
-- [ ] `features/auto_mine/task.py` ← `engine._run_mine_loop`, `_execute_mine_wall_escape`, `_maybe_save_mine_debug`
-- [ ] `features/auto_mine/panel.py` ← `farm_view._build_auto_mine_panel` + `_am_*`, `on_mine_test_result`
-- [ ] Move mine test hook out of `farm_controller.py` and the `"farm_mine_test"` branch out of `ui.py`
-- [ ] Move `tests/test_mine.py`, `tests/fixtures/ore/` → `tests/features/auto_mine/`
-- [ ] **Verify removal:** comment out the registry line → app runs, no Auto Mine anywhere, old profile loads
+- [x] `features/auto_mine/config.py` ← `AutoMineConfig`, `AUTO_MINE_WAIT_PRESETS` from `core/models.py`
+- [x] `features/auto_mine/detector.py` + `state_machine.py` ← `core/mining.py`
+- [x] `features/auto_mine/task.py` ← `engine._run_mine_loop`, `_execute_mine_wall_escape`, `_maybe_save_mine_debug`
+- [x] `features/auto_mine/panel.py` ← `farm_view._build_auto_mine_panel` + `_am_*`, `on_mine_test_result`
+- [x] Move mine test hook out of `farm_controller.py` and the `"farm_mine_test"` branch out of `ui.py`
+- [x] Move `tests/test_mine.py`, `tests/fixtures/ore/` → `tests/features/auto_mine/`
+- [x] **Verify removal:** comment out the registry line → app runs, no Auto Mine anywhere, old profile loads
 
 ### Phase 4: Extract Fishing
 - [ ] `config.py` ← `FishingConfig`, `FISHING_PRESETS`

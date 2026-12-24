@@ -77,14 +77,23 @@ def test_profile_ignores_unknown_keys_and_preserves_unknown_features(
         encoding="utf-8",
     )
 
-    task, sh, fi, _rule, settings, am = profiles.load_profile("unknown_keys")
+    task, sh, fi, _rule, settings, feature_configs = profiles.load_profile("unknown_keys")
+    am = feature_configs["auto_mine"]
     assert task == TaskMode.SWITCH_HIT
     assert fi.hold_seconds == pytest.approx(1.4)
     assert am.mine_wait_sec == pytest.approx(3.0)
     assert sh.enabled is True
     assert settings.last_profile_name == "unknown_keys"
 
-    profiles.save_profile("unknown_keys", sh, profiles.create_default_screen_rule(), settings, fi, task, am)
+    profiles.save_profile(
+        "unknown_keys",
+        sh,
+        profiles.create_default_screen_rule(),
+        settings,
+        fi,
+        task,
+        feature_configs=feature_configs,
+    )
     saved = json.loads(p.read_text(encoding="utf-8"))
     assert saved["future_top_key"] == {"hello": "world"}
     assert saved["features"]["removed_event"] == {"enabled": True, "threshold": 0.77}
@@ -135,7 +144,7 @@ def test_stats_per_feature_sections_preserve_unknown_and_migrate_flat_keys(tmp_p
     assert loaded.switch_hit.swings == 120
     assert loaded.switch_hit.kills == 3
     assert loaded.fishing.catches == 10
-    assert loaded.auto_mine.ores_mined == 7
+    assert loaded.feature_section("auto_mine").get("ores_mined") == 7
     assert loaded.feature_section("removed_event") == {"points": 42, "last_state": "Archived"}
 
     store.save()
@@ -165,4 +174,4 @@ def test_stats_per_feature_sections_preserve_unknown_and_migrate_flat_keys(tmp_p
     assert flat_data.switch_hit.kills == 2
     assert flat_data.fishing.catches == 7
     assert flat_data.fishing.casts == 9
-    assert flat_data.auto_mine.ores_mined == 11
+    assert flat_data.feature_section("auto_mine").get("ores_mined") == 11

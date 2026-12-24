@@ -13,20 +13,20 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from core.mining import MINE_RADIUS, MineStateMachine, OreCandidate, OreDetector
 from core.models import (
-    AUTO_MINE_WAIT_PRESETS,
     AppSettings,
-    AutoMineConfig,
     FishingConfig,
     Rect,
     SwitchHitConfig,
     TaskMode,
 )
+from rbx_manager.features.auto_mine.config import AUTO_MINE_WAIT_PRESETS, AutoMineConfig
+from rbx_manager.features.auto_mine.detector import OreCandidate, OreDetector
+from rbx_manager.features.auto_mine.state_machine import MINE_RADIUS, MineStateMachine
 
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "ore"
-NOGO_DIR = Path(__file__).resolve().parent / "fixtures" / "nogo"
-MONSTER_DIR = Path(__file__).resolve().parent / "fixtures" / "monster"
+NOGO_DIR = Path(__file__).resolve().parents[2] / "fixtures" / "nogo"
+MONSTER_DIR = Path(__file__).resolve().parents[2] / "fixtures" / "monster"
 
 # Normalized centers of the 5 primary highlighted ores in ores_annotated.jpg
 ANNOTATED_ORE_CENTERS = [
@@ -79,8 +79,8 @@ def _cand(
 
 
 def test_mining_module_is_pure() -> None:
-    src = (Path(__file__).resolve().parent.parent / "core" / "mining.py").read_text(encoding="utf-8")
-    tree = ast.parse(src)
+    repo_root = Path(__file__).resolve().parents[3]
+    am_dir = repo_root / "src" / "rbx_manager" / "features" / "auto_mine"
     forbidden = {
         "mss",
         "win32gui",
@@ -93,12 +93,15 @@ def test_mining_module_is_pure() -> None:
         "rbx_manager.platform.input_controller",
         "rbx_manager.platform.window_manager",
     }
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert alias.name not in forbidden, f"Forbidden import in core/mining.py: {alias.name}"
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            assert node.module not in forbidden, f"Forbidden import-from in core/mining.py: {node.module}"
+    for fname in ("detector.py", "state_machine.py"):
+        src = (am_dir / fname).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name not in forbidden, f"Forbidden import in auto_mine/{fname}: {alias.name}"
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert node.module not in forbidden, f"Forbidden import-from in auto_mine/{fname}: {node.module}"
 
 
 # ------------------------------------------------------------------
@@ -372,7 +375,8 @@ def test_storage_profile_roundtrip_and_v3_compat(tmp_path: Path, monkeypatch: py
         json.dumps({"version": 3, "profile_name": "legacy_v3", "active_task": "switch_hit"}),
         encoding="utf-8",
     )
-    task, sh, fi, rule, settings, mine = st.load_profile("legacy_v3")
+    task, sh, fi, rule, settings, feature_configs = st.load_profile("legacy_v3")
+    mine = feature_configs["auto_mine"]
     assert task == TaskMode.SWITCH_HIT
     assert mine.mine_wait_sec == 2.5
     assert mine.smart_camera is True
@@ -385,11 +389,12 @@ def test_storage_profile_roundtrip_and_v3_compat(tmp_path: Path, monkeypatch: py
         st.create_default_screen_rule(),
         AppSettings(),
         fishing=FishingConfig(),
-        active_task=TaskMode.AUTO_MINE,
-        auto_mine=custom_mine,
+        active_task="auto_mine",
+        feature_configs={"auto_mine": custom_mine},
     )
-    task2, _sh2, _fi2, _rule2, _set2, mine2 = st.load_profile("mine_test")
-    assert task2 == TaskMode.AUTO_MINE
+    task2, _sh2, _fi2, _rule2, _set2, feature_configs2 = st.load_profile("mine_test")
+    mine2 = feature_configs2["auto_mine"]
+    assert task2 == "auto_mine"
     assert mine2.mine_wait_sec == 3.0
     assert mine2.early_leave_on_break is True
     assert mine2.move_step_ms == 280
@@ -436,30 +441,30 @@ def test_engine_auto_mine_moves_closer_and_never_clicks_or_switches() -> None:
 
     with (
         patch.object(engine, "_capture_pil_frame", side_effect=_fake_capture),
-        patch("core.engine.resolve_scan_rect", return_value=(Rect(0, 0, 1920, 1080), "mock")),
-        patch("core.engine.is_roblox_focused", return_value=True),
+        patch("rbx_manager.features.auto_mine.task.resolve_scan_rect", return_value=(Rect(0, 0, 1920, 1080), "mock")),
+        patch("rbx_manager.features.auto_mine.task.is_roblox_focused", return_value=True),
     ):
         started = engine.start(
             SwitchHitConfig(),
             None,
             settings,
-            active_task=TaskMode.AUTO_MINE,
-            auto_mine=mine_cfg,
+            active_task="auto_mine",
+            feature_configs={"auto_mine": mine_cfg},
         )
         assert started is True
 
         deadline = time.monotonic() + 4.0
-        while time.monotonic() < deadline and engine._mine.ores_mined < 1:
+        while time.monotonic() < deadline and engine.get_feature_stats("auto_mine").get("ores_mined", 0) < 1:
             time.sleep(0.05)
 
         engine.stop()
 
     assert ctrl.set_camera_overview.called, "Smart Camera overview should run on start"
     assert ctrl.hold_movement_keys.called, "Auto Mine should move closer to ore using WASD"
-    assert engine._mine.ores_mined >= 1, "Should finish waiting near ore and count >= 1 mined ore"
+    assert engine.get_feature_stats("auto_mine").get("ores_mined", 0) >= 1, "Should finish waiting near ore and count >= 1 mined ore"
     # Verify Auto Mine NEVER clicks or presses hotbar keys!
     assert not ctrl.click.called
     assert not ctrl.click_in_place.called
     assert not ctrl.fast_click.called
     assert not ctrl.press_key.called
-    assert any(st.task_mode == TaskMode.AUTO_MINE for st in statuses)
+    assert any(st.task_mode == "auto_mine" for st in statuses)

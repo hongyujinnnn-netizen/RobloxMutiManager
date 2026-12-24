@@ -1,8 +1,7 @@
 """JSON persistence store for Farm Live Status & cumulative stats.
 
-Stores per-task stats (`switch_hit`, `fishing`, `auto_mine`) in
-`<app_dir>/data/farm_stats.json` using atomic temp-file writes so crashes or
-unexpected exits never corrupt saved data.
+Stores per-feature stats in `<app_dir>/data/farm_stats.json` using atomic
+temp-file writes so crashes or unexpected exits never corrupt saved data.
 """
 
 from __future__ import annotations
@@ -19,7 +18,8 @@ from rbx_manager.storage.paths import get_farm_stats_path
 
 STATS_SCHEMA_VERSION = 1
 MAX_FISHING_HISTORY = 500
-VALID_TASK_KEYS = ("switch_hit", "fishing", "auto_mine")
+VALID_TASK_KEYS = ("switch_hit", "fishing")
+_RESERVED_TOP_KEYS = frozenset({"version", "updated_at", "switch_hit", "fishing", "features"})
 
 
 def _safe_int(value: Any, default: int = 0, *, minimum: int = 0) -> int:
@@ -46,9 +46,7 @@ def _now_iso() -> str:
 
 def _normalize_task_key(task: Any) -> str:
     raw = str(getattr(task, "value", task) or "").strip().lower()
-    if raw in VALID_TASK_KEYS:
-        return raw
-    return "switch_hit"
+    return raw or "switch_hit"
 
 
 @dataclass
@@ -217,53 +215,30 @@ class FishingStats:
 
 
 @dataclass
-class AutoMineStats:
-    runtime_sec: int = 0
-    ores_mined: int = 0
-    last_state: str = "Idle"
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "runtime_sec": max(0, int(self.runtime_sec)),
-            "ores_mined": max(0, int(self.ores_mined)),
-            "last_state": str(self.last_state or "Idle"),
-        }
-
-    @classmethod
-    def from_dict(cls, raw: Any) -> AutoMineStats:
-        if not isinstance(raw, dict):
-            return cls()
-        return cls(
-            runtime_sec=_safe_int(raw.get("runtime_sec", 0)),
-            ores_mined=_safe_int(raw.get("ores_mined", 0)),
-            last_state=str(raw.get("last_state") or "Idle"),
-        )
-
-
-@dataclass
 class FarmStatsData:
     version: int = STATS_SCHEMA_VERSION
     updated_at: str = ""
     switch_hit: SwitchHitStats = field(default_factory=SwitchHitStats)
     fishing: FishingStats = field(default_factory=FishingStats)
-    auto_mine: AutoMineStats = field(default_factory=AutoMineStats)
-    extra_features: dict[str, dict[str, Any]] = field(default_factory=dict)
+    feature_sections: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def runtime_for(self, task: Any) -> int:
         key = _normalize_task_key(task)
         if key == "fishing":
             return self.fishing.runtime_sec
-        if key == "auto_mine":
-            return self.auto_mine.runtime_sec
-        return self.switch_hit.runtime_sec
+        if key == "switch_hit":
+            return self.switch_hit.runtime_sec
+        sec = self.feature_sections.get(key)
+        return _safe_int(sec.get("runtime_sec", 0), 0) if isinstance(sec, dict) else 0
 
     def last_state_for(self, task: Any) -> str:
         key = _normalize_task_key(task)
         if key == "fishing":
             return self.fishing.last_state or "Idle"
-        if key == "auto_mine":
-            return self.auto_mine.last_state or "Idle"
-        return self.switch_hit.last_state or "Idle"
+        if key == "switch_hit":
+            return self.switch_hit.last_state or "Idle"
+        sec = self.feature_sections.get(key)
+        return str(sec.get("last_state") or "Idle") if isinstance(sec, dict) else "Idle"
 
     def feature_section(self, feature_id: str) -> dict[str, Any]:
         key = str(getattr(feature_id, "value", feature_id) or "").strip().lower()
@@ -271,9 +246,8 @@ class FarmStatsData:
             return self.switch_hit.to_dict()
         if key == "fishing":
             return self.fishing.to_dict()
-        if key == "auto_mine":
-            return self.auto_mine.to_dict()
-        return dict(self.extra_features.get(key, {}))
+        sec = self.feature_sections.get(key)
+        return dict(sec) if isinstance(sec, dict) else {}
 
     def clone(self) -> FarmStatsData:
         return FarmStatsData.from_dict(self.to_dict())
@@ -281,19 +255,16 @@ class FarmStatsData:
     def to_dict(self) -> dict[str, Any]:
         sh_dict = self.switch_hit.to_dict()
         fi_dict = self.fishing.to_dict()
-        am_dict = self.auto_mine.to_dict()
         features: dict[str, Any] = {
-            str(k): dict(v) for k, v in self.extra_features.items() if isinstance(v, dict)
+            str(k): dict(v) for k, v in self.feature_sections.items() if isinstance(v, dict)
         }
         features["switch_hit"] = sh_dict
         features["fishing"] = fi_dict
-        features["auto_mine"] = am_dict
         return {
             "version": STATS_SCHEMA_VERSION,
             "updated_at": self.updated_at or _now_iso(),
             "switch_hit": sh_dict,
             "fishing": fi_dict,
-            "auto_mine": am_dict,
             "features": features,
         }
 
@@ -336,12 +307,6 @@ class FarmStatsData:
                         break
             return out
 
-        def _legacy_am() -> dict[str, Any]:
-            out: dict[str, Any] = {}
-            if "ores_mined" in raw:
-                out["ores_mined"] = raw["ores_mined"]
-            return out
-
         def _pick_section(fid: str, legacy_fn) -> dict[str, Any]:
             direct = raw.get(fid)
             if isinstance(direct, dict):
@@ -351,19 +316,27 @@ class FarmStatsData:
                 return nested
             return legacy_fn()
 
-        extra_features: dict[str, dict[str, Any]] = {}
+        feature_sections: dict[str, dict[str, Any]] = {}
+        # Load any legacy top-level dict section for non-typed features
+        for k, v in raw.items():
+            key = str(k or "").strip().lower()
+            if key and key not in _RESERVED_TOP_KEYS and isinstance(v, dict):
+                feature_sections[key] = dict(v)
+        # Overlay nested "features" dict sections (takes precedence over legacy top-level)
         for k, v in raw_features.items():
             key = str(k or "").strip().lower()
             if key and key not in VALID_TASK_KEYS and isinstance(v, dict):
-                extra_features[key] = dict(v)
+                feature_sections[key] = dict(v)
+        # Legacy flat-key migration compatibility
+        if "ores_mined" in raw and "auto_mine" not in feature_sections:
+            feature_sections["auto_mine"] = {"ores_mined": _safe_int(raw["ores_mined"], 0)}
 
         return cls(
             version=STATS_SCHEMA_VERSION,
             updated_at=str(raw.get("updated_at") or ""),
             switch_hit=SwitchHitStats.from_dict(_pick_section("switch_hit", _legacy_sh)),
             fishing=FishingStats.from_dict(_pick_section("fishing", _legacy_fi)),
-            auto_mine=AutoMineStats.from_dict(_pick_section("auto_mine", _legacy_am)),
-            extra_features=extra_features,
+            feature_sections=feature_sections,
         )
 
 
@@ -461,16 +434,19 @@ class FarmStatsStore:
         key = _normalize_task_key(task)
         add_s = max(0.0, float(delta_sec))
         with self._lock:
-            total = self._runtime_frac[key] + add_s
+            total = self._runtime_frac.get(key, 0.0) + add_s
             whole = int(total)
             self._runtime_frac[key] = total - whole
             if whole > 0:
                 if key == "fishing":
                     self._data.fishing.runtime_sec += whole
-                elif key == "auto_mine":
-                    self._data.auto_mine.runtime_sec += whole
-                else:
+                elif key == "switch_hit":
                     self._data.switch_hit.runtime_sec += whole
+                else:
+                    sec = self._data.feature_sections.setdefault(
+                        key, {"runtime_sec": 0, "last_state": "Idle"}
+                    )
+                    sec["runtime_sec"] = _safe_int(sec.get("runtime_sec", 0), 0) + whole
             if persist:
                 self.save()
             return self._data.runtime_for(key)
@@ -484,7 +460,7 @@ class FarmStatsStore:
     ) -> bool:
         """Merge an `EngineStatus` update into the JSON model.
 
-        Returns True when a milestone changed (catch, kill, ore mined, stop reason)
+        Returns True when a milestone changed (catch, kill, feature stat, stop reason)
         so callers know to flush to disk immediately.
         """
         task_key = _normalize_task_key(getattr(st, "task_mode", "switch_hit"))
@@ -494,6 +470,24 @@ class FarmStatsStore:
         with self._lock:
             if runtime_delta_sec > 0.0:
                 self.add_runtime(task_key, runtime_delta_sec, persist=False)
+
+            # Generic feature sections never overwrite legacy typed task sections
+            if task_key not in VALID_TASK_KEYS:
+                sec = self._data.feature_sections.setdefault(
+                    task_key, {"runtime_sec": 0, "last_state": "Idle"}
+                )
+                raw_fstats = getattr(st, "feature_stats", None)
+                if isinstance(raw_fstats, dict):
+                    for k, v in raw_fstats.items():
+                        if k in ("runtime_sec", "last_state"):
+                            continue
+                        if sec.get(k) != v:
+                            milestone = True
+                        sec[k] = v
+                sec["last_state"] = state_label
+                if persist or milestone:
+                    self.save()
+                return milestone
 
             # Switch Hit counters
             sh = self._data.switch_hit
@@ -576,15 +570,6 @@ class FarmStatsStore:
             if task_key == "fishing":
                 fi.last_state = state_label
 
-            # Auto Mine counters
-            am = self._data.auto_mine
-            new_ores = _safe_int(getattr(st, "ores_mined", am.ores_mined), am.ores_mined)
-            if new_ores != am.ores_mined:
-                milestone = True
-            am.ores_mined = new_ores
-            if task_key == "auto_mine":
-                am.last_state = state_label
-
             if persist or milestone:
                 self.save()
 
@@ -597,18 +582,17 @@ class FarmStatsStore:
             self._runtime_frac[key] = 0.0
             if key == "fishing":
                 self._data.fishing = FishingStats()
-            elif key == "auto_mine":
-                self._data.auto_mine = AutoMineStats()
-            else:
+            elif key == "switch_hit":
                 self._data.switch_hit = SwitchHitStats()
+            else:
+                self._data.feature_sections[key] = {"runtime_sec": 0, "last_state": "Idle"}
             self.save()
             return self._data.clone()
 
     def reset_all(self) -> FarmStatsData:
-        """Reset all three tasks and persist immediately to JSON."""
+        """Reset all tasks and persist immediately to JSON."""
         with self._lock:
-            for key in VALID_TASK_KEYS:
-                self._runtime_frac[key] = 0.0
+            self._runtime_frac = {k: 0.0 for k in VALID_TASK_KEYS}
             self._data = FarmStatsData()
             self.save()
             return self._data.clone()
