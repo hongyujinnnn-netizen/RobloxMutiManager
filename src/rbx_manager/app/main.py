@@ -13,7 +13,7 @@ from rbx_manager.roblox import launcher
 from rbx_manager.app.single_instance import SingletonMutex
 from rbx_manager.storage.app_storage import Storage
 import theme
-from ui import App
+from rbx_manager.ui.app_shell import App
 
 
 def _enable_dpi_awareness() -> None:

@@ -6,7 +6,6 @@ containers for registered farm features and Live Status.
 
 from __future__ import annotations
 
-import time
 import tkinter as tk
 from typing import TYPE_CHECKING, Any
 
@@ -14,6 +13,8 @@ import customtkinter as ctk
 
 import theme
 from rbx_manager.features import registry as feature_registry
+from .status_panel import FarmStatusPanel
+from .target_card import FarmTargetCard
 
 if TYPE_CHECKING:
     from rbx_manager.farm.controller import FarmController
@@ -32,6 +33,8 @@ class FarmView(ctk.CTkFrame):
         self.app = app
         self.controller = controller
         self.font: str = app.font
+        self._target_card = FarmTargetCard(self)
+        self._status_panel_ctl = FarmStatusPanel(self)
 
         # Shared UI state across T4-T8
         self._running: bool = False
@@ -57,10 +60,6 @@ class FarmView(ctk.CTkFrame):
         self.populate_from_config()
         self.refresh_targets()
         tk.Frame.bind(self, "<Destroy>", self._on_view_destroy, add="+")
-
-    # ------------------------------------------------------------------
-    # Helpers for task mode labels (avoids top-level core.* imports)
-    # ------------------------------------------------------------------
 
     def _active_task_value(self) -> str:
         mode = self.controller.active_task
@@ -89,10 +88,6 @@ class FarmView(ctk.CTkFrame):
             return task_enum(feat.id)
         except ValueError:
             return feat.id
-
-    # ------------------------------------------------------------------
-    # Unavailable / missing-dependencies view (Section 2.5)
-    # ------------------------------------------------------------------
 
     def _build_unavailable_view(self) -> None:
         self.grid_columnconfigure(0, weight=1)
@@ -187,10 +182,6 @@ class FarmView(ctk.CTkFrame):
                 anchor="w",
                 wraplength=640,
             ).pack(anchor="w", fill="x", pady=(8, 0))
-
-    # ------------------------------------------------------------------
-    # Main Farm layout shell (Section 2.2)
-    # ------------------------------------------------------------------
 
     def _build_shell(self) -> None:
         self.grid_columnconfigure(0, weight=1)
@@ -306,10 +297,6 @@ class FarmView(ctk.CTkFrame):
         if hasattr(self.app, "_add_frost_corners"):
             self.app._add_frost_corners(self.status_panel, size=20)
 
-    # ------------------------------------------------------------------
-    # Shared card / entry widget helpers (passed to features via PanelContext)
-    # ------------------------------------------------------------------
-
     def _make_card(self, parent: tk.Misc) -> tuple[ctk.CTkFrame, ctk.CTkFrame]:
         card = ctk.CTkFrame(
             parent,
@@ -344,10 +331,6 @@ class FarmView(ctk.CTkFrame):
             font=(self.font, 12),
             justify=justify,
         )
-
-    # ------------------------------------------------------------------
-    # Shared collapsible Safety & Anti-AFK card
-    # ------------------------------------------------------------------
 
     def _ensure_safety_vars(self) -> None:
         if hasattr(self, "_safety_anti_afk_var"):
@@ -556,10 +539,6 @@ class FarmView(ctk.CTkFrame):
         card._safety_toggle = _toggle  # type: ignore[attr-defined]
         return card
 
-    # ------------------------------------------------------------------
-    # Generic feature panels & status groups
-    # ------------------------------------------------------------------
-
     def _make_panel_context(self, feature_id: str):
         from rbx_manager.farm.base import PanelContext
 
@@ -584,359 +563,31 @@ class FarmView(ctk.CTkFrame):
             self._feature_panels[feat.id] = panel
 
     def _build_status_panel(self) -> None:
-        """Build Live Status & Stats inside `self.status_panel` (T7)."""
-        self._st_built = True
-        self._st_shown_group: str | None = None
-        self._runtime_after_id: str | None = None
-        self._runtime_fallback_start: float | None = None
+        self._status_panel_ctl._build_status_panel()
 
-        # Cancel any active runtime timer cleanly when widget is destroyed
-        def _on_status_destroy(event: Any) -> None:
-            if event.widget in (self, self.status_panel):
-                self._stop_runtime_timer()
-
-        tk.Frame.bind(self.status_panel, "<Destroy>", _on_status_destroy, add="+")
-        tk.Frame.bind(self, "<Destroy>", _on_status_destroy, add="+")
-
-        self.status_panel.grid_columnconfigure(0, weight=1)
-
-        # Row 0: Header / State + Runtime
-        hdr = ctk.CTkFrame(self.status_panel, fg_color="transparent")
-        hdr.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 0))
-
-        hdr_top = ctk.CTkFrame(hdr, fg_color="transparent")
-        hdr_top.pack(fill="x")
-        ctk.CTkLabel(
-            hdr_top,
-            text="LIVE STATUS",
-            height=14,
-            font=(self.font, 11, "bold"),
-            text_color=theme.TEXT_DIM,
-            anchor="w",
-        ).pack(side="left")
-        self._st_sync_badge_lbl = ctk.CTkLabel(
-            hdr_top,
-            text="● Saved",
-            height=14,
-            font=(self.font, 10, "bold"),
-            text_color=theme.TEXT_DIM,
-            anchor="e",
-        )
-        self._st_sync_badge_lbl.pack(side="right")
-
-        self._st_state_lbl = ctk.CTkLabel(
-            hdr,
-            text="Idle",
-            height=18,
-            font=(self.font, 13, "bold"),
-            text_color=theme.TEXT,
-            wraplength=248,
-            justify="left",
-            anchor="w",
-        )
-        self._st_state_lbl.pack(fill="x", anchor="w", pady=(1, 0))
-
-        rt_row = ctk.CTkFrame(hdr, fg_color="transparent")
-        rt_row.pack(fill="x", pady=(3, 0))
-        ctk.CTkLabel(
-            rt_row,
-            text="Total runtime",
-            height=17,
-            font=(self.font, 12),
-            text_color=theme.TEXT_DIM,
-            anchor="w",
-        ).pack(side="left")
-        self._st_runtime_lbl = ctk.CTkLabel(
-            rt_row,
-            text="00:00:00",
-            height=17,
-            font=("Consolas", 12, "bold"),
-            text_color=theme.TEXT,
-            anchor="e",
-        )
-        self._st_runtime_lbl.pack(side="right")
-
-        # Shown while running right beneath Total runtime
-        self._st_session_row = ctk.CTkFrame(hdr, fg_color="transparent")
-        ctk.CTkLabel(
-            self._st_session_row,
-            text="Session",
-            height=16,
-            font=(self.font, 11),
-            text_color=theme.TEXT_DIM,
-            anchor="w",
-        ).pack(side="left")
-        self._st_session_lbl = ctk.CTkLabel(
-            self._st_session_row,
-            text="00:00:00",
-            height=16,
-            font=("Consolas", 11, "bold"),
-            text_color=theme.CHIP_RUN_FG,
-            anchor="e",
-        )
-        self._st_session_lbl.pack(side="right")
-
-        # Row 1: Divider
-        ctk.CTkFrame(
-            self.status_panel,
-            height=1,
-            fg_color=theme.BORDER,
-            corner_radius=0,
-        ).grid(row=1, column=0, sticky="ew", padx=14, pady=(8, 8))
-
-        # Row 2: Task-specific stat groups container
-        self._st_stats_container = ctk.CTkFrame(
-            self.status_panel, fg_color="transparent"
-        )
-        self._st_stats_container.grid(row=2, column=0, sticky="ew", padx=14)
-        self._st_stats_container.grid_columnconfigure(0, weight=1)
-
-        # -- Registered feature status groups --
-        for feat in feature_registry.get_features():
-            builder = getattr(feat, "build_status_group", None)
-            if callable(builder):
-                self._feature_status_groups[feat.id] = builder(
-                    self._st_stats_container, self._make_panel_context(feat.id)
-                )
-
-        # Row 3: Divider
-        ctk.CTkFrame(
-            self.status_panel,
-            height=1,
-            fg_color=theme.BORDER,
-            corner_radius=0,
-        ).grid(row=3, column=0, sticky="ew", padx=14, pady=(8, 8))
-
-        # Row 4: Scoped Reset stats buttons (active task + reset all)
-        reset_row = ctk.CTkFrame(self.status_panel, fg_color="transparent")
-        reset_row.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 14))
-        reset_row.grid_columnconfigure(0, weight=1)
-        reset_row.grid_columnconfigure(1, weight=0)
-
-        self._st_reset_btn = ctk.CTkButton(
-            reset_row,
-            text=f"Reset {self._task_label()}",
-            height=30,
-            corner_radius=8,
-            fg_color=theme.CARD_2,
-            hover_color=theme.HOVER,
-            border_width=1,
-            border_color=theme.BORDER,
-            text_color=theme.TEXT,
-            font=(self.font, 12, "bold"),
-            command=self._on_reset_stats,
-        )
-        self._st_reset_btn.grid(row=0, column=0, sticky="ew", padx=(0, 6))
-
-        self._st_reset_all_btn = ctk.CTkButton(
-            reset_row,
-            text="All",
-            width=54,
-            height=30,
-            corner_radius=8,
-            fg_color=theme.CARD_2,
-            hover_color=theme.HOVER,
-            border_width=1,
-            border_color=theme.BORDER,
-            text_color=theme.TEXT_DIM,
-            font=(self.font, 11, "bold"),
-            command=self._on_reset_all_stats,
-        )
-        self._st_reset_all_btn.grid(row=0, column=1, sticky="e")
-
-    def _st_make_stat_row(
-        self,
-        parent: tk.Misc,
-        label: str,
-        initial_value: str,
-        pady: tuple[int, int] = (1, 0),
-    ) -> ctk.CTkLabel:
-        row = ctk.CTkFrame(parent, fg_color="transparent")
-        row.pack(fill="x", pady=pady)
-        ctk.CTkLabel(
-            row,
-            text=label,
-            height=17,
-            font=(self.font, 12),
-            text_color=theme.TEXT_DIM,
-            anchor="w",
-        ).pack(side="left")
-        val_lbl = ctk.CTkLabel(
-            row,
-            text=initial_value,
-            height=17,
-            font=(self.font, 12, "bold"),
-            text_color=theme.TEXT,
-            anchor="e",
-        )
-        val_lbl.pack(side="right")
-        return val_lbl
-
-    @staticmethod
-    def _st_format_duration(seconds: float) -> str:
-        total = max(0, int(seconds))
-        hrs, rem = divmod(total, 3600)
-        mins, secs = divmod(rem, 60)
-        return f"{hrs:02d}:{mins:02d}:{secs:02d}"
+    def _st_make_stat_row(self, parent: tk.Misc, label: str, initial_value: str, pady: tuple[int, int] = (1, 0)) -> ctk.CTkLabel:
+        return self._status_panel_ctl._st_make_stat_row(parent, label, initial_value, pady=pady)
 
     def _st_update_runtime_labels(self) -> None:
-        if not getattr(self, "_st_built", False):
-            return
-        task_val = self._active_task_value()
-        total_sec = self.controller.get_total_runtime_sec(task_val)
-        theme.set_cfg(
-            self._st_runtime_lbl,
-            text=self._st_format_duration(total_sec),
-        )
-        if self._running:
-            sess_sec = self.controller.get_session_elapsed()
-            if sess_sec <= 0.0 and self._runtime_fallback_start is not None:
-                sess_sec = max(0.0, time.monotonic() - self._runtime_fallback_start)
-            theme.set_cfg(
-                self._st_session_lbl,
-                text=self._st_format_duration(sess_sec),
-            )
-            if not self._st_session_row.winfo_manager():
-                self._st_session_row.pack(fill="x", pady=(1, 0))
-        else:
-            if self._st_session_row.winfo_manager():
-                self._st_session_row.pack_forget()
+        self._status_panel_ctl._st_update_runtime_labels()
 
     def _start_runtime_timer(self) -> None:
-        if not getattr(self, "_st_built", False):
-            return
-        self._stop_runtime_timer()
-        self._runtime_fallback_start = time.monotonic()
-        self._st_update_runtime_labels()
-        try:
-            self._runtime_after_id = self.after(1000, self._tick_runtime)
-        except Exception:
-            self._runtime_after_id = None
+        self._status_panel_ctl._start_runtime_timer()
 
     def _stop_runtime_timer(self) -> None:
-        after_id = getattr(self, "_runtime_after_id", None)
-        if after_id is not None:
-            try:
-                self.after_cancel(after_id)
-            except Exception:
-                pass
-            self._runtime_after_id = None
-        self._runtime_fallback_start = None
-        if getattr(self, "_st_built", False) and hasattr(self, "_st_session_row"):
-            try:
-                if self._st_session_row.winfo_exists() and self._st_session_row.winfo_manager():
-                    self._st_session_row.pack_forget()
-            except Exception:
-                pass
-
-    def _tick_runtime(self) -> None:
-        prev_id = getattr(self, "_runtime_after_id", None)
-        self._runtime_after_id = None
-        if prev_id is not None:
-            try:
-                self.after_cancel(prev_id)
-            except Exception:
-                pass
-        if not self._running or not getattr(self, "_st_built", False):
-            return
-        try:
-            if not self.winfo_exists() or not self._st_runtime_lbl.winfo_exists():
-                return
-        except Exception:
-            return
-
-        self._st_update_runtime_labels()
-
-        try:
-            self._runtime_after_id = self.after(1000, self._tick_runtime)
-        except Exception:
-            self._runtime_after_id = None
+        self._status_panel_ctl._stop_runtime_timer()
 
     def refresh_live_status_from_json(self, *, reload_from_disk: bool = True) -> None:
-        """Read saved stats from `data/farm_stats.json` and render them in Live Status."""
-        if not self.controller.available or not getattr(self, "_st_built", False):
-            return
-        stats = self.controller.get_saved_stats(reload_from_disk=reload_from_disk)
-        if stats is None:
-            return
-
-        # Generic feature saved stats
-        for fid, grp in self._feature_status_groups.items():
-            grp.update_from_saved(stats.feature_section(fid))
-        if not self._running:
-            for grp in self._feature_status_groups.values():
-                if hasattr(grp, "set_active_slot"):
-                    grp.set_active_slot("")
-                grp.set_move_status("")
-            saved_state = stats.last_state_for(self._active_task_value())
-            theme.set_cfg(
-                self._st_state_lbl,
-                text=saved_state if saved_state and saved_state != "Stopped" else "Idle",
-            )
-            theme.set_cfg(
-                self._st_sync_badge_lbl,
-                text="● Saved",
-                text_color=theme.TEXT_DIM,
-            )
-
-        self._st_update_runtime_labels()
+        self._status_panel_ctl.refresh_live_status_from_json(reload_from_disk=reload_from_disk)
 
     def _on_reset_stats(self) -> None:
-        """Reset only the currently active Farm task in Engine + JSON."""
-        if not self.controller.available:
-            return
-        task_val = self._active_task_value()
-        task_name = self._task_label()
-        self.controller.reset_stats(task_val)
-        if not getattr(self, "_st_built", False):
-            return
-        for grp in self._feature_status_groups.values():
-            if hasattr(grp, "reset_view_cache"):
-                grp.reset_view_cache()
-        if self._running:
-            self._runtime_fallback_start = time.monotonic()
-        self.refresh_live_status_from_json(reload_from_disk=False)
-        if hasattr(self.app, "show_toast"):
-            self.app.show_toast(f"Reset {task_name} stats.", kind="ok")
+        self._status_panel_ctl._on_reset_stats()
 
     def _on_reset_all_stats(self) -> None:
-        """Reset all Farm tasks in Engine + JSON."""
-        if not self.controller.available:
-            return
-        self.controller.reset_stats(None)
-        if not getattr(self, "_st_built", False):
-            return
-        for grp in self._feature_status_groups.values():
-            if hasattr(grp, "reset_view_cache"):
-                grp.reset_view_cache()
-        if self._running:
-            self._runtime_fallback_start = time.monotonic()
-        self.refresh_live_status_from_json(reload_from_disk=False)
-        if hasattr(self.app, "show_toast"):
-            self.app.show_toast("Reset all Farm stats.", kind="ok")
+        self._status_panel_ctl._on_reset_all_stats()
 
     def _sync_status_group(self) -> None:
-        """Toggle active feature stats group in `self.status_panel`."""
-        if not getattr(self, "_st_built", False):
-            return
-        target_group = self._active_task_value()
-        if target_group not in self._feature_status_groups and self._feature_status_groups:
-            target_group = next(iter(self._feature_status_groups))
-        if hasattr(self, "_st_reset_btn"):
-            theme.set_cfg(self._st_reset_btn, text=f"Reset {self._task_label()}")
-        if self._st_shown_group != target_group:
-            self._st_shown_group = target_group
-            for grp in self._feature_status_groups.values():
-                grp.frame.grid_forget()
-            if target_group in self._feature_status_groups:
-                self._feature_status_groups[target_group].frame.grid(row=0, column=0, sticky="ew")
-        self._st_update_runtime_labels()
-        if not self._running:
-            self.refresh_live_status_from_json(reload_from_disk=True)
-
-    # ------------------------------------------------------------------
-    # Task switching & config propagation
-    # ------------------------------------------------------------------
+        self._status_panel_ctl._sync_status_group()
 
     def _sync_task_panel(self) -> None:
         if not self.controller.available:
@@ -1011,253 +662,11 @@ class FarmView(ctk.CTkFrame):
         except Exception:
             self._save_after_id = None
 
-    # ------------------------------------------------------------------
-    # Target client selection & window detection (hosted in Settings view)
-    # ------------------------------------------------------------------
-
     def build_target_card(self, parent: tk.Misc) -> ctk.CTkFrame | None:
-        """Build the Farm target window card inside the Settings view."""
-        if not self.controller.available:
-            return None
-
-        self._ensure_safety_vars()
-
-        card = ctk.CTkFrame(
-            parent,
-            fg_color=theme.CARD,
-            border_color=theme.BORDER,
-            border_width=1,
-            corner_radius=12,
-        )
-
-        # Header matching Settings cards
-        hdr = ctk.CTkFrame(card, fg_color="transparent")
-        hdr.pack(fill="x", padx=16, pady=(14, 10))
-        left = ctk.CTkFrame(hdr, fg_color="transparent")
-        left.pack(side="left", fill="x", expand=True)
-        ctk.CTkLabel(
-            left,
-            text="Farm target window",
-            font=(self.font, 13, "bold"),
-            text_color=theme.TEXT,
-        ).pack(anchor="w")
-        self._target_desc_lbl = ctk.CTkLabel(
-            left,
-            text=self._format_target_desc(),
-            font=(self.font, 12),
-            text_color=theme.TEXT_DIM,
-        )
-        self._target_desc_lbl.pack(anchor="w")
-
-        ctk.CTkFrame(card, height=1, fg_color=theme.BORDER).pack(fill="x", padx=16)
-
-        target_inner = ctk.CTkFrame(card, fg_color="transparent")
-        target_inner.pack(fill="x", padx=16, pady=(12, 14))
-
-        # Row A: Target dropdown + right-aligned window status
-        row_a = ctk.CTkFrame(target_inner, fg_color="transparent")
-        row_a.pack(fill="x", pady=(0, 10))
-
-        ctk.CTkLabel(
-            row_a,
-            text="Target client:",
-            font=(self.font, 12, "bold"),
-            text_color=theme.TEXT,
-        ).pack(side="left", padx=(0, 8))
-
-        self.target_var = tk.StringVar(value=_FOCUSED_TARGET_LABEL)
-        self.target_menu = ctk.CTkOptionMenu(
-            row_a,
-            values=[_FOCUSED_TARGET_LABEL],
-            variable=self.target_var,
-            command=self._on_target_changed,
-            width=230,
-            height=30,
-            corner_radius=8,
-            fg_color=theme.CARD_2,
-            button_color=theme.HOVER,
-            button_hover_color=theme.BORDER,
-            dropdown_fg_color=theme.CARD,
-            dropdown_hover_color=theme.HOVER,
-            dropdown_text_color=theme.TEXT,
-            text_color=theme.TEXT,
-            font=(self.font, 12),
-        )
-        self.target_menu.pack(side="left")
-
-        self.win_info_lbl = ctk.CTkLabel(
-            row_a,
-            text="No Roblox window detected",
-            font=(self.font, 12),
-            text_color=theme.CHIP_ERR_FG,
-            anchor="e",
-        )
-        self.win_info_lbl.pack(side="right", padx=(10, 0))
-
-        # Row B: Detect + Focus window + Focus checkboxes
-        row_b = ctk.CTkFrame(target_inner, fg_color="transparent")
-        row_b.pack(fill="x", pady=(0, 8))
-
-        ctk.CTkButton(
-            row_b,
-            text="⟳ Detect",
-            width=86,
-            height=30,
-            corner_radius=8,
-            fg_color=theme.CARD_2,
-            hover_color=theme.HOVER,
-            border_width=1,
-            border_color=theme.BORDER,
-            text_color=theme.TEXT,
-            font=(self.font, 12),
-            command=self._on_detect_window,
-        ).pack(side="left", padx=(0, 8))
-
-        ctk.CTkButton(
-            row_b,
-            text="Focus window",
-            width=110,
-            height=30,
-            corner_radius=8,
-            fg_color=theme.CARD_2,
-            hover_color=theme.HOVER,
-            border_width=1,
-            border_color=theme.BORDER,
-            text_color=theme.TEXT,
-            font=(self.font, 12),
-            command=self._on_focus_window,
-        ).pack(side="left", padx=(0, 16))
-
-        self.only_focused_var = tk.BooleanVar(
-            value=bool(self.controller.settings.only_when_roblox_focused)
-        )
-        self.only_focused_cb = ctk.CTkCheckBox(
-            row_b,
-            text="Only run when Roblox is focused",
-            variable=self.only_focused_var,
-            command=self._on_only_focused_changed,
-            checkbox_width=18,
-            checkbox_height=18,
-            corner_radius=4,
-            fg_color=theme.BLUE,
-            hover_color=theme.BLUE_HOVER,
-            text_color=theme.TEXT,
-            font=(self.font, 12),
-        )
-        self.only_focused_cb.pack(side="left")
-
-        # Row C: Auto-focus on Start checkbox (synced with Safety card)
-        row_c = ctk.CTkFrame(target_inner, fg_color="transparent")
-        row_c.pack(fill="x", pady=(0, 8))
-
-        self._auto_focus_cb = ctk.CTkCheckBox(
-            row_c,
-            text=self._format_auto_focus_label(),
-            variable=self._safety_auto_focus_var,
-            command=self._safety_on_auto_focus_changed,
-            checkbox_width=18,
-            checkbox_height=18,
-            corner_radius=4,
-            fg_color=theme.BLUE,
-            hover_color=theme.BLUE_HOVER,
-            text_color=theme.TEXT,
-            font=(self.font, 12),
-        )
-        self._auto_focus_cb.pack(side="left")
-
-        # Row D: Info line
-        ctk.CTkLabel(
-            target_inner,
-            text="ⓘ Input goes to the focused window. Only one client can be farmed at a time.",
-            height=16,
-            font=(self.font, 11),
-            text_color=theme.TEXT_DIM,
-            anchor="w",
-        ).pack(anchor="w")
-
-        self.refresh_targets()
-        return card
+        return self._target_card.build_target_card(parent)
 
     def refresh_targets(self) -> None:
-        if not self.controller.available or self.target_menu is None or self.target_var is None:
-            return
-
-        with self.app._pids_lock:
-            pids_snapshot = dict(self.app.pids)
-
-        values: list[str] = [_FOCUSED_TARGET_LABEL]
-        pid_map: dict[str, int | None] = {_FOCUSED_TARGET_LABEL: None}
-
-        for acc in self.app.storage.accounts:
-            pid = pids_snapshot.get(acc.id)
-            if pid:
-                label = f"{acc.label} (pid {pid})"
-                if label in pid_map:
-                    continue
-                values.append(label)
-                pid_map[label] = int(pid)
-
-        self._target_pid_map = pid_map
-        self.target_menu.configure(values=values)
-
-        current_pid = self.controller.get_target_pid()
-        matched_label: str | None = None
-        if current_pid is not None:
-            for lbl, mapped_pid in pid_map.items():
-                if mapped_pid == current_pid:
-                    matched_label = lbl
-                    break
-
-        if matched_label is not None:
-            self.target_var.set(matched_label)
-        else:
-            self.target_var.set(_FOCUSED_TARGET_LABEL)
-            if current_pid is not None:
-                self.controller.set_target_pid(None)
-
-        self._update_window_info()
-
-    def _update_window_info(self) -> None:
-        if not self.controller.available or self.win_info_lbl is None:
-            return
-        win = self.controller.detect_window()
-        if win is not None:
-            w = win.client_rect.width
-            h = win.client_rect.height
-            proc = win.process_name or "Roblox"
-            self.win_info_lbl.configure(
-                text=f"Window: {proc}  {w}×{h}",
-                text_color=theme.TEXT_DIM,
-            )
-        else:
-            self.win_info_lbl.configure(
-                text="No Roblox window detected",
-                text_color=theme.CHIP_ERR_FG,
-            )
-
-    def _on_target_changed(self, choice: str) -> None:
-        if not self.controller.available:
-            return
-        pid = self._target_pid_map.get(choice)
-        self.controller.set_target_pid(pid)
-        self._update_window_info()
-
-    def _on_detect_window(self) -> None:
-        if not self.controller.available:
-            return
-        self._update_window_info()
-
-    def _on_focus_window(self) -> None:
-        if not self.controller.available:
-            return
-        if not self.controller.focus_target_window():
-            self.app.show_toast("No matching Roblox window detected.", kind="warn")
-        else:
-            self._update_window_info()
-
-    # ------------------------------------------------------------------
-    # Public / shared hooks for controller messages and T5-T8
-    # ------------------------------------------------------------------
+        self._target_card.refresh_targets()
 
     def _format_start_label(self) -> str:
         lbl = self.controller.get_hotkey_display("farm_toggle")
@@ -1268,14 +677,10 @@ class FarmView(ctk.CTkFrame):
         return f"■ Stop  {lbl}" if lbl and lbl != "—" else "■ Stop"
 
     def _format_target_desc(self) -> str:
-        lbl = self.controller.get_hotkey_display("farm_toggle")
-        suffix = f" ({lbl})" if lbl and lbl != "—" else ""
-        return f"Choose which Roblox window Farm targets and how focus behaves on Start{suffix}."
+        return self._target_card._format_target_desc()
 
     def _format_auto_focus_label(self) -> str:
-        lbl = self.controller.get_hotkey_display("farm_toggle")
-        suffix = f" ({lbl})" if lbl and lbl != "—" else ""
-        return f"Auto focus Roblox window on Start{suffix}"
+        return self._target_card._format_auto_focus_label()
 
     def refresh_hotkey_labels(self) -> None:
         """Refresh all UI labels referencing Farm Start/Stop and Emergency Stop hotkeys."""

@@ -198,7 +198,7 @@ def test_build_patch_script_roundtrip_and_safe_extraction(tmp_path):
     extracted = updater.safe_extract_zip(zip_path, extract_dir)
     rel_names = {p.relative_to(extract_dir).as_posix() for p in extracted}
     assert "main.py" in rel_names
-    assert "ui.py" in rel_names
+    assert "rbx_manager/ui/app_shell.py" in rel_names
     assert "rbx_manager/app/version.py" in rel_names
     assert "rbx_manager/updater/updater.py" in rel_names
     assert not any(n.startswith("tests/") for n in rel_names)

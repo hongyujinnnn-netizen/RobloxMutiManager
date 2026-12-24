@@ -259,7 +259,7 @@ def test_controller_persists_and_reloads_across_restart(tmp_path: Path, monkeypa
 
 def test_farm_view_reads_json_and_renders_recent_and_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import customtkinter as ctk
-    from farm_view import FarmView
+    from rbx_manager.ui.views.farm import FarmView
 
     monkeypatch.setattr("rbx_manager.storage.profiles.get_profiles_dir", lambda: tmp_path / "profiles")
     (tmp_path / "profiles").mkdir(parents=True, exist_ok=True)

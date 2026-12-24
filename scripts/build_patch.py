@@ -23,10 +23,8 @@ from rbx_manager.app.version import APP_VERSION, GITHUB_REPO, RUNTIME_VERSION  #
 
 TOP_LEVEL_PY = (
     "main.py",
-    "ui.py",
     "theme.py",
     "theme_xmas.py",
-    "farm_view.py",
 )
 
 ALLOWED_ASSET_EXTS = {".png", ".ico", ".json", ".txt"}

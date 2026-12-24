@@ -267,11 +267,11 @@ Same for Christmas: delete `ui/themes/seasonal/xmas/` + its registry line (and `
 - [x] Move `tests/test_nogo_landmarks.py`, `tests/fixtures/nogo/`
 
 ### Phase 7: Split `ui.py`
-- [ ] `ui/widgets/` ← `_Tooltip`, `FloatingMenu`, shared card helpers
-- [ ] `ui/dialogs/` ← `AccountDialog`, `SaveServerDialog`, `GameDialog`
-- [ ] `ui/views/` ← accounts, friends, saved servers, activity, settings
-- [ ] `ui/views/farm/` ← generic `farm_view.py`, `target_card.py`, `status_panel.py`
-- [ ] `ui/app_shell.py` keeps window, sidebar, routing only
+- [x] `ui/widgets/` ← `_Tooltip`, `FloatingMenu`, shared card helpers
+- [x] `ui/dialogs/` ← `AccountDialog`, `SaveServerDialog`, `GameDialog`
+- [x] `ui/views/` ← accounts, friends, saved servers, activity, settings
+- [x] `ui/views/farm/` ← generic `farm_view.py`, `target_card.py`, `status_panel.py`
+- [x] `ui/app_shell.py` keeps window, sidebar, routing only
 
 ### Phase 8: Theme Registry
 - [ ] `theme.py` → `ui/themes/base.py`
