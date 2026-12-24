@@ -114,11 +114,11 @@ python main.py
 
 ### Build Standalone Executable (`.exe`)
 
-The repository includes [`RobloxMultiManager.spec`](RobloxMultiManager.spec), configured as a thin-runtime PyInstaller bundle (`bootstrap.py` entry point) with the app icon, `app_builtin/` fallback snapshot, bundled `assets/`, and all required hidden imports:
+The repository includes [`packaging/RobloxMultiManager.spec`](packaging/RobloxMultiManager.spec), configured as a thin-runtime PyInstaller bundle (`bootstrap.py` entry point) with the app icon, `app_builtin/` fallback snapshot, bundled `assets/`, and all required hidden imports:
 
 ```powershell
 .venv\Scripts\pip.exe install pyinstaller
-.venv\Scripts\pyinstaller.exe --noconfirm --clean RobloxMultiManager.spec
+.venv\Scripts\pyinstaller.exe --noconfirm --clean packaging/RobloxMultiManager.spec
 ```
 
 The compiled executable is output to `dist\RobloxMultiManager.exe`.
@@ -229,7 +229,7 @@ Open **Settings → App Update** to check your current App & Runtime versions, t
   3. GitHub Actions ([`.github/workflows/publish-patch.yml`](.github/workflows/publish-patch.yml)) builds `app_patch_1.1.0.zip` + `update_manifest.json` in ~15 seconds and publishes the GitHub Release (or run `python scripts/build_patch.py` locally).
 - **Publishing a new Runtime `.exe` (only when `requirements.txt` changes):**
   1. Bump both `RUNTIME_VERSION` (in [`version.py`](version.py) and `EMBEDDED_RUNTIME_VERSION` in [`bootstrap.py`](bootstrap.py)) and `APP_VERSION`.
-  2. Push a `runtime-v*` tag to trigger [`.github/workflows/build-exe.yml`](.github/workflows/build-exe.yml) (or run PyInstaller locally with [`RobloxMultiManager.spec`](RobloxMultiManager.spec)).
+  2. Push a `runtime-v*` tag to trigger [`.github/workflows/build-exe.yml`](.github/workflows/build-exe.yml) (or run PyInstaller locally with [`packaging/RobloxMultiManager.spec`](packaging/RobloxMultiManager.spec)).
 
 ---
 
@@ -297,7 +297,7 @@ Muti_Roblox/
 ├── launcher.py                # Place ID parser, direct/URI launcher, Win32 PID & log session tracking
 ├── storage.py                 # Split storage: accounts.json + DPAPI cookies.vault + Credential Manager key
 ├── version.py                 # App & runtime semver metadata and GitHub release URLs
-├── RobloxMultiManager.spec    # Thin-runtime PyInstaller build specification
+├── packaging/RobloxMultiManager.spec  # Thin-runtime PyInstaller build specification
 ├── requirements.txt           # Python dependencies (requests, pywin32, customtkinter, pillow, mss, numpy, opencv-python, pynput)
 ├── core/
 │   ├── engine.py              # Multi-threaded FarmEngine orchestrator

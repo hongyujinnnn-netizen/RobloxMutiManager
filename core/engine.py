@@ -15,7 +15,9 @@ import mss
 import numpy as np
 from PIL import Image
 
-from core.capture import bgr_to_pil, capture_region_bgr, resolve_scan_rect
+from rbx_manager.farm.base import FarmTask, TaskContext
+from rbx_manager.features import registry as feature_registry
+from rbx_manager.platform.capture import bgr_to_pil, capture_region_bgr, resolve_scan_rect
 from core.farm_stats import FarmStatsData, MAX_FISHING_HISTORY
 from core.fishing import (
     CaughtItem,
@@ -26,7 +28,7 @@ from core.fishing import (
     WinOcrWorker,
 )
 from core.hotbar import compute_scaled_hotbar, detect_hotbar_from_frame, get_slot_screen_point
-from core.input_controller import RobloxInputController, interruptible_sleep
+from rbx_manager.platform.input_controller import RobloxInputController, interruptible_sleep
 from core.matcher import VisualMatcher
 from core.models import (
     HOTBAR_KEYS,
@@ -55,7 +57,7 @@ from core.navigation import (
     pick_patrol_step,
     vector_to_wasd,
 )
-from core.window_manager import find_roblox_window, focus_window, is_roblox_focused
+from rbx_manager.platform.window_manager import find_roblox_window, focus_window, is_roblox_focused
 
 
 @dataclass
@@ -117,6 +119,7 @@ class FarmEngine:
         self._input_paused = threading.Event()
         self._thread: threading.Thread | None = None
         self._move_thread: threading.Thread | None = None
+        self._task: FarmTask | None = None
 
         self._active_slot = ""
         self._move_status = ""
@@ -160,6 +163,10 @@ class FarmEngine:
         """Resume farm input after pause_input()."""
         self._input_paused.clear()
 
+    def _get_settings(self) -> AppSettings:
+        with self._lock:
+            return self._settings
+
     def update_config(
         self,
         switch_hit: SwitchHitConfig,
@@ -169,6 +176,8 @@ class FarmEngine:
         active_task: TaskMode | None = None,
         auto_mine: AutoMineConfig | None = None,
     ) -> None:
+        task_ref: FarmTask | None = None
+        task_cfg = None
         with self._lock:
             self._switch_hit = SwitchHitConfig.from_dict(switch_hit.to_dict())
             if fishing is not None:
@@ -179,6 +188,15 @@ class FarmEngine:
                 self._active_task = active_task
             self._screen_rule = screen_rule
             self._settings = settings
+            task_ref = self._task
+            if self._active_task == TaskMode.FISHING:
+                task_cfg = self._fishing
+            elif self._active_task == TaskMode.AUTO_MINE:
+                task_cfg = self._auto_mine
+            else:
+                task_cfg = self._switch_hit
+        if task_ref is not None:
+            task_ref.on_config_changed(task_cfg)
 
     def load_stats(self, stats: FarmStatsData) -> None:
         """Hydrate cumulative engine counters from persisted JSON stats."""
@@ -272,6 +290,12 @@ class FarmEngine:
         if self.is_running:
             return False
 
+        feature, fell_back = feature_registry.resolve_feature(active_task)
+        if fell_back:
+            raw_id = getattr(active_task, "value", active_task)
+            self._log(f"Unknown or disabled task '{raw_id}'; falling back to {feature.label}.")
+        resolved_task = TaskMode(feature.id)
+
         fish_cfg = fishing if fishing is not None else FishingConfig()
         mine_cfg = auto_mine if auto_mine is not None else AutoMineConfig()
         self.update_config(
@@ -279,11 +303,11 @@ class FarmEngine:
             screen_rule,
             settings,
             fishing=fish_cfg,
-            active_task=active_task,
+            active_task=resolved_task,
             auto_mine=mine_cfg,
         )
 
-        if active_task == TaskMode.SWITCH_HIT:
+        if feature.id == "switch_hit":
             switch_ready = switch_hit.enabled and len(switch_hit.valid_slots()) > 0
             screen_ready = bool(screen_rule and screen_rule.enabled and screen_rule.is_configured())
             if not switch_ready and not screen_ready:
@@ -322,11 +346,33 @@ class FarmEngine:
         self._hunt.last_status_text = "Searching"
         self._mine.reset_session(now=time.monotonic())
 
-        if active_task == TaskMode.FISHING:
+        if feature.id == "fishing":
             self._fishing_water_misses = 0
             self._fishing_stop_reason = ""
-            self._thread = threading.Thread(target=self._run_fishing_loop, name="FishingWorker", daemon=True)
-            self._thread.start()
+
+        ctx = TaskContext(
+            controller=self.controller,
+            stop_event=self._stop_event,
+            input_paused=self._input_paused,
+            lock=self._lock,
+            emit_status=self._emit_status,
+            log=self._log,
+            stats=None,
+            get_settings=self._get_settings,
+            capture=capture_region_bgr,
+            engine=self,
+        )
+        self._task = feature.create_task(ctx)
+        thread_name = getattr(feature, "thread_name", f"{feature.id}_worker")
+        self._thread = threading.Thread(
+            target=self._task.run,
+            args=(self._stop_event,),
+            name=thread_name,
+            daemon=True,
+        )
+        self._thread.start()
+
+        if feature.id == "fishing":
             mb_txt = "Multi-Burst ON" if fish_cfg.keep_clicking_while_visible else "Single Burst"
             self._log(
                 f"STARTED [FISHING]: Hold {fish_cfg.hold_seconds:.1f}s | Wait {fish_cfg.wait_timeout_seconds:.1f}s | "
@@ -336,9 +382,7 @@ class FarmEngine:
             self._emit_status(True, "Starting Fishing...", 0.0)
             return True
 
-        if active_task == TaskMode.AUTO_MINE:
-            self._thread = threading.Thread(target=self._run_mine_loop, name="AutoMineWorker", daemon=True)
-            self._thread.start()
+        if feature.id == "auto_mine":
             cam_txt = "Smart Cam ON" if mine_cfg.smart_camera else "Smart Cam OFF"
             early_txt = ", early-leave ON" if mine_cfg.early_leave_on_break else ""
             self._log(
@@ -348,9 +392,6 @@ class FarmEngine:
             )
             self._emit_status(True, "Starting Auto Mine...", 0.0)
             return True
-
-        self._thread = threading.Thread(target=self._run_loop, name="SwitchHitWorker", daemon=True)
-        self._thread.start()
 
         wait_s = max(0.0, min(60.0, switch_hit.move_pause_ms / 1000.0))
         cam_tag = ", Smart Cam" if switch_hit.smart_camera else ""
@@ -384,6 +425,7 @@ class FarmEngine:
                 th.join(timeout=1.5)
         self._move_thread = None
         self._thread = None
+        self._task = None
         self._active_slot = ""
         self._move_status = ""
         self._ores_detected = 0

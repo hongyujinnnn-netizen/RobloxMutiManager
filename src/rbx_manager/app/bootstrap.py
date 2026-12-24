@@ -33,7 +33,9 @@ def _parse_ver(raw: str) -> tuple[int, int, int]:
 
 
 def _read_builtin_version(builtin: Path) -> str:
-    vf = builtin / "version.py"
+    vf = builtin / "rbx_manager" / "app" / "version.py"
+    if not vf.is_file():
+        vf = builtin / "version.py"
     if not vf.is_file():
         return ""
     try:
@@ -55,7 +57,10 @@ def _builtin_dir() -> Path:
         if (cand / "main.py").is_file():
             return cand
         return Path(meipass)
-    return Path(__file__).resolve().parent
+    pkg_parent = Path(__file__).resolve().parents[2]
+    if pkg_parent.name == "src":
+        return pkg_parent.parent
+    return pkg_parent
 
 
 def _read_active(udir: Path) -> dict:
@@ -158,6 +163,7 @@ def _clear_app_modules() -> None:
         "farm_view",
         "version",
         "core",
+        "rbx_manager",
     }
     for name in list(sys.modules.keys()):
         top = name.split(".", 1)[0]

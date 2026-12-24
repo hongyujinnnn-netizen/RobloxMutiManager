@@ -7,12 +7,12 @@ from types import SimpleNamespace
 
 from pynput import keyboard
 
-from core.hotkey_registry import HotkeyBinding, HotkeyConfig
-from core.hotkeys import ArmedBinding, GlobalHotkeyManager, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED
+from rbx_manager.platform.hotkey_registry import HotkeyBinding, HotkeyConfig
+from rbx_manager.platform.hotkeys import ArmedBinding, GlobalHotkeyManager, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED
 from core.models import AppSettings, RespawnHotkeyConfig
 from core.respawn import RespawnService
 from farm_controller import FarmController
-from storage import Storage
+from rbx_manager.storage.app_storage import Storage
 
 
 class _FakeClock:
@@ -428,7 +428,7 @@ def test_stale_modifier_missed_keyup_bare_alt_and_shift_f5():
 
 
 def test_detect_latest_roblox_session_from_log(tmp_path, monkeypatch):
-    import launcher
+    from rbx_manager.roblox import launcher
 
     logs_dir = tmp_path / "AppData" / "Local" / "Roblox" / "logs"
     logs_dir.mkdir(parents=True)

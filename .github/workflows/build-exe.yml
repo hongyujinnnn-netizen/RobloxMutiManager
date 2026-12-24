@@ -38,7 +38,7 @@ jobs:
 
       - name: Build thin RobloxMultiManager.exe
         run: |
-          pyinstaller --noconfirm --clean RobloxMultiManager.spec
+          pyinstaller --noconfirm --clean packaging/RobloxMultiManager.spec
 
       - name: Build patch zip and combined update_manifest.json
         shell: pwsh

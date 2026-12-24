@@ -81,7 +81,18 @@ def _cand(
 def test_mining_module_is_pure() -> None:
     src = (Path(__file__).resolve().parent.parent / "core" / "mining.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
-    forbidden = {"mss", "win32gui", "win32api", "pynput", "core.capture", "core.input_controller", "core.window_manager"}
+    forbidden = {
+        "mss",
+        "win32gui",
+        "win32api",
+        "pynput",
+        "core.capture",
+        "core.input_controller",
+        "core.window_manager",
+        "rbx_manager.platform.capture",
+        "rbx_manager.platform.input_controller",
+        "rbx_manager.platform.window_manager",
+    }
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -351,7 +362,7 @@ def test_auto_mine_config_serialization_and_clamping() -> None:
 
 
 def test_storage_profile_roundtrip_and_v3_compat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import core.storage as st
+    import rbx_manager.storage.profiles as st
 
     monkeypatch.setattr(st, "get_profiles_dir", lambda: tmp_path)
 

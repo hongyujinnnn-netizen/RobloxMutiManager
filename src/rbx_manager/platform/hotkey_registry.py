@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from core.keybinds import display_binding, normalize_binding
+from rbx_manager.platform.keybinds import display_binding, normalize_binding
 from core.models import RespawnHotkeyConfig
 
 

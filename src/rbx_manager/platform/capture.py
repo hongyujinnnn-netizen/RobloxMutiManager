@@ -7,7 +7,7 @@ import numpy as np
 from PIL import Image, ImageGrab
 
 from core.models import Rect, ScanTarget
-from core.window_manager import (
+from rbx_manager.platform.window_manager import (
     find_roblox_window,
     get_primary_screen_rect,
     get_virtual_screen_rect,

@@ -15,23 +15,19 @@ import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+for _p in (str(ROOT / "src"), str(ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-from version import APP_VERSION, GITHUB_REPO, RUNTIME_VERSION  # noqa: E402
+from rbx_manager.app.version import APP_VERSION, GITHUB_REPO, RUNTIME_VERSION  # noqa: E402
 
 TOP_LEVEL_PY = (
     "main.py",
     "ui.py",
     "theme.py",
     "theme_xmas.py",
-    "storage.py",
-    "launcher.py",
-    "roblox_api.py",
-    "mutex.py",
     "farm_controller.py",
     "farm_view.py",
-    "version.py",
 )
 
 ALLOWED_ASSET_EXTS = {".png", ".ico", ".json", ".txt"}
@@ -57,6 +53,14 @@ def collect_patch_files(project_root: Path = ROOT) -> list[tuple[Path, str]]:
     if core_dir.is_dir():
         for py in sorted(core_dir.glob("*.py")):
             files.append((py, f"core/{py.name}"))
+
+    pkg_dir = project_root / "src" / "rbx_manager"
+    if pkg_dir.is_dir():
+        src_root = project_root / "src"
+        for py in sorted(pkg_dir.rglob("*.py")):
+            if "__pycache__" in py.parts:
+                continue
+            files.append((py, py.relative_to(src_root).as_posix()))
 
     assets_dir = project_root / "assets"
     if assets_dir.is_dir():

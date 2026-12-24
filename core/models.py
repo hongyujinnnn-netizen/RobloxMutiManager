@@ -211,20 +211,28 @@ class SwitchHitConfig:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> SwitchHitConfig:
-        if not data:
+        if not isinstance(data, dict) or not data:
             return cls()
         raw_slots = data.get("slots", DEFAULT_SWITCH_SLOTS)
-        slots = [str(s).strip() for s in raw_slots if str(s).strip() in HOTBAR_KEYS]
+        slots = [str(s).strip() for s in raw_slots if str(s).strip() in HOTBAR_KEYS] if isinstance(raw_slots, (list, tuple)) else list(DEFAULT_SWITCH_SLOTS)
         raw_move = str(data.get("move_mode", MoveMode.OFF.value)).strip().lower()
         try:
             move_mode = MoveMode(raw_move)
         except ValueError:
             move_mode = MoveMode.OFF
+        try:
+            switch_method = SwitchMethod(data.get("switch_method", SwitchMethod.KEYBOARD.value))
+        except ValueError:
+            switch_method = SwitchMethod.KEYBOARD
+        try:
+            hit_mode = HitMode(data.get("hit_mode", HitMode.CLICK_AT_CURSOR.value))
+        except ValueError:
+            hit_mode = HitMode.CLICK_AT_CURSOR
         return cls(
             enabled=bool(data.get("enabled", True)),
             slots=slots if slots else list(DEFAULT_SWITCH_SLOTS),
-            switch_method=SwitchMethod(data.get("switch_method", SwitchMethod.KEYBOARD.value)),
-            hit_mode=HitMode(data.get("hit_mode", HitMode.CLICK_AT_CURSOR.value)),
+            switch_method=switch_method,
+            hit_mode=hit_mode,
             clicks_per_slot=max(1, min(10, int(data.get("clicks_per_slot", 1)))),
             equip_delay_ms=max(10, min(2000, int(data.get("equip_delay_ms", 45)))),
             switch_delay_ms=max(5, min(5000, int(data.get("switch_delay_ms", 200)))),
@@ -297,7 +305,7 @@ class FishingConfig:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> FishingConfig:
-        if not data:
+        if not isinstance(data, dict) or not data:
             return cls()
         return cls(
             hold_seconds=max(0.1, min(30.0, float(data.get("hold_seconds", 1.2)))),
@@ -344,7 +352,7 @@ class AutoMineConfig:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> AutoMineConfig:
-        if not data:
+        if not isinstance(data, dict) or not data:
             return cls()
         return cls(
             mine_wait_sec=round(max(0.0, min(15.0, float(data.get("mine_wait_sec", 2.5)))), 1),
@@ -493,17 +501,27 @@ class FarmRule:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> FarmRule:
+        if not isinstance(data, dict):
+            return cls()
         raw_color = data.get("target_color", [255, 220, 40])
         color = (
-            int(raw_color[0]) if len(raw_color) > 0 else 255,
-            int(raw_color[1]) if len(raw_color) > 1 else 220,
-            int(raw_color[2]) if len(raw_color) > 2 else 40,
+            int(raw_color[0]) if isinstance(raw_color, (list, tuple)) and len(raw_color) > 0 else 255,
+            int(raw_color[1]) if isinstance(raw_color, (list, tuple)) and len(raw_color) > 1 else 220,
+            int(raw_color[2]) if isinstance(raw_color, (list, tuple)) and len(raw_color) > 2 else 40,
         )
+        try:
+            match_mode = MatchMode(data.get("match_mode", MatchMode.IMAGE.value))
+        except ValueError:
+            match_mode = MatchMode.IMAGE
+        try:
+            action_type = ActionType(data.get("action_type", ActionType.LEFT_CLICK.value))
+        except ValueError:
+            action_type = ActionType.LEFT_CLICK
         return cls(
             id=str(data.get("id") or uuid.uuid4().hex[:10]),
             name=str(data.get("name", "Farm Rule")),
             enabled=bool(data.get("enabled", True)),
-            match_mode=MatchMode(data.get("match_mode", MatchMode.IMAGE.value)),
+            match_mode=match_mode,
             template_path=str(data.get("template_path", "")),
             confidence=float(data.get("confidence", 0.80)),
             use_grayscale=bool(data.get("use_grayscale", False)),
@@ -512,7 +530,7 @@ class FarmRule:
             color_tolerance=int(data.get("color_tolerance", 25)),
             min_color_area=int(data.get("min_color_area", 120)),
             roi=Rect.from_dict(data.get("roi")),
-            action_type=ActionType(data.get("action_type", ActionType.LEFT_CLICK.value)),
+            action_type=action_type,
             action_key=str(data.get("action_key", "e")),
             hold_duration=float(data.get("hold_duration", 1.2)),
             key_sequence=str(data.get("key_sequence", "hold:e:1.2, wait:0.25")),
@@ -544,10 +562,14 @@ class AppSettings:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> AppSettings:
-        if not data:
+        if not isinstance(data, dict) or not data:
             return cls()
+        try:
+            scan_target = ScanTarget(data.get("scan_target", ScanTarget.ROBLOX_WINDOW.value))
+        except ValueError:
+            scan_target = ScanTarget.ROBLOX_WINDOW
         return cls(
-            scan_target=ScanTarget(data.get("scan_target", ScanTarget.ROBLOX_WINDOW.value)),
+            scan_target=scan_target,
             scan_interval_ms=max(30, int(data.get("scan_interval_ms", 120))),
             only_when_roblox_focused=bool(data.get("only_when_roblox_focused", True)),
             auto_focus_roblox_on_start=bool(data.get("auto_focus_roblox_on_start", True)),

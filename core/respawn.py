@@ -7,9 +7,9 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
-from core.input_controller import RobloxInputController
+from rbx_manager.platform.input_controller import RobloxInputController
 from core.models import RespawnHotkeyConfig
-from core.window_manager import is_any_roblox_focused
+from rbx_manager.platform.window_manager import is_any_roblox_focused
 
 
 @dataclass(frozen=True)

@@ -13,15 +13,13 @@ from typing import TYPE_CHECKING, Any
 import customtkinter as ctk
 
 import theme
+from rbx_manager.features import registry as feature_registry
 
 if TYPE_CHECKING:
     from farm_controller import FarmController
 
 
 _FOCUSED_TARGET_LABEL = "Focused Roblox window"
-_TASK_SWITCH_HIT_LABEL = "Switch Hit"
-_TASK_FISHING_LABEL = "Fishing"
-_TASK_AUTO_MINE_LABEL = "Auto Mine"
 _MINI_LOG_MAX_LINES = 60
 _SAVE_DEBOUNCE_MS = 600
 _FISHING_RECENT_RENDER_LIMIT = 50
@@ -67,30 +65,26 @@ class FarmView(ctk.CTkFrame):
 
     def _active_task_value(self) -> str:
         mode = self.controller.active_task
-        if mode is None:
-            return "switch_hit"
-        return str(getattr(mode, "value", str(mode))).strip().lower()
+        feat, _fell_back = feature_registry.resolve_feature(mode)
+        return feat.id
 
     def _is_switch_hit_active(self) -> bool:
         return self._active_task_value() == "switch_hit"
 
     def _task_label(self) -> str:
-        val = self._active_task_value()
-        if val == "fishing":
-            return _TASK_FISHING_LABEL
-        if val == "auto_mine":
-            return _TASK_AUTO_MINE_LABEL
-        return _TASK_SWITCH_HIT_LABEL
+        feat, _fell_back = feature_registry.resolve_feature(self.controller.active_task)
+        return feat.label
 
     def _task_mode_from_label(self, label: str) -> Any:
         task_enum = getattr(self.controller, "_TaskMode", None)
+        feat = feature_registry.get_feature_by_label(label) or feature_registry.get_default_feature()
         if task_enum is None:
             return self.controller.active_task
-        if label == _TASK_FISHING_LABEL:
-            return task_enum.FISHING
-        if label == _TASK_AUTO_MINE_LABEL:
-            return task_enum.AUTO_MINE
-        return task_enum.SWITCH_HIT
+        try:
+            return task_enum(feat.id)
+        except ValueError:
+            default_feat = feature_registry.get_default_feature()
+            return task_enum(default_feat.id)
 
     # ------------------------------------------------------------------
     # Unavailable / missing-dependencies view (Section 2.5)
@@ -265,7 +259,7 @@ class FarmView(ctk.CTkFrame):
         self.task_seg_var = tk.StringVar(value=self._task_label())
         self.task_seg = ctk.CTkSegmentedButton(
             task_row,
-            values=[_TASK_SWITCH_HIT_LABEL, _TASK_FISHING_LABEL, _TASK_AUTO_MINE_LABEL],
+            values=[f.label for f in feature_registry.get_features()],
             variable=self.task_seg_var,
             command=self._on_task_changed,
             height=30,

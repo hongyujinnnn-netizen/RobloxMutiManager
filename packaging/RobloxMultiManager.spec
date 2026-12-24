@@ -5,7 +5,7 @@ while shipping app .py files & assets in app_builtin/ so in-app hot-patches over
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_data_files
 
-ROOT = Path(SPECPATH)
+ROOT = Path(SPECPATH).resolve().parent
 
 # Plain-file fallback snapshot of app code bundled inside _MEIPASS/app_builtin/
 APP_TOP_FILES = [
@@ -13,21 +13,25 @@ APP_TOP_FILES = [
     'ui.py',
     'theme.py',
     'theme_xmas.py',
-    'storage.py',
-    'launcher.py',
-    'roblox_api.py',
-    'mutex.py',
     'farm_controller.py',
     'farm_view.py',
-    'version.py',
 ]
 
-app_builtin_datas = [(f, 'app_builtin') for f in APP_TOP_FILES if (ROOT / f).is_file()]
+app_builtin_datas = [
+    (str(ROOT / f), 'app_builtin')
+    for f in APP_TOP_FILES
+    if (ROOT / f).is_file()
+]
 for core_py in sorted((ROOT / 'core').glob('*.py')):
-    app_builtin_datas.append((str(core_py.relative_to(ROOT)), 'app_builtin/core'))
+    app_builtin_datas.append((str(core_py), 'app_builtin/core'))
+src_root = ROOT / 'src'
+for pkg_py in sorted((src_root / 'rbx_manager').rglob('*.py')):
+    if '__pycache__' in pkg_py.parts:
+        continue
+    app_builtin_datas.append((str(pkg_py), f'app_builtin/{pkg_py.parent.relative_to(src_root).as_posix()}'))
 
 datas = (
-    [('assets', 'assets'), ('assets', 'app_builtin/assets')]
+    [(str(ROOT / 'assets'), 'assets'), (str(ROOT / 'assets'), 'app_builtin/assets')]
     + app_builtin_datas
     + collect_data_files('customtkinter')
 )
@@ -65,11 +69,12 @@ APP_EXCLUDES = [
     'core.storage',
     'core.updater',
     'core.window_manager',
+    'rbx_manager',
 ]
 
 a = Analysis(
-    ['bootstrap.py'],
-    pathex=[],
+    [str(ROOT / 'src' / 'rbx_manager' / 'app' / 'bootstrap.py')],
+    pathex=[str(ROOT), str(ROOT / 'src')],
     binaries=[],
     datas=datas,
     hiddenimports=[
@@ -140,5 +145,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['assets/icon.ico'],
+    icon=[str(ROOT / 'assets' / 'icon.ico')],
 )

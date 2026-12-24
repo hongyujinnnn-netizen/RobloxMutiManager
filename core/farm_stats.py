@@ -15,7 +15,7 @@ import threading
 import time
 from typing import Any
 
-from core.paths import get_farm_stats_path
+from rbx_manager.storage.paths import get_farm_stats_path
 
 STATS_SCHEMA_VERSION = 1
 MAX_FISHING_HISTORY = 500
@@ -247,6 +247,7 @@ class FarmStatsData:
     switch_hit: SwitchHitStats = field(default_factory=SwitchHitStats)
     fishing: FishingStats = field(default_factory=FishingStats)
     auto_mine: AutoMineStats = field(default_factory=AutoMineStats)
+    extra_features: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def runtime_for(self, task: Any) -> int:
         key = _normalize_task_key(task)
@@ -264,28 +265,105 @@ class FarmStatsData:
             return self.auto_mine.last_state or "Idle"
         return self.switch_hit.last_state or "Idle"
 
+    def feature_section(self, feature_id: str) -> dict[str, Any]:
+        key = str(getattr(feature_id, "value", feature_id) or "").strip().lower()
+        if key == "switch_hit":
+            return self.switch_hit.to_dict()
+        if key == "fishing":
+            return self.fishing.to_dict()
+        if key == "auto_mine":
+            return self.auto_mine.to_dict()
+        return dict(self.extra_features.get(key, {}))
+
     def clone(self) -> FarmStatsData:
         return FarmStatsData.from_dict(self.to_dict())
 
     def to_dict(self) -> dict[str, Any]:
+        sh_dict = self.switch_hit.to_dict()
+        fi_dict = self.fishing.to_dict()
+        am_dict = self.auto_mine.to_dict()
+        features: dict[str, Any] = {
+            str(k): dict(v) for k, v in self.extra_features.items() if isinstance(v, dict)
+        }
+        features["switch_hit"] = sh_dict
+        features["fishing"] = fi_dict
+        features["auto_mine"] = am_dict
         return {
             "version": STATS_SCHEMA_VERSION,
             "updated_at": self.updated_at or _now_iso(),
-            "switch_hit": self.switch_hit.to_dict(),
-            "fishing": self.fishing.to_dict(),
-            "auto_mine": self.auto_mine.to_dict(),
+            "switch_hit": sh_dict,
+            "fishing": fi_dict,
+            "auto_mine": am_dict,
+            "features": features,
         }
 
     @classmethod
     def from_dict(cls, raw: Any) -> FarmStatsData:
         if not isinstance(raw, dict):
             return cls()
+        raw_features = raw.get("features") if isinstance(raw.get("features"), dict) else {}
+
+        def _legacy_sh() -> dict[str, Any]:
+            out: dict[str, Any] = {}
+            for dst, srcs in (
+                ("swings", ("swings", "total_swings")),
+                ("loops", ("loops", "total_loops")),
+                ("last_hits_per_sec", ("last_hits_per_sec", "hits_per_sec")),
+                ("kills", ("kills",)),
+                ("ttk_sum_sec", ("ttk_sum_sec",)),
+                ("ttk_count", ("ttk_count",)),
+                ("avg_ttk_sec", ("avg_ttk_sec", "avg_ttk")),
+            ):
+                for s in srcs:
+                    if s in raw:
+                        out[dst] = raw[s]
+                        break
+            return out
+
+        def _legacy_fi() -> dict[str, Any]:
+            out: dict[str, Any] = {}
+            for dst, srcs in (
+                ("casts", ("casts", "fishing_loops")),
+                ("catches", ("catches", "fishing_catches")),
+                ("last_item", ("last_item", "fishing_last_item")),
+                ("last_stop_reason", ("last_stop_reason", "fishing_stop_reason")),
+                ("items_total", ("items_total", "fishing_items")),
+                ("history", ("history", "fishing_item_history")),
+            ):
+                for s in srcs:
+                    if s in raw:
+                        out[dst] = raw[s]
+                        break
+            return out
+
+        def _legacy_am() -> dict[str, Any]:
+            out: dict[str, Any] = {}
+            if "ores_mined" in raw:
+                out["ores_mined"] = raw["ores_mined"]
+            return out
+
+        def _pick_section(fid: str, legacy_fn) -> dict[str, Any]:
+            direct = raw.get(fid)
+            if isinstance(direct, dict):
+                return direct
+            nested = raw_features.get(fid)
+            if isinstance(nested, dict):
+                return nested
+            return legacy_fn()
+
+        extra_features: dict[str, dict[str, Any]] = {}
+        for k, v in raw_features.items():
+            key = str(k or "").strip().lower()
+            if key and key not in VALID_TASK_KEYS and isinstance(v, dict):
+                extra_features[key] = dict(v)
+
         return cls(
             version=STATS_SCHEMA_VERSION,
             updated_at=str(raw.get("updated_at") or ""),
-            switch_hit=SwitchHitStats.from_dict(raw.get("switch_hit")),
-            fishing=FishingStats.from_dict(raw.get("fishing")),
-            auto_mine=AutoMineStats.from_dict(raw.get("auto_mine")),
+            switch_hit=SwitchHitStats.from_dict(_pick_section("switch_hit", _legacy_sh)),
+            fishing=FishingStats.from_dict(_pick_section("fishing", _legacy_fi)),
+            auto_mine=AutoMineStats.from_dict(_pick_section("auto_mine", _legacy_am)),
+            extra_features=extra_features,
         )
 
 

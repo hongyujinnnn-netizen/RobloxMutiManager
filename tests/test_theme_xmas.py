@@ -15,7 +15,7 @@ if str(ROOT) not in sys.path:
 
 import theme
 import theme_xmas
-from storage import Storage
+from rbx_manager.storage.app_storage import Storage
 from scripts.build_patch import collect_patch_files
 
 

@@ -225,7 +225,7 @@ def test_engine_hydration_and_scoped_reset(tmp_path: Path) -> None:
 
 
 def test_controller_persists_and_reloads_across_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("core.storage.get_profiles_dir", lambda: tmp_path / "profiles")
+    monkeypatch.setattr("rbx_manager.storage.profiles.get_profiles_dir", lambda: tmp_path / "profiles")
     (tmp_path / "profiles").mkdir(parents=True, exist_ok=True)
     stats_file = tmp_path / "farm_stats.json"
     events: list[tuple] = []
@@ -302,7 +302,7 @@ def test_farm_view_reads_json_and_renders_recent_and_summary(tmp_path: Path, mon
     import customtkinter as ctk
     from farm_view import FarmView
 
-    monkeypatch.setattr("core.storage.get_profiles_dir", lambda: tmp_path / "profiles")
+    monkeypatch.setattr("rbx_manager.storage.profiles.get_profiles_dir", lambda: tmp_path / "profiles")
     (tmp_path / "profiles").mkdir(parents=True, exist_ok=True)
     stats_file = tmp_path / "farm_stats.json"
     seed = {

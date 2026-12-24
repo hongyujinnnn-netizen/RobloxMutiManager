@@ -19,7 +19,7 @@ from typing import Any, Callable
 
 from pynput import keyboard
 
-from core.keybinds import MODIFIER_KEYS, parse_binding, pynput_key_to_name
+from rbx_manager.platform.keybinds import MODIFIER_KEYS, parse_binding, pynput_key_to_name
 
 # Windows WH_KEYBOARD_LL flags identifying software-injected keystrokes (SendInput / keybd_event)
 LLKHF_INJECTED = 0x00000010

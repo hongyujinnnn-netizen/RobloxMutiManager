@@ -25,7 +25,8 @@ import zipfile
 
 import requests
 
-from version import (
+from rbx_manager.storage.paths import get_app_dir
+from rbx_manager.app.version import (
     APP_VERSION,
     MANIFEST_URL,
     RELEASES_API_URL,
@@ -765,7 +766,7 @@ def relaunch_current_app(
         )
         return
 
-    entry = Path(main_script) if main_script is not None else (Path(__file__).resolve().parent.parent / "main.py")
+    entry = Path(main_script) if main_script is not None else (get_app_dir() / "main.py")
     flags = getattr(subprocess, "DETACHED_PROCESS", 0)
     subprocess.Popen(
         [sys.executable, str(entry)],

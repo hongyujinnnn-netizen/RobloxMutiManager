@@ -7,11 +7,19 @@ import sys
 from pathlib import Path
 
 
+def _project_root() -> Path:
+    """Return repo root in src/ layout, or active app dir when packaged/patched."""
+    pkg_parent = Path(__file__).resolve().parents[2]
+    if pkg_parent.name == "src":
+        return pkg_parent.parent
+    return pkg_parent
+
+
 def get_app_dir() -> Path:
     """Return writable base directory (next to .exe when frozen, project root in dev)."""
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parent.parent
+    return _project_root()
 
 
 def get_resource_dir() -> Path:
@@ -27,7 +35,7 @@ def get_resource_dir() -> Path:
         if builtin.is_dir():
             return builtin
         return Path(meipass)
-    return Path(__file__).resolve().parent.parent
+    return _project_root()
 
 
 def get_assets_dir() -> Path:
@@ -40,7 +48,7 @@ def get_assets_dir() -> Path:
         mp_assets = Path(meipass) / "assets"
         if mp_assets.is_dir():
             return mp_assets
-    return Path(__file__).resolve().parent.parent / "assets"
+    return _project_root() / "assets"
 
 
 def get_asset_path(filename: str) -> Path:

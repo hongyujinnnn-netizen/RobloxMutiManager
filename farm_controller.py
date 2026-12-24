@@ -14,10 +14,10 @@ from typing import TYPE_CHECKING, Any, Callable
 if TYPE_CHECKING:
     from core.engine import EngineStatus, FarmEngine
     from core.farm_stats import FarmStatsData, FarmStatsStore
-    from core.hotkey_registry import HotkeyConfig
-    from core.hotkeys import ArmedBinding, GlobalHotkeyManager
-    from core.input_controller import RobloxInputController
-    from core.keybinds import KeyConflict
+    from rbx_manager.platform.hotkey_registry import HotkeyConfig
+    from rbx_manager.platform.hotkeys import ArmedBinding, GlobalHotkeyManager
+    from rbx_manager.platform.input_controller import RobloxInputController
+    from rbx_manager.platform.keybinds import KeyConflict
     from core.models import (
         AppSettings,
         AutoMineConfig,
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
         SwitchHitConfig,
         TaskMode,
     )
-    from core.window_manager import WindowInfo
+    from rbx_manager.platform.window_manager import WindowInfo
 
 
 class FarmController:
@@ -98,9 +98,9 @@ class FarmController:
         # Load lightweight hotkey + keybind modules independently so hotkeys
         # keep working even if optional vision dependencies fail to import.
         try:
-            from core.hotkey_registry import HOTKEY_ACTION_MAP, HOTKEY_ACTIONS, HotkeyConfig
-            from core.hotkeys import ArmedBinding, GlobalHotkeyManager
-            from core.keybinds import find_all_conflicts, find_conflicts
+            from rbx_manager.platform.hotkey_registry import HOTKEY_ACTION_MAP, HOTKEY_ACTIONS, HotkeyConfig
+            from rbx_manager.platform.hotkeys import ArmedBinding, GlobalHotkeyManager
+            from rbx_manager.platform.keybinds import find_all_conflicts, find_conflicts
 
             self._GlobalHotkeyManager = GlobalHotkeyManager
             self._ArmedBinding = ArmedBinding
@@ -117,9 +117,9 @@ class FarmController:
             pass
 
         try:
-            import core.capture as core_capture
-            import core.storage as core_storage
-            import core.window_manager as core_wm
+            import rbx_manager.platform.capture as core_capture
+            import rbx_manager.storage.profiles as core_storage
+            import rbx_manager.platform.window_manager as core_wm
             from core.engine import FarmEngine
             from core.farm_stats import FarmStatsStore
             from core.fishing import ClickFastDetector
@@ -395,7 +395,7 @@ class FarmController:
             return self._engine.controller
         if self._fallback_controller is None:
             try:
-                from core.input_controller import RobloxInputController
+                from rbx_manager.platform.input_controller import RobloxInputController
 
                 self._fallback_controller = RobloxInputController()
             except Exception:

@@ -1,7 +1,7 @@
 {
   "version": 4,
   "profile_name": "farm_default",
-  "active_task": "switch_hit",
+  "active_task": "fishing",
   "settings": {
     "scan_target": "roblox_window",
     "scan_interval_ms": 120,
@@ -27,7 +27,7 @@
       "0"
     ],
     "switch_method": "keyboard",
-    "hit_mode": "switch_only",
+    "hit_mode": "click_at_cursor",
     "clicks_per_slot": 1,
     "equip_delay_ms": 10,
     "switch_delay_ms": 5,
@@ -37,7 +37,7 @@
     "slot1_x": 362,
     "slot0_x": 1238,
     "hotbar_y": 848,
-    "move_mode": "auto_monster",
+    "move_mode": "off",
     "move_step_ms": 250,
     "move_pause_ms": 500,
     "smart_camera": true,

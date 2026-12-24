@@ -8,8 +8,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import launcher
-import roblox_api
+from rbx_manager.roblox import api as roblox_api, launcher
 
 
 class _FakeClock:
@@ -97,7 +96,7 @@ def test_parallel_gamejoin_probe_picks_fastest_and_preserves_lowest_order():
 
     # Lowest Players mode: even though srv_higher_ok responds faster, wave preserves lowest-player order!
     bad: set[str] = set()
-    with patch("roblox_api.is_server_joinable", side_effect=_fake_joinable):
+    with patch("rbx_manager.roblox.api.is_server_joinable", side_effect=_fake_joinable):
         t0 = time.perf_counter()
         picked = roblox_api.probe_servers_parallel(
             "123", candidates, "cookie_X", mode="Lowest Players", bad_ids=bad, max_workers=3
@@ -109,7 +108,7 @@ def test_parallel_gamejoin_probe_picks_fastest_and_preserves_lowest_order():
     assert elapsed < 0.25
 
     # Random Server mode: returns the fastest healthy candidate immediately
-    with patch("roblox_api.is_server_joinable", side_effect=_fake_joinable):
+    with patch("rbx_manager.roblox.api.is_server_joinable", side_effect=_fake_joinable):
         picked_rand = roblox_api.probe_servers_parallel(
             "123", candidates, "cookie_X", mode="Random Server", max_workers=3
         )
@@ -131,8 +130,8 @@ def test_server_pool_anti_bounce_visited_history_and_tiny_game_relaxation():
         page_fetches += 1
         return list(five_servers), None
 
-    with patch("roblox_api.get_public_servers_page", side_effect=_fake_page), \
-         patch("roblox_api.is_server_joinable", return_value=True):
+    with patch("rbx_manager.roblox.api.get_public_servers_page", side_effect=_fake_page), \
+         patch("rbx_manager.roblox.api.is_server_joinable", return_value=True):
         # 5 consecutive Lowest Players hops must visit all 5 distinct servers without ever bouncing back!
         picked_ids: list[str] = []
         current: str | None = None
@@ -176,8 +175,8 @@ def test_standby_prefetch_zero_api_calls_and_expiry():
         api_calls += 1
         return True
 
-    with patch("roblox_api.get_public_servers_page", side_effect=_fake_page), \
-         patch("roblox_api.is_server_joinable", side_effect=_fake_join):
+    with patch("rbx_manager.roblox.api.get_public_servers_page", side_effect=_fake_page), \
+         patch("rbx_manager.roblox.api.is_server_joinable", side_effect=_fake_join):
         prefetched = pool.prefetch_next_server("999", "Lowest Players", "ck", hard_exclude={"srv_A"})
         assert prefetched is not None and prefetched["id"] == "srv_B"
 
@@ -195,10 +194,10 @@ def test_standby_prefetch_zero_api_calls_and_expiry():
 
 def test_fast_close_client_and_direct_popen_launch_with_fallback(tmp_path):
     # 1. Direct Win32 terminate avoids spawning taskkill subprocess
-    with patch("launcher.is_pid_running", return_value=True), \
-         patch("launcher._list_descendant_pids", return_value=[9002]), \
-         patch("launcher._terminate_pid_win32", return_value=True) as mock_term, \
-         patch("launcher.subprocess.run") as mock_taskkill:
+    with patch("rbx_manager.roblox.launcher.is_pid_running", return_value=True), \
+         patch("rbx_manager.roblox.launcher._list_descendant_pids", return_value=[9002]), \
+         patch("rbx_manager.roblox.launcher._terminate_pid_win32", return_value=True) as mock_term, \
+         patch("rbx_manager.roblox.launcher.subprocess.run") as mock_taskkill:
         assert launcher.close_client(9001) is True
         assert mock_term.call_count == 2
         mock_taskkill.assert_not_called()
@@ -206,18 +205,18 @@ def test_fast_close_client_and_direct_popen_launch_with_fallback(tmp_path):
     # 2. Direct RobloxPlayerBeta.exe launch returns proc.pid without os.startfile
     fake_exe = tmp_path / "RobloxPlayerBeta.exe"
     fake_exe.write_bytes(b"")
-    with patch("launcher.get_roblox_player_exe", return_value=fake_exe), \
-         patch("launcher.subprocess.Popen", return_value=SimpleNamespace(pid=42424)) as mock_popen, \
-         patch("launcher.os.startfile") as mock_startfile:
+    with patch("rbx_manager.roblox.launcher.get_roblox_player_exe", return_value=fake_exe), \
+         patch("rbx_manager.roblox.launcher.subprocess.Popen", return_value=SimpleNamespace(pid=42424)) as mock_popen, \
+         patch("rbx_manager.roblox.launcher.os.startfile") as mock_startfile:
         pid = launcher.launch("tok123", "107778", job_id="job_abc")
         assert pid == 42424
         assert mock_popen.called
         mock_startfile.assert_not_called()
 
     # 3. Fallback to os.startfile when registry does not point directly to RobloxPlayerBeta.exe
-    with patch("launcher.get_roblox_player_exe", return_value=None), \
-         patch("launcher.is_roblox_installed", return_value=True), \
-         patch("launcher.os.startfile") as mock_startfile:
+    with patch("rbx_manager.roblox.launcher.get_roblox_player_exe", return_value=None), \
+         patch("rbx_manager.roblox.launcher.is_roblox_installed", return_value=True), \
+         patch("rbx_manager.roblox.launcher.os.startfile") as mock_startfile:
         pid = launcher.launch("tok123", "107778", job_id="job_abc")
         assert pid is None
         mock_startfile.assert_called_once()

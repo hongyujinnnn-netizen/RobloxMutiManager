@@ -4,8 +4,8 @@ from types import SimpleNamespace
 
 from pynput import keyboard
 
-from core.hotkey_registry import HotkeyBinding, HotkeyConfig
-from core.keybinds import (
+from rbx_manager.platform.hotkey_registry import HotkeyBinding, HotkeyConfig
+from rbx_manager.platform.keybinds import (
     display_binding,
     display_name,
     find_all_conflicts,

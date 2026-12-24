@@ -20,12 +20,12 @@ import webbrowser
 
 import customtkinter as ctk
 
-import launcher
-import roblox_api
+from rbx_manager.roblox import launcher
+from rbx_manager.roblox import api as roblox_api
 import theme
 import theme_xmas
-from core.hotkey_registry import HOTKEY_ACTION_MAP, HOTKEY_ACTIONS, HotkeyConfig
-from core.keybinds import (
+from rbx_manager.platform.hotkey_registry import HOTKEY_ACTION_MAP, HOTKEY_ACTIONS, HotkeyConfig
+from rbx_manager.platform.keybinds import (
     KeyConflict,
     MODIFIER_KEYS,
     display_binding,
@@ -35,12 +35,12 @@ from core.keybinds import (
     tk_keysym_to_name,
 )
 from core.respawn import RespawnService
-from core import updater as app_updater
-from core.window_manager import get_client_rect_screen, get_foreground_roblox_pid
+from rbx_manager.updater import updater as app_updater
+from rbx_manager.platform.window_manager import get_client_rect_screen, get_foreground_roblox_pid
 from farm_controller import FarmController
 from farm_view import FarmView
-from storage import Account, SavedGame, SavedServer, Storage
-from version import APP_VERSION, RELEASES_PAGE_URL, get_runtime_version
+from rbx_manager.storage.app_storage import Account, SavedGame, SavedServer, Storage
+from rbx_manager.app.version import APP_VERSION, RELEASES_PAGE_URL, get_runtime_version
 
 _PROFILE_ENABLED = os.environ.get("RMM_PROFILE", "").strip() == "1"
 _PROFILE_THRESHOLD_MS = 16.0

@@ -521,7 +521,7 @@ def find_all_conflicts(
 
     Returns a dict mapping each conflicting `action_id` to its non-empty list of KeyConflict.
     """
-    from core.hotkey_registry import HOTKEY_ACTION_MAP
+    from rbx_manager.platform.hotkey_registry import HOTKEY_ACTION_MAP
 
     binding_map: dict[str, Any] = (
         bindings.bindings if hasattr(bindings, "bindings") else dict(bindings)

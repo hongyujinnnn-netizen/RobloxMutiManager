@@ -10,10 +10,10 @@ import zipfile
 
 import pytest
 
-import bootstrap
-from core import updater
+from rbx_manager.app import bootstrap
+from rbx_manager.updater import updater
 from scripts.build_patch import build_patch_and_manifest
-from version import parse_version
+from rbx_manager.app.version import parse_version
 
 
 def _make_patch_zip(zip_path: Path, files: dict[str, bytes]) -> str:
@@ -95,7 +95,7 @@ def test_security_url_sha256_zip_slip_and_extension_guards(tmp_path):
             yield payload
 
     dest = tmp_path / "dl.zip"
-    with patch("core.updater.requests.get", return_value=_FakeStreamResp()):
+    with patch("rbx_manager.updater.updater.requests.get", return_value=_FakeStreamResp()):
         with pytest.raises(updater.UpdateSecurityError, match="SHA-256 mismatch"):
             updater.download_and_verify(
                 "https://github.com/hongyujinnnn-netizen/RobloxMutiManager/releases/download/v1.1.0/app.zip",
@@ -199,8 +199,8 @@ def test_build_patch_script_roundtrip_and_safe_extraction(tmp_path):
     rel_names = {p.relative_to(extract_dir).as_posix() for p in extracted}
     assert "main.py" in rel_names
     assert "ui.py" in rel_names
-    assert "version.py" in rel_names
-    assert "core/updater.py" in rel_names
+    assert "rbx_manager/app/version.py" in rel_names
+    assert "rbx_manager/updater/updater.py" in rel_names
     assert not any(n.startswith("tests/") for n in rel_names)
     assert not any(n.endswith(".exe") or n.endswith(".vault") for n in rel_names)
 
@@ -224,7 +224,7 @@ def test_check_for_updates_avoids_github_api_rate_limit():
             return _Resp(302, headers={"Location": "https://github.com/hongyujinnnn-netizen/RobloxMutiManager/releases"})
         raise AssertionError(f"Should not hit api.github.com: {url}")
 
-    with patch("core.updater.requests.get", side_effect=_fake_get_no_releases):
+    with patch("rbx_manager.updater.updater.requests.get", side_effect=_fake_get_no_releases):
         res = updater.check_for_updates("1.0.0", "1.0.0")
     assert res.status == "up_to_date"
     assert "No releases published" in res.message
@@ -240,7 +240,7 @@ def test_check_for_updates_avoids_github_api_rate_limit():
             )
         raise AssertionError(f"Unexpected URL: {url}")
 
-    with patch("core.updater.requests.get", side_effect=_fake_get_tag_only):
+    with patch("rbx_manager.updater.updater.requests.get", side_effect=_fake_get_tag_only):
         res2 = updater.check_for_updates("1.0.0", "1.0.0")
     assert res2.status == "exe_required"
     assert res2.manifest is not None and res2.manifest.app_version == "1.1.0"
@@ -285,7 +285,7 @@ def test_clean_relaunch_env_and_frozen_relaunch_helper(tmp_path, monkeypatch):
     monkeypatch.setattr(updater.sys, "executable", str(fake_exe))
 
     popen_calls = []
-    with patch("core.updater.subprocess.Popen", side_effect=lambda *a, **kw: popen_calls.append((a, kw))):
+    with patch("rbx_manager.updater.updater.subprocess.Popen", side_effect=lambda *a, **kw: popen_calls.append((a, kw))):
         updater.relaunch_current_app(current_pid=98765, updates_dir=tmp_path / "updates")
 
     assert len(popen_calls) == 1

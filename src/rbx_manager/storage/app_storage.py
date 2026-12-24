@@ -20,11 +20,12 @@ import win32cred
 import win32crypt
 import win32timezone  # noqa: F401  # needed by CredRead (LastWritten) in PyInstaller builds
 
-from core.hotkey_registry import HotkeyConfig
+from rbx_manager.platform.hotkey_registry import HotkeyConfig
+from rbx_manager.storage.paths import get_app_dir
 from core.models import RespawnHotkeyConfig
 
 # Legacy path (v1) next to the script/.exe, used only for one-time migration.
-_APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+_APP_DIR = get_app_dir()
 _LEGACY_DATA_FILE = _APP_DIR / "accounts.json"
 _LEGACY_ENTROPY = b"MutiRoblox::v1::7f3c9a2e-entropy"
 

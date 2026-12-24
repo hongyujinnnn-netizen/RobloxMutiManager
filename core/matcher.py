@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 from core.models import FarmRule, MatchMode, MatchResult, Rect
-from core.paths import resolve_template_path
+from rbx_manager.storage.paths import resolve_template_path
 
 
 class VisualMatcher:
