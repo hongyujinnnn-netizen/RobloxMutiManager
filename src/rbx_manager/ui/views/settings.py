@@ -38,8 +38,7 @@ from rbx_manager.roblox import api as roblox_api
 from rbx_manager.roblox import launcher
 from rbx_manager.storage.app_storage import Account, SavedGame, SavedServer, Storage
 from rbx_manager.updater import updater as app_updater
-import theme
-import theme_xmas
+from rbx_manager.ui.themes import base as theme, registry as theme_registry
 from ..dialogs import GameDialog
 from ..widgets import *
 
@@ -139,22 +138,20 @@ class SettingsView:
         ctk.CTkLabel(
             left1, text="Appearance", font=(self.app.font, 13, "bold"), text_color=theme.TEXT
         ).pack(anchor="w")
+        theme_specs = theme_registry.get_themes()
+        theme_labels = [t.label for t in theme_specs]
+        cur_spec = theme_registry.resolve_saved_theme(self.app.storage.theme, self.app.storage.skin)
         ctk.CTkLabel(
             left1,
-            text="Switch between Light, Dark, and Christmas themes.",
+            text=f"Switch between {', '.join(theme_labels)} themes.",
             font=(self.app.font, 12),
             text_color=theme.TEXT_DIM,
         ).pack(anchor="w")
 
-        cur_theme_choice = (
-            "🎄 Christmas"
-            if self.app.storage.skin == "christmas"
-            else ("Dark" if self.app.storage.theme == "dark" else "Light")
-        )
-        self.app.theme_seg_var = tk.StringVar(value=cur_theme_choice)
-        ctk.CTkSegmentedButton(
+        self.app.theme_seg_var = tk.StringVar(value=cur_spec.label)
+        self.app.theme_seg = ctk.CTkSegmentedButton(
             row1,
-            values=["Light", "Dark", "🎄 Christmas"],
+            values=theme_labels,
             variable=self.app.theme_seg_var,
             command=self.app._on_theme_selected,
             height=32,
@@ -165,28 +162,10 @@ class SettingsView:
             unselected_color=theme.CARD_2,
             unselected_hover_color=theme.HOVER,
             font=(self.app.font, 12, "bold"),
-        ).pack(side="right")
-
-        twinkle_row = ctk.CTkFrame(card, fg_color="transparent")
-        twinkle_row.pack(fill="x", padx=16, pady=(0, 14))
-        self.app.xmas_twinkle_var = tk.BooleanVar(value=bool(self.app.storage.xmas_twinkle))
-        self.app.xmas_twinkle_cb = ctk.CTkCheckBox(
-            twinkle_row,
-            text="Twinkling lights (Christmas only)",
-            variable=self.app.xmas_twinkle_var,
-            command=self.app._on_xmas_twinkle_toggled,
-            checkbox_width=18,
-            checkbox_height=18,
-            corner_radius=5,
-            border_width=2,
-            fg_color=theme.accent("primary"),
-            hover_color=theme.accent_hover("primary"),
-            border_color=theme.BORDER,
-            text_color=theme.TEXT if theme.is_xmas() else theme.TEXT_DIM,
-            font=(self.app.font, 12),
-            state="normal" if theme.is_xmas() else "disabled",
         )
-        self.app.xmas_twinkle_cb.pack(side="left")
+        self.app.theme_seg.pack(side="right")
+
+        theme.decorate(card, "settings_appearance_extra", app=self.app)
 
         # App Update Card (Hybrid in-app version updater)
         update_card = self.app._build_app_update_card(scroll)

@@ -159,9 +159,8 @@ class Storage:
         self.saved_games: list[SavedGame] = []
         self.active_place_id: str = ""
         self.theme: str = "light"
-        self.skin: str = "default"  # "default" | "christmas"
-        self.xmas_twinkle: bool = False
-        self.xmas_hint_shown_year: int = 0
+        self.skin: str = "default"
+        self.theme_options: dict[str, object] = {}
         self.auto_check_updates: bool = True
         self.hotkeys: HotkeyConfig = HotkeyConfig.defaults()
         # Event countdown timer (e.g. Steal An Egg 5-minute event cycle).
@@ -171,6 +170,12 @@ class Storage:
         self._vault_locked: bool = False
         self.read_only: bool = False
         self.load_warnings: list[str] = []
+
+    def get_theme_option(self, key: str, default: object = None) -> object:
+        return self.theme_options.get(str(key), default)
+
+    def set_theme_option(self, key: str, value: object) -> None:
+        self.theme_options[str(key)] = value
 
     @property
     def respawn_hotkey(self) -> RespawnHotkeyConfig:
@@ -315,12 +320,31 @@ class Storage:
         t = data.get("theme", "light")
         theme_val = t if t in ("dark", "light") else "light"
         raw_skin = str(data.get("skin", "default") or "default").strip().lower()
-        skin_val = raw_skin if raw_skin in ("default", "christmas") else "default"
-        xmas_twinkle = bool(data.get("xmas_twinkle", False))
-        try:
-            xmas_hint_shown_year = int(data.get("xmas_hint_shown_year", 0) or 0)
-        except (TypeError, ValueError):
-            xmas_hint_shown_year = 0
+        skin_val = raw_skin or "default"
+        known_storage_keys = {
+            "version",
+            "accounts",
+            "recent_places",
+            "saved_servers",
+            "saved_games",
+            "active_place_id",
+            "theme",
+            "skin",
+            "theme_options",
+            "auto_check_updates",
+            "hotkeys",
+            "respawn_hotkey",
+            "event_anchor",
+            "event_period",
+        }
+        theme_options: dict[str, object] = {}
+        for k, v in data.items():
+            if k not in known_storage_keys:
+                theme_options[str(k)] = v
+        raw_opts = data.get("theme_options")
+        if isinstance(raw_opts, dict):
+            for k, v in raw_opts.items():
+                theme_options[str(k)] = v
         auto_check_updates = bool(data.get("auto_check_updates", True))
         hotkeys_cfg = HotkeyConfig.from_dict(
             data.get("hotkeys"),
@@ -346,8 +370,7 @@ class Storage:
         self.active_place_id = active_place_id
         self.theme = theme_val
         self.skin = skin_val
-        self.xmas_twinkle = xmas_twinkle
-        self.xmas_hint_shown_year = xmas_hint_shown_year
+        self.theme_options = theme_options
         self.auto_check_updates = auto_check_updates
         self.hotkeys = hotkeys_cfg
         self.event_anchor = event_anchor
@@ -381,13 +404,14 @@ class Storage:
             "active_place_id": self.active_place_id,
             "theme": self.theme,
             "skin": self.skin,
-            "xmas_twinkle": self.xmas_twinkle,
-            "xmas_hint_shown_year": self.xmas_hint_shown_year,
             "auto_check_updates": self.auto_check_updates,
             "hotkeys": self.hotkeys.to_dict(),
             "event_anchor": self.event_anchor,
             "event_period": self.event_period,
         }
+        for opt_k, opt_v in self.theme_options.items():
+            if opt_k not in data:
+                data[opt_k] = opt_v
         # Prepare vault temp file first so a vault encryption error never leaves accounts.json out of sync.
         vault_tmp: Path | None = None
         if not self._vault_locked:

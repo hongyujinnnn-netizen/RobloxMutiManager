@@ -274,11 +274,11 @@ Same for Christmas: delete `ui/themes/seasonal/xmas/` + its registry line (and `
 - [x] `ui/app_shell.py` keeps window, sidebar, routing only
 
 ### Phase 8: Theme Registry
-- [ ] `theme.py` → `ui/themes/base.py`
-- [ ] `theme_xmas.py` → `ui/themes/seasonal/xmas/`
-- [ ] Add `ui/themes/registry.py`; remove every direct `import theme_xmas`
-- [ ] Saved theme `"christmas"` not registered → fall back to Dark
-- [ ] Move `tests/test_theme_xmas.py`
+- [x] `theme.py` → `ui/themes/base.py`
+- [x] `theme_xmas.py` → `ui/themes/seasonal/xmas/`
+- [x] Add `ui/themes/registry.py`; remove every direct `import theme_xmas`
+- [x] Saved theme `"christmas"` not registered → fall back to Dark
+- [x] Move `tests/test_theme_xmas.py`
 
 ### Phase 9: Tests & Docs
 - [ ] Final test layout: `tests/unit/`, `tests/features/<id>/`

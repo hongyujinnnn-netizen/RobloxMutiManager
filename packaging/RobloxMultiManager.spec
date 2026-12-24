@@ -10,8 +10,6 @@ ROOT = Path(SPECPATH).resolve().parent
 # Plain-file fallback snapshot of app code bundled inside _MEIPASS/app_builtin/
 APP_TOP_FILES = [
     'main.py',
-    'theme.py',
-    'theme_xmas.py',
 ]
 
 app_builtin_datas = [
@@ -36,8 +34,6 @@ datas = (
 # Exclude our own app modules from PYZ so hot-patched .py files on sys.path always win
 APP_EXCLUDES = [
     'main',
-    'theme',
-    'theme_xmas',
     'storage',
     'launcher',
     'roblox_api',

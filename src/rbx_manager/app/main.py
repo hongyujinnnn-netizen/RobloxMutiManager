@@ -12,7 +12,7 @@ import customtkinter as ctk
 from rbx_manager.roblox import launcher
 from rbx_manager.app.single_instance import SingletonMutex
 from rbx_manager.storage.app_storage import Storage
-import theme
+from rbx_manager.ui.themes import base as theme, registry as theme_registry
 from rbx_manager.ui.app_shell import App
 
 
@@ -165,11 +165,7 @@ def main() -> int:
             "Please edit each account to re-enter its .ROBLOSECURITY cookie.",
         )
 
-    if storage.skin == "christmas":
-        theme.apply_skin("christmas")
-        theme.apply_theme(root, "dark")
-    else:
-        theme.apply_skin("default")
+    theme_registry.apply_saved_theme(root, storage)
 
     app = App(root, storage)
     try:

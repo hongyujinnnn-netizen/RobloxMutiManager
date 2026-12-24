@@ -9,13 +9,15 @@ import sys
 from PIL import Image
 import pytest
 
-ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+ROOT = Path(__file__).resolve().parents[3]
+SRC = ROOT / "src"
+for _p in (str(ROOT), str(SRC)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-import theme
-import theme_xmas
 from rbx_manager.storage.app_storage import Storage
+from rbx_manager.ui.themes import base as theme, registry as theme_registry
+from rbx_manager.ui.themes.seasonal import xmas as theme_xmas
 from scripts.build_patch import collect_patch_files
 
 
@@ -36,28 +38,28 @@ def test_apply_skin_overrides_and_restores_tokens():
     orig_chip_run = theme.CHIP_RUN_BG
     orig_chip_idl = theme.CHIP_IDL_BG
 
-    assert not theme.is_xmas()
+    assert not theme.is_seasonal()
     assert theme.accent("primary") == theme.BLUE
     assert theme.accent("segment_selected") == theme.BLUE
 
     assert theme.apply_skin("christmas") == "christmas"
-    assert theme.is_xmas()
+    assert theme.is_seasonal()
     # Light side preserved, dark side overridden to charcoal-pine / deep forest palette
     assert theme.BG == (orig_bg[0], "#0F1916")
     assert theme.CARD == (orig_card[0], "#14221D")
     assert theme.BORDER == (orig_border[0], "#2B4239")
     assert theme.CHIP_RUN_BG == (orig_chip_run[0], "#123A25")
     assert theme.CHIP_IDL_BG == (orig_chip_idl[0], "#1C3340")
-    assert theme.accent("primary") == theme.XMAS_RED
-    assert theme.accent("launch") == theme.XMAS_GREEN
-    assert theme.accent("hop") == theme.XMAS_BURGUNDY
-    assert theme.accent("rejoin") == theme.XMAS_ICE
-    assert theme.accent("segment_selected") == theme.XMAS_GOLD
-    assert theme.accent_hover("primary") == theme.XMAS_RED_HOVER
+    assert theme.accent("primary") == theme_xmas.XMAS_RED
+    assert theme.accent("launch") == theme_xmas.XMAS_GREEN
+    assert theme.accent("hop") == theme_xmas.XMAS_BURGUNDY
+    assert theme.accent("rejoin") == theme_xmas.XMAS_ICE
+    assert theme.accent("segment_selected") == theme_xmas.XMAS_GOLD
+    assert theme.accent_hover("primary") == theme_xmas.XMAS_RED_HOVER
 
     # Restoring default skin restores exact original tuples
     assert theme.apply_skin("default") == "default"
-    assert not theme.is_xmas()
+    assert not theme.is_seasonal()
     assert theme.BG == orig_bg
     assert theme.CARD == orig_card
     assert theme.BORDER == orig_border
@@ -171,26 +173,60 @@ def test_storage_skin_roundtrip_and_legacy_fallback(tmp_path: Path):
     st.load()
     assert st.theme == "dark"
     assert st.skin == "default"
-    assert st.xmas_twinkle is False
-    assert st.xmas_hint_shown_year == 0
+    assert st.get_theme_option("xmas_twinkle", False) is False
+    assert st.get_theme_option("xmas_hint_shown_year", 0) == 0
 
-    # Round-trip Christmas settings
+    # Round-trip Christmas settings via generic theme_options
     st.skin = "christmas"
-    st.xmas_twinkle = True
-    st.xmas_hint_shown_year = 2026
+    st.set_theme_option("xmas_twinkle", True)
+    st.set_theme_option("xmas_hint_shown_year", 2026)
     st.save()
 
     st2 = Storage(path=acc_file)
     st2.load()
     assert st2.theme == "dark"
     assert st2.skin == "christmas"
-    assert st2.xmas_twinkle is True
-    assert st2.xmas_hint_shown_year == 2026
+    assert st2.get_theme_option("xmas_twinkle", False) is True
+    assert st2.get_theme_option("xmas_hint_shown_year", 0) == 2026
+
+
+def test_storage_preserves_unknown_theme_keys_at_top_level(tmp_path: Path):
+    acc_file = tmp_path / "accounts.json"
+    acc_file.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "accounts": [],
+                "theme": "dark",
+                "skin": "christmas",
+                "xmas_twinkle": True,
+                "xmas_hint_shown_year": 2025,
+            }
+        ),
+        encoding="utf-8",
+    )
+    st = Storage(path=acc_file)
+    st.load()
+    assert st.get_theme_option("xmas_twinkle", False) is True
+    assert st.get_theme_option("xmas_hint_shown_year", 0) == 2025
+    st.save()
+    raw = json.loads(acc_file.read_text(encoding="utf-8"))
+    assert raw["xmas_twinkle"] is True
+    assert raw["xmas_hint_shown_year"] == 2025
+
+
+def test_unknown_or_removed_christmas_theme_falls_back_to_dark(monkeypatch):
+    reduced = {k: v for k, v in theme_registry.THEMES.items() if k != "christmas"}
+    monkeypatch.setattr(theme_registry, "THEMES", reduced)
+    assert theme_registry.get_theme("christmas").id == "dark"
+    assert theme_registry.resolve_saved_theme("light", "christmas").id == "dark"
+    assert theme_registry.resolve_saved_theme("dark", "christmas").id == "dark"
+    assert theme_registry.resolve_saved_theme("light", "default").id == "light"
 
 
 def test_patch_packager_includes_theme_xmas():
     rels = [rel for _, rel in collect_patch_files(ROOT)]
-    assert "theme_xmas.py" in rels
+    assert "rbx_manager/ui/themes/seasonal/xmas/decorations.py" in rels
 
 
 def test_snow_card_bg_overlay_and_transparent_candy_bar():

@@ -38,8 +38,7 @@ from rbx_manager.roblox import api as roblox_api
 from rbx_manager.roblox import launcher
 from rbx_manager.storage.app_storage import Account, SavedGame, SavedServer, Storage
 from rbx_manager.updater import updater as app_updater
-import theme
-import theme_xmas
+from rbx_manager.ui.themes import base as theme
 from .widgets import *
 
 
@@ -81,8 +80,7 @@ class LaunchController:
 
     def _on_server_mode_changed(self, _choice: str) -> None:
         """Warm standby server pool when the user switches Server Mode while clients are running."""
-        if theme.is_xmas():
-            self.app._sync_xmas_server_seg()
+        theme.decorate(self.app, "server_seg_sync")
         running_id = next((a.id for a in self.app.storage.accounts if self.app.status.get(a.id) == RUNNING), None)
         place_id = launcher.parse_place_id(self.app.place_var.get())
         if running_id and place_id:

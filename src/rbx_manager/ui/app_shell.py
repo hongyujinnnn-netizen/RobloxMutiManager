@@ -42,8 +42,7 @@ from rbx_manager.roblox import api as roblox_api
 from rbx_manager.roblox import launcher
 from rbx_manager.storage.app_storage import Account, SavedGame, SavedServer, Storage
 from rbx_manager.updater import updater as app_updater
-import theme
-import theme_xmas
+from rbx_manager.ui.themes import base as theme, registry as theme_registry
 from rbx_manager.ui.views.farm import FarmView
 from .dialogs import AccountDialog, GameDialog, SaveServerDialog
 from .launch_controller import LaunchController
@@ -147,7 +146,7 @@ class App:
         root.title("Roblox Multi-Account Manager")
         root.geometry("1140x740")
         root.minsize(940, 640)
-        self.font = theme.apply_theme(root, "dark" if theme.is_xmas() else self.storage.theme)
+        self.font = theme.apply_theme(root, "dark" if theme.is_seasonal() else self.storage.theme)
         root.configure(fg_color=theme.BG)
         theme.apply_window_icon(root)
         _bind_text_context_menus(root)
@@ -177,16 +176,8 @@ class App:
         self._update_checking: bool = False
         self._update_installing: bool = False
         self._update_result: app_updater.UpdateCheckResult | None = None
-        self._xmas_garland_lbl: ctk.CTkLabel | None = None
-        self._xmas_garland_w: int = 0
-        self._xmas_garland_after: str | None = None
-        self._xmas_twinkle_phase: int = 0
-        self._xmas_twinkle_after: str | None = None
-        self._xmas_nav_pills: dict[str, ctk.CTkLabel] = {}
-        self._xmas_seg_bow: ctk.CTkLabel | None = None
-        self._xmas_event_card: theme_xmas.SnowfallEventCard | None = None
-        self._xmas_event_bar: ctk.CTkLabel | None = None
-        self._xmas_event_pct: int = -1
+        self._seasonal_nav_pills: dict[str, ctk.CTkLabel] = {}
+        self._seasonal_event_card = None
 
         self._build()
         self._refresh_dynamic_hotkey_labels()
@@ -205,7 +196,7 @@ class App:
         self.root.after(250, self._check_hotkeys_on_startup)
         self.root.after(400, self._check_rollback_notice_on_startup)
         self.root.after(3000, self._maybe_auto_check_updates)
-        self.root.after(4500, self._maybe_show_xmas_hint)
+        self.root.after(4500, lambda: theme.decorate(self, "startup_seasonal_hint"))
         threading.Thread(target=self._monitor_clients, daemon=True).start()
 
     def set_close_handler(self, fn) -> None:
@@ -240,49 +231,11 @@ class App:
 
         # Brand header
         brand = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        brand.pack(fill="x", padx=(14, 8), pady=(16, 12 if theme.is_xmas() else 20))
+        brand.pack(fill="x", padx=(14, 8), pady=(16, 12 if theme.is_seasonal() else 20))
         self._brand_img = theme.make_brand_logo(size=32)
         ctk.CTkLabel(brand, text="", image=self._brand_img).pack(side="left", padx=(0, 8), anchor="n")
-        if theme.is_xmas():
-            btext = ctk.CTkFrame(brand, fg_color="transparent")
-            btext.pack(side="left", fill="x", expand=True, anchor="n")
-            ctk.CTkLabel(
-                btext, text="Multi Manager", height=18, font=(self.font, 13, "bold"), text_color=theme.TEXT
-            ).pack(anchor="w")
-            ctk.CTkLabel(
-                btext, text="Roblox", height=16, font=(self.font, 12), text_color=theme.TEXT_DIM
-            ).pack(anchor="w")
-
-            ver_wrap = ctk.CTkFrame(brand, width=62, height=40, fg_color="transparent")
-            ver_wrap.pack(side="right", anchor="n")
-            ver_wrap.pack_propagate(False)
-            sprig_ver = ctk.CTkLabel(
-                ver_wrap,
-                text="",
-                width=62,
-                height=40,
-                image=theme_xmas.make_version_sprig(62, 40, bg_color=theme.resolve(theme.SIDE)),
-                fg_color="transparent",
-            )
-            sprig_ver.place(x=0, y=0)
-            self._brand_version_btn = ctk.CTkButton(
-                ver_wrap,
-                text=f"v{APP_VERSION}",
-                width=44,
-                height=19,
-                corner_radius=999,
-                fg_color="#1B2C26",
-                hover_color=theme.HOVER,
-                border_width=1,
-                border_color="#355046",
-                text_color="#DCE7E2",
-                font=(self.font, 10, "bold"),
-                cursor="hand2",
-                command=self._open_app_update_settings,
-            )
-            self._brand_version_btn.place(x=17, y=1)
-            self._brand_version_btn.lift()
-            theme_xmas.bind_passthrough(sprig_ver, self._brand_version_btn)
+        if theme.is_seasonal():
+            theme.decorate(brand, "brand_version_sprig", app=self, version_text=f"v{APP_VERSION}")
         else:
             btext = ctk.CTkFrame(brand, fg_color="transparent")
             btext.pack(side="left", fill="x", expand=True)
@@ -333,29 +286,22 @@ class App:
         for key, label, has_badge in nav_items:
             row = ctk.CTkFrame(self.sidebar, fg_color="transparent")
             row.pack(fill="x", padx=12, pady=2)
-            if theme.is_xmas():
-                pill = ctk.CTkLabel(row, text="", width=188, height=38, fg_color="transparent")
-                self._xmas_nav_pills[key] = pill
-                row.bind(
-                    "<Configure>",
-                    lambda _e, k=key: self._sync_xmas_nav_pill(k) if self._active_nav == k else None,
-                    add="+",
-                )
+            theme.decorate(row, "nav_pill_create", app=self, key=key)
             btn = ctk.CTkButton(
                 row,
                 text=f"  {label}",
                 image=theme.make_icon(self._nav_icon_names[key], theme.TEXT_DIM, size=16),
                 compound="left",
                 anchor="w",
-                height=30 if theme.is_xmas() else 36,
-                corner_radius=6 if theme.is_xmas() else 8,
+                height=30 if theme.is_seasonal() else 36,
+                corner_radius=6 if theme.is_seasonal() else 8,
                 fg_color="transparent",
                 hover_color=theme.CARD_2,
                 text_color=theme.TEXT_DIM,
                 font=(self.font, 13, "bold"),
                 command=lambda k=key: self._switch_nav(k),
             )
-            if theme.is_xmas():
+            if theme.is_seasonal():
                 btn.pack(fill="x", padx=4, pady=4)
             else:
                 btn.pack(fill="x")
@@ -396,7 +342,7 @@ class App:
         )
         summary.pack(side="bottom", fill="x", padx=12, pady=16)
 
-        if theme.is_xmas():
+        if theme.is_seasonal():
             mutex_pill = ctk.CTkFrame(
                 summary,
                 fg_color="#183529",
@@ -450,26 +396,7 @@ class App:
         self.summary_progress.set(0)
         self.summary_progress.pack(fill="x", padx=12, pady=(0, 12))
 
-        if theme.is_xmas():
-            card_bg = theme.resolve(theme.CARD)
-            side_bg = theme.resolve(theme.SIDE)
-            bdr_col = theme.resolve(theme.BORDER)
-            corner_art = ctk.CTkLabel(
-                summary,
-                text="",
-                width=94,
-                height=56,
-                image=theme_xmas.make_snow_holly_corner(
-                    94,
-                    56,
-                    bg_color=card_bg,
-                    outer_bg=side_bg,
-                    border_color=bdr_col,
-                    radius=12,
-                ),
-                fg_color="transparent",
-            )
-            corner_art.place(relx=1.0, rely=0.0, anchor="ne", x=0, y=0)
+        theme.decorate(summary, "sidebar_holly_corner")
 
         # Event countdown card (e.g. Steal An Egg 5-minute event cycle)
         self._build_event_timer_card()
@@ -478,22 +405,10 @@ class App:
         self.content = ctk.CTkFrame(shell, fg_color=theme.BG, corner_radius=0)
         self.content.grid(row=0, column=1, sticky="nsew")
         self.content.grid_columnconfigure(0, weight=1)
-        if theme.is_xmas():
-            self.content.grid_rowconfigure(2, weight=1)
-            self._xmas_garland_lbl = ctk.CTkLabel(
-                self.content,
-                text="",
-                height=38,
-                fg_color=theme.BG,
-                image=theme_xmas.make_garland(920, 38, twinkle_phase=0, bg_color=theme.resolve(theme.BG)),
-            )
-            self._xmas_garland_lbl.grid(row=0, column=0, sticky="ew")
-            self._xmas_garland_w = 920
-            self.content.bind("<Configure>", self._on_content_resize_xmas)
-            if self.storage.xmas_twinkle:
-                self._start_xmas_twinkle()
-            self._build_command_bar(row_idx=1)
-            views_row = 2
+        cmd_row = theme.decorate(self.content, "content_garland", app=self)
+        if cmd_row is not None:
+            self._build_command_bar(row_idx=cmd_row)
+            views_row = cmd_row + 1
         else:
             self.content.grid_rowconfigure(1, weight=1)
             self._build_command_bar(row_idx=0)
@@ -520,166 +435,8 @@ class App:
 
         self._switch_nav("accounts")
 
-    def _add_frost_corners(
-        self,
-        card: ctk.CTkFrame,
-        *,
-        corners: tuple[str, ...] = ("tl", "tr", "bl", "br"),
-        size: int = 24,
-        outer_bg: str | None = None,
-        radius: int = 12,
-        below: tk.Widget | None = None,
-    ) -> None:
-        """Place seamless rounded frosted-ice corners on a card when Christmas skin is active.
-
-        Corners are stacked above `card._canvas` but below content widgets (`below` or all
-        existing non-canvas children) so they never clip thumbnails, buttons, or scrollbars.
-        """
-        if not theme.is_xmas():
-            return
-        card_bg = theme.resolve(theme.CARD)
-        out_bg = outer_bg or theme.resolve(theme.BG)
-        bdr_col = theme.resolve(theme.BORDER)
-        pos_map = {
-            "tl": (0.0, 0.0, "nw"),
-            "tr": (1.0, 0.0, "ne"),
-            "bl": (0.0, 1.0, "sw"),
-            "br": (1.0, 1.0, "se"),
-        }
-        canvas_child = getattr(card, "_canvas", None)
-        existing_content = [
-            w for w in card.winfo_children() if w is not canvas_child
-        ]
-        target_below = below if below is not None else (existing_content[0] if existing_content else None)
-        for c in corners:
-            if c not in pos_map:
-                continue
-            rx, ry, anc = pos_map[c]
-            lbl = ctk.CTkLabel(
-                card,
-                text="",
-                width=size,
-                height=size,
-                fg_color="transparent",
-                image=theme_xmas.make_frost_corner(
-                    size,
-                    corner=c,
-                    bg_color=card_bg,
-                    outer_bg=out_bg,
-                    border_color=bdr_col,
-                    radius=radius,
-                ),
-            )
-            lbl.place(relx=rx, rely=ry, anchor=anc, x=0, y=0)
-            if target_below is not None:
-                try:
-                    lbl.lower(target_below)
-                except Exception:
-                    pass
-        for child in existing_content:
-            try:
-                child.lift()
-            except Exception:
-                pass
-
-    def _on_content_resize_xmas(self, event=None) -> None:
-        if not theme.is_xmas() or self._xmas_garland_lbl is None:
-            return
-        try:
-            scale = ctk.ScalingTracker.get_widget_scaling(self.content) or 1.0
-            raw_w = int(round((getattr(event, "width", 0) or self.content.winfo_width()) / scale))
-        except Exception:
-            return
-        if raw_w < 100:
-            return
-        # Round to 50px steps so the cache stays compact while resizing
-        snapped = max(200, ((raw_w + 25) // 50) * 50)
-        if snapped == self._xmas_garland_w:
-            return
-        if self._xmas_garland_after is not None:
-            try:
-                self.root.after_cancel(self._xmas_garland_after)
-            except Exception:
-                pass
-        self._xmas_garland_after = self.root.after(150, lambda w=snapped: self._render_xmas_garland(w))
-
-    def _render_xmas_garland(self, width: int | None = None) -> None:
-        self._xmas_garland_after = None
-        if not theme.is_xmas() or self._xmas_garland_lbl is None or not self.root.winfo_exists():
-            return
-        w = max(200, int(width or self._xmas_garland_w or 920))
-        self._xmas_garland_w = w
-        img = theme_xmas.make_garland(
-            w,
-            38,
-            twinkle_phase=self._xmas_twinkle_phase,
-            bg_color=theme.resolve(theme.BG),
-        )
-        theme.set_cfg(self._xmas_garland_lbl, image=img)
-
-    def _start_xmas_twinkle(self) -> None:
-        self._stop_xmas_twinkle()
-        if not theme.is_xmas() or not self.storage.xmas_twinkle:
-            return
-
-        def _tick() -> None:
-            self._xmas_twinkle_after = None
-            if not self.root.winfo_exists() or not theme.is_xmas() or not self.storage.xmas_twinkle:
-                return
-            self._xmas_twinkle_phase = 1 - self._xmas_twinkle_phase
-            self._render_xmas_garland(self._xmas_garland_w)
-            self._xmas_twinkle_after = self.root.after(650, _tick)
-
-        self._xmas_twinkle_after = self.root.after(650, _tick)
-
-    def _stop_xmas_twinkle(self) -> None:
-        if self._xmas_twinkle_after is not None:
-            try:
-                self.root.after_cancel(self._xmas_twinkle_after)
-            except Exception:
-                pass
-            self._xmas_twinkle_after = None
-
-    def _sync_xmas_server_seg(self) -> None:
-        """Style active server mode text dark on gold and center the festive red bow on it."""
-        if not theme.is_xmas() or not hasattr(self, "server_seg"):
-            return
-        cur = self.server_seg_var.get()
-        vals = ("Auto", "Random", "Lowest", "Same")
-        active_btn = None
-        try:
-            bdict = getattr(self.server_seg, "_buttons_dict", {})
-            for name, b in bdict.items():
-                b.configure(text_color=theme.XMAS_GOLD_TEXT if name == cur else theme.TEXT)
-            active_btn = bdict.get(cur)
-        except Exception:
-            pass
-        if self._xmas_seg_bow is not None:
-            placed = False
-            if active_btn is not None:
-                try:
-                    self.server_seg.update_idletasks()
-                    bw = active_btn.winfo_width()
-                    if bw > 8:
-                        scale = ctk.ScalingTracker.get_widget_scaling(self.server_seg) or 1.0
-                        # CTkLabel.place() applies widget scaling to x and y, so pass logical coords
-                        cx_logical = int(
-                            round((self.server_seg.winfo_x() + active_btn.winfo_x() + bw / 2.0) / scale)
-                        )
-                        btn_top_logical = int(
-                            round((self.server_seg.winfo_y() + active_btn.winfo_y()) / scale)
-                        )
-                        bow_y = max(0, btn_top_logical - 9)
-                        self._xmas_seg_bow.place(relx=0.0, rely=0.0, x=cx_logical, y=bow_y, anchor="n")
-                        self._xmas_seg_bow.lift()
-                        placed = True
-                except Exception:
-                    placed = False
-            if not placed:
-                idx = vals.index(cur) if cur in vals else 0
-                relx = (idx + 0.5) / len(vals)
-                self._xmas_seg_bow.place(relx=relx, rely=0.0, x=0, y=0, anchor="n")
-                self._xmas_seg_bow.lift()
+    def _add_frost_corners(self, card: ctk.CTkFrame, *, corners: tuple[str, ...] = ("tl", "tr", "bl", "br"), size: int = 24, outer_bg: str | None = None, radius: int = 12, below: tk.Widget | None = None) -> None:
+        theme.decorate(card, "frost_corners", corners=corners, size=size, outer_bg=outer_bg, radius=radius, below=below)
 
     def _build_command_bar(self, *args: Any, **kwargs: Any) -> Any:
         return self.accounts_view._build_command_bar(*args, **kwargs)
@@ -810,82 +567,30 @@ class App:
     def _hotkey_hop(self, *args: Any, **kwargs: Any) -> Any:
         return self.launch_ctl._hotkey_hop(*args, **kwargs)
 
-    def _sync_xmas_nav_pill(self, key: str) -> None:
-        if not theme.is_xmas():
-            return
-        pill = self._xmas_nav_pills.get(key)
-        btn = self._nav_buttons.get(key)
-        if pill is None:
-            return
-        try:
-            scale = ctk.ScalingTracker.get_widget_scaling(pill) or 1.0
-            row_w = int(round(pill.master.winfo_width() / scale))
-            row_h = int(round(pill.master.winfo_height() / scale))
-        except Exception:
-            row_w, row_h = 0, 0
-        pw = max(160, row_w) if row_w > 40 else 188
-        ph = max(34, row_h) if row_h > 20 else 38
-        if getattr(pill, "_last_pill_size", None) == (pw, ph) and pill.winfo_manager():
-            return
-        setattr(pill, "_last_pill_size", (pw, ph))
-        pill_img = theme_xmas.make_dashed_pill(
-            pw,
-            ph,
-            fill=theme.XMAS_RED,
-            dash_color=theme.SNOW,
-            bg_color=theme.resolve(theme.SIDE),
-            radius=9,
-        )
-        theme.set_cfg(pill, width=pw, height=ph, image=pill_img)
-        pill.place(x=0, y=0, relwidth=1.0, relheight=1.0)
-        if btn is not None:
-            pill.lower(btn)
-            btn.lift()
-
     def _style_nav_item(self, key: str, is_active: bool) -> None:
         btn = self._nav_buttons.get(key)
-        is_xmas = theme.is_xmas()
-        if is_xmas:
-            pill = self._xmas_nav_pills.get(key)
+        seasonal = theme.is_seasonal()
+        if seasonal:
+            pill = self._seasonal_nav_pills.get(key)
             if pill is not None:
                 if is_active:
-                    self._sync_xmas_nav_pill(key)
+                    theme.decorate(self, "nav_pill_sync", key=key)
                 else:
                     pill.place_forget()
         if btn is not None:
             ico_name = self._nav_icon_names.get(key, "dot")
-            if is_xmas and is_active:
-                theme.set_cfg(
-                    btn,
-                    fg_color=theme.XMAS_RED,
-                    hover_color=theme.XMAS_RED_HOVER,
-                    text_color="#FFFFFF",
-                    image=theme.make_icon(ico_name, "#FFFFFF", size=16),
-                )
+            if seasonal and is_active:
+                theme.set_cfg(btn, fg_color=theme.accent("nav_active"), hover_color=theme.accent_hover("nav_active"), text_color="#FFFFFF", image=theme.make_icon(ico_name, "#FFFFFF", size=16))
             else:
-                theme.set_cfg(
-                    btn,
-                    fg_color=(theme.CARD_2 if is_active else "transparent"),
-                    hover_color=theme.CARD_2,
-                    text_color=theme.TEXT if is_active else theme.TEXT_DIM,
-                    image=theme.make_icon(ico_name, theme.BLUE_FG if is_active else theme.TEXT_DIM, size=16),
-                )
+                theme.set_cfg(btn, fg_color=(theme.CARD_2 if is_active else "transparent"), hover_color=theme.CARD_2, text_color=theme.TEXT if is_active else theme.TEXT_DIM, image=theme.make_icon(ico_name, theme.BLUE_FG if is_active else theme.TEXT_DIM, size=16))
         badge = self._nav_badges.get(key)
         if badge is not None:
-            if is_xmas and is_active:
-                theme.set_cfg(badge, fg_color=theme.XMAS_RED, text_color="#FFFFFF")
+            if seasonal and is_active:
+                theme.set_cfg(badge, fg_color=theme.accent("nav_active"), text_color="#FFFFFF")
             else:
-                theme.set_cfg(
-                    badge,
-                    fg_color=theme.CARD_2 if is_active else theme.SIDE,
-                    text_color=theme.TEXT if is_active else theme.TEXT_DIM,
-                )
+                theme.set_cfg(badge, fg_color=theme.CARD_2 if is_active else theme.SIDE, text_color=theme.TEXT if is_active else theme.TEXT_DIM)
         if key == "farm" and hasattr(self, "_nav_farm_dot"):
-            dot_bg = (
-                theme.XMAS_RED
-                if (is_xmas and is_active)
-                else (theme.CARD_2 if is_active else theme.SIDE)
-            )
+            dot_bg = theme.accent("nav_active") if (seasonal and is_active) else (theme.CARD_2 if is_active else theme.SIDE)
             theme.set_cfg(self._nav_farm_dot, fg_color=dot_bg)
 
     def _switch_nav(self, key: str):
@@ -940,8 +645,8 @@ class App:
             return
         if running:
             dot_bg = (
-                theme.XMAS_RED
-                if (theme.is_xmas() and self._active_nav == "farm")
+                theme.accent("nav_active")
+                if (theme.is_seasonal() and self._active_nav == "farm")
                 else (theme.CARD_2 if self._active_nav == "farm" else theme.SIDE)
             )
             theme.set_cfg(
@@ -972,75 +677,38 @@ class App:
 
         self.root.after(150, _relaunch)
 
-    def _on_xmas_twinkle_toggled(self) -> None:
-        enabled = bool(self.xmas_twinkle_var.get())
-        self.storage.xmas_twinkle = enabled
-        try:
-            self.storage.save()
-        except Exception as e:
-            self._append_log(f"Could not save twinkle preference: {e}")
-        if enabled:
-            self._start_xmas_twinkle()
-        else:
-            self._stop_xmas_twinkle()
-            self._xmas_twinkle_phase = 0
-            self._render_xmas_garland(self._xmas_garland_w)
-
-    def _maybe_show_xmas_hint(self) -> None:
-        if not self.root.winfo_exists():
-            return
-        if self.storage.skin != "default":
-            return
-        today = datetime.date.today()
-        in_season = (today.month == 12) or (today.month == 1 and today.day <= 6)
-        if not in_season or self.storage.xmas_hint_shown_year == today.year:
-            return
-        self.storage.xmas_hint_shown_year = today.year
-        try:
-            self.storage.save()
-        except Exception:
-            pass
-        self.show_toast("🎄 Christmas theme available in Settings → Appearance", kind="info")
-
     def _on_theme_selected(self, choice: str):
-        want_xmas = choice == "🎄 Christmas"
-        if want_xmas:
-            if self.storage.skin == "christmas":
-                return
-            self.storage.skin = "christmas"
+        spec = theme_registry.get_theme_by_label(choice)
+        if spec is None:
+            return
+        cur_spec = theme_registry.resolve_saved_theme(self.storage.theme, self.storage.skin)
+        if spec.id == cur_spec.id:
+            return
+        if spec.is_seasonal:
+            self.storage.skin = spec.id
+            self.storage.theme = spec.appearance_mode
             try:
                 self.storage.save()
             except Exception as e:
                 self._append_log(f"Could not save theme preference: {e}")
-            if messagebox.askyesno(
-                "Restart required",
-                "Restart now to apply the Christmas theme?",
-                parent=self.root,
-            ):
+            if messagebox.askyesno("Restart required", f"Restart now to apply the {spec.label} theme?", parent=self.root):
                 self._restart_app()
             else:
-                self.show_toast("Christmas theme saved — restart to apply.", kind="info")
+                self.show_toast(f"{spec.label} theme saved — restart to apply.", kind="info")
             return
-
-        new_mode = "dark" if choice == "Dark" else "light"
-        if self.storage.skin == "christmas":
+        if cur_spec.is_seasonal:
             self.storage.skin = "default"
-            self.storage.theme = new_mode
+            self.storage.theme = spec.appearance_mode
             try:
                 self.storage.save()
             except Exception as e:
                 self._append_log(f"Could not save theme preference: {e}")
-            if messagebox.askyesno(
-                "Restart required",
-                f"Restart now to switch back to {choice} theme?",
-                parent=self.root,
-            ):
+            if messagebox.askyesno("Restart required", f"Restart now to switch back to {spec.label} theme?", parent=self.root):
                 self._restart_app()
             else:
-                self.show_toast(f"{choice} theme saved — restart to apply.", kind="info")
+                self.show_toast(f"{spec.label} theme saved — restart to apply.", kind="info")
             return
-
-        if new_mode != self.storage.theme:
+        if spec.appearance_mode != self.storage.theme:
             self.toggle_theme()
 
     def toggle_theme(self):
@@ -1320,27 +988,11 @@ class App:
         return self.accounts_view._tick_sessions(*args, **kwargs)
 
     def _build_event_timer_card(self):
-        if theme.is_xmas():
-            self._xmas_event_card = theme_xmas.SnowfallEventCard(
-                self.sidebar,
-                font_family=self.font,
-                period_text=f"every {_format_countdown(self.storage.event_period)}",
-                card_bg=theme.resolve(theme.CARD),
-                track_bg=theme.resolve(theme.CARD_2),
-                outer_bg=theme.resolve(theme.SIDE),
-                border_color=theme.resolve(theme.BORDER),
-                text_color=theme.resolve(theme.TEXT),
-                text_dim=theme.resolve(theme.TEXT_DIM),
-                urgent_color=theme.XMAS_GOLD,
-                ice_fg=theme.XMAS_ICE_FG,
-                clock_pil_factory=lambda sz: theme._render_vector_icon("clock", theme.XMAS_ICE_FG, sz),
-                card_height=104,
-            )
-            self._xmas_event_card.pack(side="bottom", fill="x", padx=12, pady=(0, 0))
+        decorated_card = theme.decorate(self.sidebar, "event_card", app=self, period_text=f"every {_format_countdown(self.storage.event_period)}")
+        if decorated_card is not None:
             self.event_period_lbl = None
             self.event_time_lbl = None
             self.event_progress = None
-            self._xmas_event_bar = None
             self._event_last_remaining: int | None = None
             self._tick_event_timer()
             return
@@ -1410,13 +1062,8 @@ class App:
         urgent = remaining <= 30
         frac = max(0.0, min(1.0, 1.0 - (remaining / period)))
         try:
-            if self._xmas_event_card is not None:
-                self._xmas_event_card.update_timer(
-                    f"in {_format_countdown(remaining)}",
-                    fraction=frac,
-                    urgent=urgent,
-                    period_text=f"every {_format_countdown(period)}",
-                )
+            if theme.decorate(self, "event_card_update", time_text=f"in {_format_countdown(remaining)}", fraction=frac, urgent=urgent, period_text=f"every {_format_countdown(period)}"):
+                pass
             else:
                 theme.set_cfg(
                     self.event_time_lbl,
@@ -1435,11 +1082,10 @@ class App:
         # Countdown wrapped around -> a new cycle started.
         if last is not None and remaining > last and last <= 5:
             self._append_log("Event timer: new event cycle started.")
-            if self._xmas_event_card is not None:
-                try:
-                    self._xmas_event_card.trigger_flurry()
-                except Exception:
-                    pass
+            try:
+                theme.decorate(self, "event_card_flurry")
+            except Exception:
+                pass
             try:
                 self.show_toast("Event is happening now!", kind="info")
             except Exception:

@@ -7,7 +7,7 @@ from typing import Any
 
 import customtkinter as ctk
 
-import theme
+from rbx_manager.ui.themes import base as theme
 
 _FOCUSED_TARGET_LABEL = "Focused Roblox window"
 

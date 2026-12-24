@@ -2787,3 +2787,83 @@ class SnowfallEventCard(ctk.CTkFrame):
                         canvas.itemconfigure(item, state="normal", image=photo)
 
         self._schedule_next_frame()
+
+# ------------------------------------------------------------------
+# Seasonal vector icons registered into themes.base
+# ------------------------------------------------------------------
+
+def _draw_snowflake_vec(draw: ImageDraw.ImageDraw, s: int, w: int, color: str) -> None:
+    from rbx_manager.ui.themes.base import _draw_round_polyline
+    sw = max(2, int(w * 0.72))
+    cx, cy = s * 0.50, s * 0.50
+    r_arm = s * 0.38
+    r_branch = s * 0.12
+    for deg in (0, 60, 120, 180, 240, 300):
+        rad = math.radians(deg)
+        ex = cx + r_arm * math.cos(rad)
+        ey = cy + r_arm * math.sin(rad)
+        _draw_round_polyline(draw, [(cx, cy), (ex, ey)], color, sw)
+        bx = cx + r_arm * 0.62 * math.cos(rad)
+        by = cy + r_arm * 0.62 * math.sin(rad)
+        for delta in (-40, 40):
+            brad = math.radians(deg + delta)
+            _draw_round_polyline(
+                draw,
+                [(bx, by), (bx + r_branch * math.cos(brad), by + r_branch * math.sin(brad))],
+                color,
+                max(2, int(sw * 0.85)),
+            )
+
+
+def _draw_sparkle_vec(draw: ImageDraw.ImageDraw, s: int, w: int, color: str) -> None:
+    del w
+    cx, cy = s * 0.48, s * 0.50
+    ro, ri = s * 0.36, s * 0.11
+    pts = [
+        (cx, cy - ro), (cx + ri, cy - ri), (cx + ro, cy), (cx + ri, cy + ri),
+        (cx, cy + ro), (cx - ri, cy + ri), (cx - ro, cy), (cx - ri, cy - ri),
+    ]
+    draw.polygon(pts, fill=color)
+    sx, sy = s * 0.80, s * 0.22
+    sr, sri = s * 0.12, s * 0.04
+    spts = [
+        (sx, sy - sr), (sx + sri, sy - sri), (sx + sr, sy), (sx + sri, sy + sri),
+        (sx, sy + sr), (sx - sri, sy + sri), (sx - sr, sy), (sx - sri, sy - sri),
+    ]
+    draw.polygon(spts, fill=color)
+
+
+def _draw_sleigh_vec(draw: ImageDraw.ImageDraw, s: int, w: int, color: str) -> None:
+    from rbx_manager.ui.themes.base import _draw_round_polyline
+    sw = max(2, int(w * 0.85))
+    def p(nx: float, ny: float) -> tuple[float, float]:
+        return (nx * s, ny * s)
+    runner = [p(0.14, 0.78), p(0.76, 0.78), p(0.86, 0.72), p(0.90, 0.62)]
+    _draw_round_polyline(draw, runner, color, sw)
+    _draw_round_polyline(draw, [p(0.30, 0.62), p(0.28, 0.78)], color, sw)
+    _draw_round_polyline(draw, [p(0.66, 0.62), p(0.68, 0.78)], color, sw)
+    body = [p(0.18, 0.34), p(0.32, 0.34), p(0.42, 0.50), p(0.76, 0.48), p(0.72, 0.64), p(0.24, 0.64)]
+    draw.polygon(body, fill=color)
+    draw.ellipse((s * 0.22, s * 0.20, s * 0.44, s * 0.42), fill=color)
+
+
+def _draw_gift_vec(draw: ImageDraw.ImageDraw, s: int, w: int, color: str) -> None:
+    from rbx_manager.ui.themes.base import _arc_points, _draw_round_polyline
+    sw = max(2, int(w * 0.82))
+    def p(nx: float, ny: float) -> tuple[float, float]:
+        return (nx * s, ny * s)
+    _draw_round_polyline(draw, [p(0.18, 0.40), p(0.82, 0.40), p(0.82, 0.84), p(0.18, 0.84), p(0.18, 0.40)], color, sw)
+    _draw_round_polyline(draw, [p(0.14, 0.30), p(0.86, 0.30), p(0.86, 0.42), p(0.14, 0.42), p(0.14, 0.30)], color, sw)
+    _draw_round_polyline(draw, [p(0.50, 0.30), p(0.50, 0.84)], color, sw)
+    left_loop = _arc_points(s * 0.39, s * 0.22, s * 0.09, 0, 360, steps=24)
+    right_loop = _arc_points(s * 0.61, s * 0.22, s * 0.09, 0, 360, steps=24)
+    _draw_round_polyline(draw, left_loop, color, max(2, int(sw * 0.82)))
+    _draw_round_polyline(draw, right_loop, color, max(2, int(sw * 0.82)))
+
+
+def register_vector_icons() -> None:
+    from rbx_manager.ui.themes import base as _base
+    _base.register_vector_icon("snowflake", _draw_snowflake_vec)
+    _base.register_vector_icon("sparkle", _draw_sparkle_vec)
+    _base.register_vector_icon("sleigh", _draw_sleigh_vec)
+    _base.register_vector_icon("gift", _draw_gift_vec)

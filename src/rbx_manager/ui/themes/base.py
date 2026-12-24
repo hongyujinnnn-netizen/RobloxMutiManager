@@ -1,4 +1,8 @@
-"""Modern CustomTkinter design tokens, Windows dark title bar, and Pillow image helpers."""
+"""Base design tokens, theme contract, Windows dark title bar, and Pillow helpers."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
 import hashlib
 import io
 import math
@@ -7,6 +11,7 @@ from pathlib import Path
 import sys
 import tkinter as tk
 from tkinter import font as tkfont
+from typing import Any, Callable
 
 import customtkinter as ctk
 from PIL import Image, ImageDraw, ImageFont
@@ -18,15 +23,19 @@ def _resolve_assets_dir() -> Path:
         cand = Path(active_env) / "assets"
         if cand.is_dir():
             return cand
-    local_cand = Path(__file__).resolve().parent / "assets"
-    if local_cand.is_dir():
-        return local_cand
-    return Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "assets"
+    here = Path(__file__).resolve()
+    # Dev layout: src/rbx_manager/ui/themes/base.py -> parents[4] is repo root
+    for idx in (4, 3):
+        if len(here.parents) > idx:
+            cand = here.parents[idx] / "assets"
+            if cand.is_dir():
+                return cand
+    return Path(getattr(sys, "_MEIPASS", here.parent)) / "assets"
 
 
 ASSETS_DIR = _resolve_assets_dir()
 
-# (light_hex, dark_hex) semantic tokens matching the redesign mockup
+# (light_hex, dark_hex) semantic tokens
 BG = ("#F5F6F8", "#0F1115")
 SIDE = ("#FFFFFF", "#14171C")
 CARD = ("#FFFFFF", "#1A1D23")
@@ -82,27 +91,6 @@ AVATAR_PALETTE = (
     "#10B981",
 )
 
-# Christmas ("Holiday") skin palette
-XMAS_RED = "#B8323A"
-XMAS_RED_HOVER = "#9E2930"
-XMAS_BURGUNDY = "#8E2A35"
-XMAS_BURGUNDY_HOVER = "#78222C"
-XMAS_GOLD = "#C9963B"
-XMAS_GOLD_HOVER = "#B58430"
-XMAS_GOLD_TEXT = "#141A17"
-XMAS_SEG_BG = "#1B2B25"
-XMAS_GREEN = "#2E7D52"
-XMAS_GREEN_HOVER = "#266B46"
-XMAS_ICE = "#2F5266"
-XMAS_ICE_HOVER = "#274557"
-XMAS_ICE_FG = "#BFE3F2"
-SNOW = "#F7FBFF"
-SNOW_SHADE = "#D9E6EE"
-XMAS_CHIP_RUN_BORDER = "#22C55E"
-XMAS_CHIP_IDL_BORDER = "#3B6475"
-XMAS_CHIP_LCH_BORDER = "#C9963B"
-XMAS_CHIP_ERR_BORDER = "#B8323A"
-
 CURRENT_MODE = "dark"
 CURRENT_SKIN = "default"
 
@@ -130,101 +118,146 @@ _DEFAULT_DARK_TOKENS: dict[str, tuple[str, str]] = {
     "CHIP_IDL_FG": CHIP_IDL_FG,
 }
 
-_XMAS_DARK_OVERRIDES: dict[str, str] = {
-    "BG": "#0F1916",
-    "SIDE": "#0F1916",
-    "CARD": "#14221D",
-    "CARD_2": "#1A2B25",
-    "HOVER": "#20362E",
-    "BORDER": "#2B4239",
-    "TEXT": "#F1F5F2",
-    "TEXT_DIM": "#9FB5AA",
-    "TIME_TEXT": "#7C978B",
-    "CHIP_BLUE_BG": "#163042",
-    "CHIP_CYAN_BG": "#15303F",
-    "CHIP_PURPLE_BG": "#261E3C",
-    "CHIP_TEAL_BG": "#123228",
-    "CHIP_RUN_BG": "#123A25",
-    "CHIP_RUN_FG": "#4ADE80",
-    "CHIP_LCH_BG": "#3A2A10",
-    "CHIP_LCH_FG": "#F2B33D",
-    "CHIP_ERR_BG": "#3A1515",
-    "CHIP_ERR_FG": "#F87171",
-    "CHIP_IDL_BG": "#1C3340",
-    "CHIP_IDL_FG": "#BFE3F2",
-}
+
+@dataclass
+class ThemeSpec:
+    """Theme plugin contract supporting optional seasonal decorations."""
+
+    id: str
+    label: str
+    appearance_mode: str = "dark"
+    is_seasonal: bool = False
+    dark_overrides: dict[str, str] = field(default_factory=dict)
+    accents: dict[str, str] = field(default_factory=dict)
+    accent_hovers: dict[str, str] = field(default_factory=dict)
+    tokens: dict[str, Any] = field(default_factory=dict)
+
+    def decorate_window_icon(self, win: tk.Misc, assets_dir: Path) -> bool:
+        del win, assets_dir
+        return False
+
+    def decorate_avatar(self, base_img: Image.Image, *, seed: str = "") -> Image.Image:
+        del seed
+        return base_img
+
+    def button_icon(self, role: str, size: int = 18) -> Any:
+        del role, size
+        return None
+
+    def decorate(self, widget: Any, role: str, **kwargs: Any) -> Any:
+        del widget, role, kwargs
+        return None
 
 
-def is_xmas() -> bool:
-    """Return True when the Christmas skin is active."""
-    return CURRENT_SKIN == "christmas"
+LIGHT_THEME = ThemeSpec(id="light", label="Light", appearance_mode="light", is_seasonal=False)
+DARK_THEME = ThemeSpec(id="dark", label="Dark", appearance_mode="dark", is_seasonal=False)
+
+_ACTIVE_THEME: ThemeSpec = DARK_THEME
+_THEME_RESOLVER: Callable[[str], ThemeSpec | None] | None = None
+_EXTRA_VECTOR_ICONS: dict[str, Callable[[ImageDraw.ImageDraw, int, int, str], None]] = {}
+
+
+def register_theme_resolver(fn: Callable[[str], ThemeSpec | None]) -> None:
+    """Wire the theme registry lookup callback without creating circular imports."""
+    global _THEME_RESOLVER
+    _THEME_RESOLVER = fn
+
+
+def register_vector_icon(
+    name: str,
+    drawer_fn: Callable[[ImageDraw.ImageDraw, int, int, str], None],
+) -> None:
+    """Register an additional vector icon drawer provided by a theme plugin."""
+    _EXTRA_VECTOR_ICONS[str(name)] = drawer_fn
+
+
+def active_theme() -> ThemeSpec:
+    """Return the currently active ThemeSpec."""
+    return _ACTIVE_THEME
+
+
+def is_seasonal() -> bool:
+    """Return True when a seasonal theme skin is active."""
+    return bool(_ACTIVE_THEME.is_seasonal)
+
+
+def token(name: str, default: Any = None) -> Any:
+    """Read an optional extra palette token from the active theme."""
+    return _ACTIVE_THEME.tokens.get(name, default)
+
+
+def decorate(widget: Any, role: str, **kwargs: Any) -> Any:
+    """Invoke an optional theme decoration hook (no-op for plain Light/Dark themes)."""
+    return _ACTIVE_THEME.decorate(widget, role, **kwargs)
+
+
+def button_icon(role: str, size: int = 18) -> Any:
+    """Return an optional theme-provided CTkImage button icon for a semantic role."""
+    return _ACTIVE_THEME.button_icon(role, size=size)
 
 
 def apply_skin(skin: str = "default") -> str:
-    """Switch active skin ('default' | 'christmas') by updating dark-side token tuples."""
-    global CURRENT_SKIN
-    target = "christmas" if str(skin or "").strip().lower() == "christmas" else "default"
-    CURRENT_SKIN = target
-    g = globals()
-    for name, orig in _DEFAULT_DARK_TOKENS.items():
-        if target == "christmas" and name in _XMAS_DARK_OVERRIDES:
-            g[name] = (orig[0], _XMAS_DARK_OVERRIDES[name])
-        else:
+    """Switch active skin by applying theme overrides (falls back to default for unknown skins)."""
+    global CURRENT_SKIN, _ACTIVE_THEME
+    key = str(skin or "").strip().lower()
+    spec: ThemeSpec | None = None
+    if key and key not in ("default", "light", "dark") and _THEME_RESOLVER is not None:
+        cand = _THEME_RESOLVER(key)
+        if cand is not None and cand.is_seasonal:
+            spec = cand
+    if spec is None:
+        CURRENT_SKIN = "default"
+        _ACTIVE_THEME = DARK_THEME if CURRENT_MODE == "dark" else LIGHT_THEME
+        g = globals()
+        for name, orig in _DEFAULT_DARK_TOKENS.items():
             g[name] = orig
+    else:
+        CURRENT_SKIN = spec.id
+        _ACTIVE_THEME = spec
+        g = globals()
+        for name, orig in _DEFAULT_DARK_TOKENS.items():
+            if name in spec.dark_overrides:
+                g[name] = (orig[0], spec.dark_overrides[name])
+            else:
+                g[name] = orig
     _ICON_CACHE.clear()
     return CURRENT_SKIN
 
 
+_DEFAULT_ACCENTS: dict[str, str] = {
+    "primary": BLUE,
+    "danger": RED,
+    "launch": GREEN,
+    "rejoin": CYAN,
+    "hop": PURPLE,
+    "segment_selected": BLUE,
+    "segment_selected_text": "#FFFFFF",
+    "nav_active": BLUE,
+}
+
+_DEFAULT_ACCENT_HOVERS: dict[str, str] = {
+    "primary": BLUE_HOVER,
+    "danger": RED_HOVER,
+    "launch": GREEN_HOVER,
+    "rejoin": CYAN_HOVER,
+    "hop": PURPLE_HOVER,
+    "segment_selected": BLUE_HOVER,
+    "nav_active": BLUE_HOVER,
+}
+
+
 def accent(role: str) -> str:
-    """Return semantic accent fill hex for the current skin."""
-    if is_xmas():
-        mapping = {
-            "primary": XMAS_RED,
-            "danger": XMAS_RED,
-            "launch": XMAS_GREEN,
-            "rejoin": XMAS_ICE,
-            "hop": XMAS_BURGUNDY,
-            "segment_selected": XMAS_GOLD,
-            "segment_selected_text": XMAS_GOLD_TEXT,
-            "nav_active": XMAS_RED,
-        }
-    else:
-        mapping = {
-            "primary": BLUE,
-            "danger": RED,
-            "launch": GREEN,
-            "rejoin": CYAN,
-            "hop": PURPLE,
-            "segment_selected": BLUE,
-            "segment_selected_text": "#FFFFFF",
-            "nav_active": BLUE,
-        }
-    return mapping.get(role, XMAS_RED if is_xmas() else BLUE)
+    """Return semantic accent fill hex for the current theme."""
+    if _ACTIVE_THEME.accents:
+        return _ACTIVE_THEME.accents.get(role, _ACTIVE_THEME.accents.get("primary", BLUE))
+    return _DEFAULT_ACCENTS.get(role, BLUE)
 
 
 def accent_hover(role: str) -> str:
-    """Return semantic accent hover hex for the current skin."""
-    if is_xmas():
-        mapping = {
-            "primary": XMAS_RED_HOVER,
-            "danger": XMAS_RED_HOVER,
-            "launch": XMAS_GREEN_HOVER,
-            "rejoin": XMAS_ICE_HOVER,
-            "hop": XMAS_BURGUNDY_HOVER,
-            "segment_selected": XMAS_GOLD_HOVER,
-            "nav_active": XMAS_RED_HOVER,
-        }
-    else:
-        mapping = {
-            "primary": BLUE_HOVER,
-            "danger": RED_HOVER,
-            "launch": GREEN_HOVER,
-            "rejoin": CYAN_HOVER,
-            "hop": PURPLE_HOVER,
-            "segment_selected": BLUE_HOVER,
-            "nav_active": BLUE_HOVER,
-        }
-    return mapping.get(role, XMAS_RED_HOVER if is_xmas() else BLUE_HOVER)
+    """Return semantic accent hover hex for the current theme."""
+    if _ACTIVE_THEME.accent_hovers:
+        return _ACTIVE_THEME.accent_hovers.get(role, _ACTIVE_THEME.accent_hovers.get("primary", BLUE_HOVER))
+    return _DEFAULT_ACCENT_HOVERS.get(role, BLUE_HOVER)
 
 
 def resolve(token: tuple[str, str] | str, mode: str | None = None) -> str:
@@ -250,7 +283,7 @@ def pick_font_family(root: tk.Misc) -> str:
 def apply_theme(root: tk.Misc, mode: str = "dark") -> str:
     """Apply CustomTkinter appearance mode and Windows DWM dark title bar."""
     global CURRENT_MODE
-    CURRENT_MODE = "dark" if (is_xmas() or mode == "dark") else "light"
+    CURRENT_MODE = "dark" if (is_seasonal() or mode == "dark") else "light"
     ctk.set_appearance_mode(CURRENT_MODE)
     dark_title_bar(root, dark=(CURRENT_MODE == "dark"))
     return pick_font_family(root)
@@ -271,29 +304,21 @@ def dark_title_bar(win: tk.Misc, dark: bool = True) -> None:
         pass
 
 
-def apply_window_icon(win: tk.Misc) -> None:
-    if is_xmas():
-        for name in ("header_logo.png", "logo.png"):
-            p = ASSETS_DIR / name
-            if p.exists():
-                try:
-                    import theme_xmas
-                    from PIL import ImageTk
 
-                    src = Image.open(p).convert("RGBA").resize((32, 32), Image.Resampling.LANCZOS)
-                    dec = theme_xmas.decorate_avatar(src, style="hat").resize((32, 32), Image.Resampling.LANCZOS)
-                    photo = ImageTk.PhotoImage(dec)
-                    win.iconphoto(True, photo)
-                    setattr(win, "_xmas_icon_photo", photo)
-                    return
-                except Exception:
-                    break
+def apply_window_icon(win: tk.Misc) -> None:
+    try:
+        if _ACTIVE_THEME.decorate_window_icon(win, ASSETS_DIR):
+            return
+    except Exception:
+        pass
     ico = ASSETS_DIR / "icon.ico"
     if ico.exists():
         try:
             win.iconbitmap(default=str(ico))
         except Exception:
             pass
+
+
 
 
 def avatar_color(seed: str) -> str:
@@ -360,17 +385,18 @@ def make_avatar_image(
         draw.text(((s - tw) / 2 - bbox[0], (s - th) / 2 - bbox[1]), ch, fill="#FFFFFF", font=font)
         base_img = canvas.resize((size, size), Image.Resampling.LANCZOS)
 
-    if decorate and is_xmas():
-        try:
-            import theme_xmas
 
-            style = theme_xmas.avatar_style_for_seed(seed or initial)
-            dec = theme_xmas.decorate_avatar(base_img, style=style)
-            return ctk.CTkImage(light_image=dec, dark_image=dec, size=dec.size)
+    if decorate and is_seasonal():
+        try:
+            dec = _ACTIVE_THEME.decorate_avatar(base_img, seed=seed or initial)
+            if dec is not base_img:
+                return ctk.CTkImage(light_image=dec, dark_image=dec, size=dec.size)
         except Exception:
             pass
 
     return ctk.CTkImage(light_image=base_img, dark_image=base_img, size=(size, size))
+
+
 
 
 def make_game_icon(png_bytes: bytes | None, size: int = 48) -> ctk.CTkImage:
@@ -466,6 +492,12 @@ def _render_vector_icon(name: str, color: str, size: int) -> Image.Image:
 
     def poly(norm_pts: list[tuple[float, float]], stroke: int = w) -> None:
         _draw_round_polyline(draw, [p(x, y) for x, y in norm_pts], color, stroke)
+
+
+    extra_drawer = _EXTRA_VECTOR_ICONS.get(name)
+    if extra_drawer is not None:
+        extra_drawer(draw, s, w, color)
+        return canvas.resize((size, size), Image.Resampling.LANCZOS)
 
     if name == "blank":
         pass
@@ -652,84 +684,6 @@ def _render_vector_icon(name: str, color: str, size: int) -> Image.Image:
             poly([(0.50, 0.46), (0.50, 0.68)], stroke=sw)
             r = sw * 0.62
             draw.ellipse((s * 0.50 - r, s * 0.32 - r, s * 0.50 + r, s * 0.32 + r), fill=color)
-
-    elif name == "snowflake":
-        sw = max(2, int(w * 0.72))
-        cx, cy = s * 0.50, s * 0.50
-        r_arm = s * 0.38
-        r_branch = s * 0.12
-        for deg in (0, 60, 120, 180, 240, 300):
-            rad = math.radians(deg)
-            ex = cx + r_arm * math.cos(rad)
-            ey = cy + r_arm * math.sin(rad)
-            _draw_round_polyline(draw, [(cx, cy), (ex, ey)], color, sw)
-            # Small V-branches at 62% along each arm
-            bx = cx + r_arm * 0.62 * math.cos(rad)
-            by = cy + r_arm * 0.62 * math.sin(rad)
-            for delta in (-40, 40):
-                brad = math.radians(deg + delta)
-                _draw_round_polyline(
-                    draw,
-                    [(bx, by), (bx + r_branch * math.cos(brad), by + r_branch * math.sin(brad))],
-                    color,
-                    max(2, int(sw * 0.85)),
-                )
-
-    elif name == "sparkle":
-        # 4-point Christmas star sparkle + tiny secondary star
-        cx, cy = s * 0.48, s * 0.50
-        ro, ri = s * 0.36, s * 0.11
-        pts = [
-            (cx, cy - ro),
-            (cx + ri, cy - ri),
-            (cx + ro, cy),
-            (cx + ri, cy + ri),
-            (cx, cy + ro),
-            (cx - ri, cy + ri),
-            (cx - ro, cy),
-            (cx - ri, cy - ri),
-        ]
-        draw.polygon(pts, fill=color)
-        sx, sy = s * 0.80, s * 0.22
-        sr, sri = s * 0.12, s * 0.04
-        spts = [
-            (sx, sy - sr),
-            (sx + sri, sy - sri),
-            (sx + sr, sy),
-            (sx + sri, sy + sri),
-            (sx, sy + sr),
-            (sx - sri, sy + sri),
-            (sx - sr, sy),
-            (sx - sri, sy - sri),
-        ]
-        draw.polygon(spts, fill=color)
-
-    elif name == "sleigh":
-        # Festive sleigh silhouette (runner + curved body + seat)
-        sw = max(2, int(w * 0.85))
-        # Curved runner at bottom
-        runner = [p(0.14, 0.78), p(0.76, 0.78), p(0.86, 0.72), p(0.90, 0.62)]
-        _draw_round_polyline(draw, runner, color, sw)
-        # Struts
-        poly([(0.30, 0.62), (0.28, 0.78)], stroke=sw)
-        poly([(0.66, 0.62), (0.68, 0.78)], stroke=sw)
-        # Sleigh body
-        body = [p(0.18, 0.34), p(0.32, 0.34), p(0.42, 0.50), p(0.76, 0.48), p(0.72, 0.64), p(0.24, 0.64)]
-        draw.polygon(body, fill=color)
-        # Little gift sack accent on top-left of sleigh
-        draw.ellipse((s * 0.22, s * 0.20, s * 0.44, s * 0.42), fill=color)
-
-    elif name == "gift":
-        sw = max(2, int(w * 0.82))
-        # Gift box outline + lid + vertical/horizontal ribbon + bow loops
-        poly([(0.18, 0.40), (0.82, 0.40), (0.82, 0.84), (0.18, 0.84), (0.18, 0.40)], stroke=sw)
-        poly([(0.14, 0.30), (0.86, 0.30), (0.86, 0.42), (0.14, 0.42), (0.14, 0.30)], stroke=sw)
-        poly([(0.50, 0.30), (0.50, 0.84)], stroke=sw)
-        # Bow loops on top
-        left_loop = _arc_points(s * 0.39, s * 0.22, s * 0.09, 0, 360, steps=24)
-        right_loop = _arc_points(s * 0.61, s * 0.22, s * 0.09, 0, 360, steps=24)
-        _draw_round_polyline(draw, left_loop, color, max(2, int(sw * 0.82)))
-        _draw_round_polyline(draw, right_loop, color, max(2, int(sw * 0.82)))
 
     return canvas.resize((size, size), Image.Resampling.LANCZOS)
 

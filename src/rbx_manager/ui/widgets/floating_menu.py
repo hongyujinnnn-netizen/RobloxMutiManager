@@ -6,7 +6,7 @@ import tkinter as tk
 
 import customtkinter as ctk
 
-import theme
+from rbx_manager.ui.themes import base as theme
 from .tooltip import _Tooltip
 
 

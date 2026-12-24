@@ -7,7 +7,7 @@ from typing import Any
 
 import customtkinter as ctk
 
-import theme
+from rbx_manager.ui.themes import base as theme
 from rbx_manager.farm.base import PanelContext
 from .config import FISHING_PRESETS
 from .stats import CatchRecord

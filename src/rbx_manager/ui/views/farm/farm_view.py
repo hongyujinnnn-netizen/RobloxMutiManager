@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import customtkinter as ctk
 
-import theme
+from rbx_manager.ui.themes import base as theme
 from rbx_manager.features import registry as feature_registry
 from .status_panel import FarmStatusPanel
 from .target_card import FarmTargetCard

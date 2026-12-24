@@ -38,8 +38,7 @@ from rbx_manager.roblox import api as roblox_api
 from rbx_manager.roblox import launcher
 from rbx_manager.storage.app_storage import Account, SavedGame, SavedServer, Storage
 from rbx_manager.updater import updater as app_updater
-import theme
-import theme_xmas
+from rbx_manager.ui.themes import base as theme
 from ..widgets import *
 
 

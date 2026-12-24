@@ -153,8 +153,6 @@ def _clear_app_modules() -> None:
     app_roots = {
         "main",
         "ui",
-        "theme",
-        "theme_xmas",
         "storage",
         "launcher",
         "roblox_api",

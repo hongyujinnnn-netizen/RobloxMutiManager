@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import tkinter as tk
 
-import theme
+from rbx_manager.ui.themes import base as theme
 
 
 class _Tooltip:

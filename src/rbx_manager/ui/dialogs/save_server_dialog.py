@@ -7,7 +7,7 @@ from tkinter import messagebox
 import customtkinter as ctk
 
 from rbx_manager.storage.app_storage import SavedGame, SavedServer
-import theme
+from rbx_manager.ui.themes import base as theme
 from ..widgets.common import _bind_text_context_menus
 
 

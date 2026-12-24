@@ -38,8 +38,7 @@ from rbx_manager.roblox import api as roblox_api
 from rbx_manager.roblox import launcher
 from rbx_manager.storage.app_storage import Account, SavedGame, SavedServer, Storage
 from rbx_manager.updater import updater as app_updater
-import theme
-import theme_xmas
+from rbx_manager.ui.themes import base as theme
 from ..dialogs import AccountDialog, GameDialog
 from ..widgets import *
 
@@ -51,7 +50,7 @@ class AccountsView:
     def _build_command_bar(self, row_idx: int = 0):
         """Top command bar: game icon + Place ID/preview + segmented server mode + Launch split button."""
         wrap = ctk.CTkFrame(self.app.content, fg_color="transparent")
-        wrap.grid(row=row_idx, column=0, sticky="ew", padx=20, pady=(4, 12) if theme.is_xmas() else (16, 12))
+        wrap.grid(row=row_idx, column=0, sticky="ew", padx=20, pady=(4, 12) if theme.is_seasonal() else (16, 12))
 
         card = ctk.CTkFrame(
             wrap,
@@ -65,16 +64,16 @@ class AccountsView:
         inner = ctk.CTkFrame(card, fg_color="transparent")
         inner.pack(
             fill="x",
-            padx=16 if theme.is_xmas() else 12,
-            pady=14 if theme.is_xmas() else 12,
+            padx=16 if theme.is_seasonal() else 12,
+            pady=14 if theme.is_seasonal() else 12,
         )
 
-        if theme.is_xmas():
+        if theme.is_seasonal():
             self.app._add_frost_corners(card, corners=("tl", "tr", "bl", "br"), size=22, below=inner)
 
         # Game icon (48x48)
         self.app.game_icon_lbl = ctk.CTkLabel(inner, text="", image=self.app._game_icon_img)
-        self.app.game_icon_lbl.pack(side="left", padx=(2 if theme.is_xmas() else 0, 12), pady=1)
+        self.app.game_icon_lbl.pack(side="left", padx=(2 if theme.is_seasonal() else 0, 12), pady=1)
 
         # Game name + Change button + clean stats line (no raw Place ID input box)
         place_col = ctk.CTkFrame(inner, fg_color="transparent")
@@ -136,50 +135,30 @@ class AccountsView:
             command=self.app._on_server_mode_changed,
             height=34,
             corner_radius=8,
-            fg_color=theme.XMAS_SEG_BG if theme.is_xmas() else theme.CARD_2,
+            fg_color=theme.token("seg_bg", theme.CARD_2) if theme.is_seasonal() else theme.CARD_2,
             selected_color=theme.accent("segment_selected"),
             selected_hover_color=theme.accent_hover("segment_selected"),
-            unselected_color=theme.XMAS_SEG_BG if theme.is_xmas() else theme.CARD_2,
+            unselected_color=theme.token("seg_bg", theme.CARD_2) if theme.is_seasonal() else theme.CARD_2,
             unselected_hover_color=theme.HOVER,
             text_color=theme.TEXT,
             font=(self.app.font, 12, "bold"),
         )
-        self.app.server_seg.pack(pady=(9, 0) if theme.is_xmas() else (0, 0))
-        if theme.is_xmas():
-            self.app._xmas_seg_bow = ctk.CTkLabel(
-                seg_wrap,
-                text="",
-                width=34,
-                height=15,
-                fg_color="transparent",
-                image=theme_xmas.make_seg_bow(
-                    34,
-                    15,
-                    top_bg=theme.resolve(theme.CARD),
-                    rim_bg=theme.resolve(theme.CARD),
-                    bottom_bg=theme.XMAS_GOLD,
-                    split_y=9,
-                    rim_h=0,
-                ),
-            )
-            seg_wrap.bind("<Configure>", lambda _e: self.app.root.after_idle(self.app._sync_xmas_server_seg), add="+")
-            self.app._sync_xmas_server_seg()
-            self.app.root.after(60, self.app._sync_xmas_server_seg)
+        self.app.server_seg.pack(pady=(9, 0) if theme.is_seasonal() else (0, 0))
+        theme.decorate(seg_wrap, "server_seg_bow", app=self.app)
 
         # Primary Split Button: "▶ Launch all" + "▾" (Idea #4)
         launch_bg = theme.accent("launch")
         launch_hov = theme.accent_hover("launch")
         split = ctk.CTkFrame(inner, fg_color=launch_bg, corner_radius=8)
-        split.pack(side="right", padx=(0, 2 if theme.is_xmas() else 0))
+        split.pack(side="right", padx=(0, 2 if theme.is_seasonal() else 0))
 
-        btn_pady = (7, 3) if theme.is_xmas() else 2
+        btn_pady = (7, 3) if theme.is_seasonal() else 2
         self.app.btn_launch_all = ctk.CTkButton(
             split,
-            text=" Launch all     " if theme.is_xmas() else " Launch all",
+            text=" Launch all     " if theme.is_seasonal() else " Launch all",
             image=(
-                theme_xmas.make_sleigh_icon(18)
-                if theme.is_xmas()
-                else theme.make_icon("play", "#FFFFFF", size=14)
+                theme.button_icon("launch", 18)
+                or theme.make_icon("play", "#FFFFFF", size=14)
             ),
             compound="left",
             height=32,
@@ -191,30 +170,20 @@ class AccountsView:
             command=self.app.launch_all,
         )
         self.app.btn_launch_all.pack(side="left", padx=(2, 0), pady=btn_pady)
-        if theme.is_xmas():
-            spk = ctk.CTkLabel(
-                self.app.btn_launch_all,
-                text="",
-                width=14,
-                height=14,
-                fg_color=launch_bg,
-                image=theme_xmas.make_sparkle_icon(14, theme_xmas.XMAS_GOLD_LIGHT),
-            )
-            spk.place(relx=1.0, rely=0.50, anchor="e", x=-8)
-            theme_xmas.bind_passthrough(spk, self.app.btn_launch_all)
+        theme.decorate(self.app.btn_launch_all, "launch_sparkle", bg_color=launch_bg)
 
         ctk.CTkFrame(
             split,
             width=1,
             height=18,
-            fg_color="#236140" if theme.is_xmas() else "#16A34A",
-        ).pack(side="left", pady=(10, 6) if theme.is_xmas() else 8)
+            fg_color=theme.token("launch_divider", "#16A34A") if theme.is_seasonal() else "#16A34A",
+        ).pack(side="left", pady=(10, 6) if theme.is_seasonal() else 8)
 
         self.app.btn_launch_menu = ctk.CTkButton(
             split,
             text="",
             image=theme.make_icon("chevron_down", "#FFFFFF", size=13),
-            width=30 if theme.is_xmas() else 28,
+            width=30 if theme.is_seasonal() else 28,
             height=32,
             corner_radius=8,
             fg_color=launch_bg,
@@ -223,64 +192,7 @@ class AccountsView:
         )
         self.app.btn_launch_menu.pack(side="left", padx=(0, 2), pady=btn_pady)
 
-        if theme.is_xmas():
-            card_bg = theme.resolve(theme.CARD)
-            cap_h = 12
-            snow_btn = ctk.CTkLabel(
-                split,
-                text="",
-                width=168,
-                height=cap_h,
-                fg_color="transparent",
-                image=theme_xmas.make_snow_cap(
-                    168,
-                    cap_h,
-                    corner="split",
-                    bg_color=launch_bg,
-                    outer_bg=card_bg,
-                    radius=8,
-                ),
-            )
-            snow_btn.place(x=0, y=0, anchor="nw")
-            snow_btn.lift()
-            self.app._xmas_launch_cap_w = 168
-
-            def _sync_launch_cap(ev=None) -> None:
-                try:
-                    scale = ctk.ScalingTracker.get_widget_scaling(split) or 1.0
-                    raw_w = getattr(ev, "width", 0) or split.winfo_width()
-                    sw = int(round(raw_w / scale))
-                except Exception:
-                    return
-                if sw < 60 or abs(sw - self.app._xmas_launch_cap_w) < 1:
-                    return
-                self.app._xmas_launch_cap_w = sw
-                cap_img = theme_xmas.make_snow_cap(
-                    sw,
-                    cap_h,
-                    corner="split",
-                    bg_color=launch_bg,
-                    outer_bg=card_bg,
-                    radius=8,
-                )
-                theme.set_cfg(snow_btn, width=sw, image=cap_img)
-                snow_btn.lift()
-
-            def _on_launch_cap_click(ev) -> None:
-                try:
-                    w_now = int(split.winfo_width() or self.app._xmas_launch_cap_w)
-                    scale = ctk.ScalingTracker.get_widget_scaling(split) or 1.0
-                    menu_zone = int(round(34 * scale))
-                    if ev.x >= max(0, w_now - menu_zone):
-                        self._show_launch_split_menu()
-                    else:
-                        self.app.launch_all()
-                except Exception:
-                    pass
-
-            split.bind("<Configure>", _sync_launch_cap, add="+")
-            snow_btn.bind("<Button-1>", _on_launch_cap_click)
-            self.app.root.after_idle(_sync_launch_cap)
+        theme.decorate(split, "launch_snow_cap", app=self.app, launch_bg=launch_bg, on_left=self.app.launch_all, on_menu=self._show_launch_split_menu)
 
     def _build_accounts_view(self):
         view = ctk.CTkFrame(self.app.views_container, fg_color="transparent")
@@ -309,70 +221,41 @@ class AccountsView:
         )
         self.app.search_entry.pack(side="left", padx=(16, 0))
         self.app.search_entry.bind("<KeyRelease>", self._on_accounts_search_key)
-        if theme.is_xmas():
-            sf = ctk.CTkLabel(
-                self.app.search_entry,
-                text="",
-                width=16,
-                height=16,
-                fg_color=theme.CARD_2,
-                image=theme_xmas.make_snowflake_icon(14, theme.XMAS_ICE_FG),
-            )
-            sf.place(relx=1.0, rely=0.5, anchor="e", x=-8)
-            sf.bind("<Button-1>", lambda _e: self.app.search_entry.focus_set())
+        theme.decorate(self.app.search_entry, "search_snowflake")
 
         self.app.btn_add = ctk.CTkButton(
             toolbar,
-            text=" + Add account" if theme.is_xmas() else " Add account",
+            text=" + Add account" if theme.is_seasonal() else " Add account",
             image=(
-                theme_xmas.make_gift(18)
-                if theme.is_xmas()
-                else theme.make_icon("plus", "#FFFFFF", size=15)
+                theme.button_icon("add_account", 18)
+                or theme.make_icon("plus", "#FFFFFF", size=15)
             ),
             compound="left",
             height=34,
             corner_radius=8,
             fg_color=theme.accent("primary"),
             hover_color=theme.accent_hover("primary"),
-            border_width=1 if theme.is_xmas() else 0,
-            border_color="#CE4B53" if theme.is_xmas() else theme.accent("primary"),
+            border_width=1 if theme.is_seasonal() else 0,
+            border_color=theme.token("add_border", theme.accent("primary")) if theme.is_seasonal() else theme.accent("primary"),
             text_color="#FFFFFF",
             font=(self.app.font, 13, "bold"),
             command=self.add_account,
         )
         self.app.btn_add.pack(side="right")
-        if theme.is_xmas():
-            add_cap = ctk.CTkLabel(
-                self.app.btn_add,
-                text="",
-                width=54,
-                height=13,
-                fg_color="transparent",
-                image=theme_xmas.make_snow_cap(
-                    54,
-                    13,
-                    corner="tr",
-                    bg_color=theme.XMAS_RED,
-                    outer_bg=theme.resolve(theme.BG),
-                    border_color="#CE4B53",
-                    radius=8,
-                ),
-            )
-            add_cap.place(relx=1.0, rely=0.0, anchor="ne", x=0, y=0)
-            theme_xmas.bind_passthrough(add_cap, self.app.btn_add)
+        theme.decorate(self.app.btn_add, "add_snow_cap")
 
         self.app.btn_rejoin = ctk.CTkButton(
             toolbar,
             text=" Rejoin",
-            image=theme.make_icon("rejoin", theme.XMAS_ICE_FG if theme.is_xmas() else theme.CYAN_FG, size=15),
+            image=theme.make_icon("rejoin", theme.token("ice_fg", theme.CYAN_FG) if theme.is_seasonal() else theme.CYAN_FG, size=15),
             compound="left",
             height=34,
             corner_radius=8,
-            fg_color=theme.XMAS_ICE if theme.is_xmas() else theme.CARD_2,
-            hover_color=theme.XMAS_ICE_HOVER if theme.is_xmas() else theme.CHIP_CYAN_BG,
+            fg_color=theme.token("ice", theme.CARD_2) if theme.is_seasonal() else theme.CARD_2,
+            hover_color=theme.token("ice_hover", theme.CHIP_CYAN_BG) if theme.is_seasonal() else theme.CHIP_CYAN_BG,
             border_width=1,
-            border_color="#46728A" if theme.is_xmas() else theme.BORDER,
-            text_color="#FFFFFF" if theme.is_xmas() else theme.TEXT,
+            border_color=theme.token("rejoin_border", theme.BORDER) if theme.is_seasonal() else theme.BORDER,
+            text_color="#FFFFFF" if theme.is_seasonal() else theme.TEXT,
             font=(self.app.font, 13, "bold"),
             command=self.app.rejoin,
         )
@@ -382,15 +265,15 @@ class AccountsView:
         self.app.btn_hop = ctk.CTkButton(
             toolbar,
             text=" Hop selected",
-            image=theme.make_icon("hop", "#FFFFFF" if theme.is_xmas() else theme.PURPLE_FG, size=15),
+            image=theme.make_icon("hop", "#FFFFFF" if theme.is_seasonal() else theme.PURPLE_FG, size=15),
             compound="left",
             height=34,
             corner_radius=8,
-            fg_color=theme.XMAS_BURGUNDY if theme.is_xmas() else theme.CARD_2,
-            hover_color=theme.XMAS_BURGUNDY_HOVER if theme.is_xmas() else theme.CHIP_PURPLE_BG,
+            fg_color=theme.token("burgundy", theme.CARD_2) if theme.is_seasonal() else theme.CARD_2,
+            hover_color=theme.token("burgundy_hover", theme.CHIP_PURPLE_BG) if theme.is_seasonal() else theme.CHIP_PURPLE_BG,
             border_width=1,
-            border_color="#A8444B" if theme.is_xmas() else theme.BORDER,
-            text_color="#FFFFFF" if theme.is_xmas() else theme.TEXT,
+            border_color=theme.token("hop_border", theme.BORDER) if theme.is_seasonal() else theme.BORDER,
+            text_color="#FFFFFF" if theme.is_seasonal() else theme.TEXT,
             font=(self.app.font, 13, "bold"),
             command=self.app.hop_server,
         )
@@ -410,9 +293,9 @@ class AccountsView:
         list_card.grid_rowconfigure(2, weight=1)
 
         # Table header
-        if theme.is_xmas():
+        if theme.is_seasonal():
             hdr_h = 42
-            hdr_bg_hex = "#1A2C26"
+            hdr_bg_hex = theme.token("table_hdr_bg", theme.resolve(theme.CARD_2))
             self.app._table_hdr = ctk.CTkFrame(list_card, fg_color=hdr_bg_hex, corner_radius=0, height=hdr_h)
             self.app._table_hdr.grid(row=0, column=0, sticky="ew")
             self.app._table_hdr.grid_propagate(False)
@@ -425,45 +308,7 @@ class AccountsView:
             self.app._table_hdr.grid_columnconfigure(4, minsize=142, weight=0)
             self.app._table_hdr.grid_columnconfigure(5, minsize=182, weight=0)
 
-            self.app._xmas_tbl_hdr_w = 880
-            hdr_bg_lbl = ctk.CTkLabel(
-                self.app._table_hdr,
-                text="",
-                height=hdr_h,
-                fg_color="transparent",
-                image=theme_xmas.make_frosted_table_header(
-                    self.app._xmas_tbl_hdr_w,
-                    hdr_h,
-                    header_bg=hdr_bg_hex,
-                    outer_bg=theme.resolve(theme.BG),
-                    border_color=theme.resolve(theme.BORDER),
-                    radius=12,
-                ),
-            )
-            hdr_bg_lbl.place(x=0, y=0, relwidth=1.0, relheight=1.0)
-
-            def _sync_tbl_hdr_bg(ev=None) -> None:
-                try:
-                    scale = ctk.ScalingTracker.get_widget_scaling(self.app._table_hdr) or 1.0
-                    raw_w = getattr(ev, "width", 0) or self.app._table_hdr.winfo_width()
-                    hw = int(round(raw_w / scale))
-                except Exception:
-                    return
-                if hw < 120 or abs(hw - self.app._xmas_tbl_hdr_w) < 2:
-                    return
-                self.app._xmas_tbl_hdr_w = hw
-                img = theme_xmas.make_frosted_table_header(
-                    hw,
-                    hdr_h,
-                    header_bg=hdr_bg_hex,
-                    outer_bg=theme.resolve(theme.BG),
-                    border_color=theme.resolve(theme.BORDER),
-                    radius=12,
-                )
-                theme.set_cfg(hdr_bg_lbl, width=hw, image=img)
-
-            self.app._table_hdr.bind("<Configure>", _sync_tbl_hdr_bg, add="+")
-            self.app.root.after_idle(_sync_tbl_hdr_bg)
+            theme.decorate(self.app._table_hdr, "table_header_frost", app=self.app, hdr_h=hdr_h, hdr_bg_hex=hdr_bg_hex)
 
             self.app.select_all_var = tk.BooleanVar(value=False)
             cb_all = ctk.CTkCheckBox(
@@ -808,11 +653,11 @@ class AccountsView:
         more_btn = ctk.CTkButton(
             acts,
             text="",
-            image=theme.make_icon("more", theme.TEXT if theme.is_xmas() else theme.TEXT_DIM, size=15),
+            image=theme.make_icon("more", theme.TEXT if theme.is_seasonal() else theme.TEXT_DIM, size=15),
             width=32,
             height=30,
             corner_radius=8,
-            fg_color=theme.CARD_2 if theme.is_xmas() else "transparent",
+            fg_color=theme.CARD_2 if theme.is_seasonal() else "transparent",
             hover_color=theme.HOVER,
             border_width=1,
             border_color=theme.BORDER,
@@ -829,7 +674,7 @@ class AccountsView:
                 width=32,
                 height=30,
                 corner_radius=8,
-                fg_color=theme.CARD_2 if theme.is_xmas() else "transparent",
+                fg_color=theme.CARD_2 if theme.is_seasonal() else "transparent",
                 hover_color=hov,
                 border_width=1,
                 border_color=theme.BORDER,
@@ -966,15 +811,15 @@ class AccountsView:
         theme.set_cfg(refs["sess_lbl"], text=sess_text)
 
         chip_bg, chip_fg, chip_text = self._status_chip_style(status)
-        if theme.is_xmas():
+        if theme.is_seasonal():
             if status == RUNNING:
-                chip_bdr = theme.XMAS_CHIP_RUN_BORDER
+                chip_bdr = theme.token("chip_run_border", theme.BORDER)
             elif status == LAUNCHING:
-                chip_bdr = theme.XMAS_CHIP_LCH_BORDER
+                chip_bdr = theme.token("chip_lch_border", theme.BORDER)
             elif status in (ERROR, EXPIRED):
-                chip_bdr = theme.XMAS_CHIP_ERR_BORDER
+                chip_bdr = theme.token("chip_err_border", theme.BORDER)
             else:
-                chip_bdr = theme.XMAS_CHIP_IDL_BORDER
+                chip_bdr = theme.token("chip_idl_border", theme.BORDER)
             theme.set_cfg(refs["chip"], fg_color=chip_bg, border_width=1, border_color=chip_bdr)
         else:
             theme.set_cfg(refs["chip"], fg_color=chip_bg)
