@@ -13,15 +13,14 @@ from typing import Literal
 
 from PIL import Image, ImageDraw
 
-from core.navigation import (
+from rbx_manager.vision._common import (
     CELLS_PER_MS,
     DIRECTIONS_8,
     YAW_DEG_PER_MS,
-    MonsterDetector,
-    ObstacleMap,
-    pick_patrol_step,
-    vector_to_wasd,
 )
+from rbx_manager.vision.monsters import MonsterDetector
+from rbx_manager.vision.movement import pick_patrol_step, vector_to_wasd
+from rbx_manager.vision.obstacles import ObstacleMap
 from .detector import OreCandidate, OreDetector
 
 # Tunable mining constants (overridable from AutoMineConfig)

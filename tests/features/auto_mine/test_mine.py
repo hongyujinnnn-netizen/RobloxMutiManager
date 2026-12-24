@@ -23,7 +23,7 @@ from rbx_manager.features.auto_mine.detector import OreCandidate, OreDetector
 from rbx_manager.features.auto_mine.state_machine import MINE_RADIUS, MineStateMachine
 
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "ore"
-NOGO_DIR = Path(__file__).resolve().parents[2] / "fixtures" / "nogo"
+NOGO_DIR = Path(__file__).resolve().parents[2] / "unit" / "fixtures" / "nogo"
 MONSTER_DIR = (
     Path(__file__).resolve().parents[2]
     / "features"

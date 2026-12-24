@@ -1,7 +1,7 @@
 """Run ObstacleMap + LandmarkDetector over a folder of screenshots and save debug overlays.
 
 Usage:
-    python tests/run_detector_on_folder.py tests/fixtures/nogo [--out tests/out]
+    python tests/run_detector_on_folder.py tests/unit/fixtures/nogo [--out tests/out]
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from core.navigation import ObstacleMap, choose_safe_direction  # noqa: E402
+from rbx_manager.vision.obstacles import ObstacleMap, choose_safe_direction  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:

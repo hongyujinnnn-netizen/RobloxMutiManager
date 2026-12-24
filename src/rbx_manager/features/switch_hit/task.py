@@ -14,7 +14,7 @@ import mss
 import numpy as np
 from PIL import Image
 
-from core.hotbar import compute_scaled_hotbar, detect_hotbar_from_frame, get_slot_screen_point
+from rbx_manager.vision.hotbar import compute_scaled_hotbar, detect_hotbar_from_frame, get_slot_screen_point
 from core.models import (
     HOTBAR_KEYS,
     ActionType,
@@ -22,16 +22,14 @@ from core.models import (
     FarmRule,
     MatchResult,
 )
-from core.navigation import (
-    LANDMARK_RETREAT_DIST,
-    MonsterAppearanceDetector,
-    MonsterDetector,
-    NoGoMemory,
+from rbx_manager.vision._common import LANDMARK_RETREAT_DIST
+from rbx_manager.vision.landmarks import NoGoMemory
+from rbx_manager.vision.monsters import MonsterAppearanceDetector, MonsterDetector
+from rbx_manager.vision.movement import pick_patrol_step, vector_to_wasd
+from rbx_manager.vision.obstacles import (
     ObstacleMap,
     WallStuckHelper,
     choose_safe_direction,
-    pick_patrol_step,
-    vector_to_wasd,
 )
 from rbx_manager.farm.base import TaskContext
 from rbx_manager.features.switch_hit.config import (

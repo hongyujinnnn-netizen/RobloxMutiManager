@@ -259,12 +259,12 @@ Same for Christmas: delete `ui/themes/seasonal/xmas/` + its registry line (and `
 - [x] `farm/engine.py` now only has lifecycle (start/stop/pause/status) — target < 400 lines
 
 ### Phase 6: Split `navigation.py`
-- [ ] `vision/obstacles.py` ← `ObstacleMap`, `choose_safe_direction`, `WallStuckHelper`, `PortalInfo`
-- [ ] `vision/monsters.py` ← `MonsterDetector`, `MonsterAppearanceDetector`, `TargetTracker`, `KillConfirmer`, snowflake/particle filters
-- [ ] `vision/movement.py` ← `vector_to_wasd`, `pick_patrol_step`
-- [ ] `vision/landmarks/base.py` ← `Landmark`, `LandmarkDetector`, `NoGoMemory`
-- [ ] `vision/landmarks/xmas_event.py` ← brazier / snowflake exchange / portal profiles
-- [ ] Move `tests/test_nogo_landmarks.py`, `tests/fixtures/nogo/`
+- [x] `vision/obstacles.py` ← `ObstacleMap`, `choose_safe_direction`, `WallStuckHelper`, `PortalInfo`
+- [x] `vision/monsters.py` ← `MonsterDetector`, `MonsterAppearanceDetector`, `TargetTracker`, `KillConfirmer`, snowflake/particle filters
+- [x] `vision/movement.py` ← `vector_to_wasd`, `pick_patrol_step`
+- [x] `vision/landmarks/base.py` ← `Landmark`, `LandmarkDetector`, `NoGoMemory`
+- [x] `vision/landmarks/xmas_event.py` ← brazier / snowflake exchange / portal profiles
+- [x] Move `tests/test_nogo_landmarks.py`, `tests/fixtures/nogo/`
 
 ### Phase 7: Split `ui.py`
 - [ ] `ui/widgets/` ← `_Tooltip`, `FloatingMenu`, shared card helpers

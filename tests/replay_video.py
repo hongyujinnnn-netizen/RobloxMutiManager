@@ -1,7 +1,7 @@
 """Offline video replay harness for Auto Monster smart hunting perception + decisions.
 
 Usage:
-    python tests/replay_video.py tests/fixtures/monster/manual_kill_reference.mp4 [--out tests/out/hunt]
+    python tests/replay_video.py tests/features/switch_hit/fixtures/monster/manual_kill_reference.mp4 [--out tests/out/hunt]
 """
 
 from __future__ import annotations
@@ -19,12 +19,12 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from rbx_manager.features.switch_hit.hunt import Action, HuntStateMachine  # noqa: E402
-from core.navigation import (  # noqa: E402
+from rbx_manager.vision.monsters import (  # noqa: E402
     KillEvent,
     MonsterAppearanceDetector,
     MonsterDetector,
-    ObstacleMap,
 )
+from rbx_manager.vision.obstacles import ObstacleMap  # noqa: E402
 
 
 class FakeController:

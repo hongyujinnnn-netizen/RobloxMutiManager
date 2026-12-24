@@ -31,7 +31,7 @@ def _point_in_box(px: float, py: float, bbox: tuple[int, int, int, int]) -> bool
 
 
 def test_detect_static_monsters() -> None:
-    from core.navigation import MonsterAppearanceDetector
+    from rbx_manager.vision.monsters import MonsterAppearanceDetector
 
     meta = LABELS["static_monsters_4_marked.jpg"]
     img = Image.open(FIXTURE_DIR / "static_monsters_4_marked.jpg").convert("RGB")
@@ -65,7 +65,7 @@ def test_detect_static_monsters() -> None:
 
 def test_detect_engaged_monster() -> None:
     from rbx_manager.features.switch_hit.hunt import ENGAGE_RADIUS
-    from core.navigation import MonsterAppearanceDetector
+    from rbx_manager.vision.monsters import MonsterAppearanceDetector
 
     meta = LABELS["frames"]["t03.0_engaged_adjacent.jpg"]
     img = Image.open(FRAMES_DIR / "t03.0_engaged_adjacent.jpg").convert("RGB")
@@ -90,7 +90,7 @@ def test_detect_engaged_monster() -> None:
 @pytest.mark.parametrize("size", [(1280, 720), (1906, 984)])
 def test_resolution_independent(size: tuple[int, int]) -> None:
     from rbx_manager.features.switch_hit.hunt import ENGAGE_RADIUS
-    from core.navigation import MonsterAppearanceDetector
+    from rbx_manager.vision.monsters import MonsterAppearanceDetector
 
     rw, rh = size
 
@@ -129,7 +129,7 @@ def test_resolution_independent(size: tuple[int, int]) -> None:
 
 
 def test_tracker_stickiness_rotation_and_blacklist() -> None:
-    from core.navigation import MonsterCandidate, TargetTracker
+    from rbx_manager.vision.monsters import MonsterCandidate, TargetTracker
 
     tracker = TargetTracker()
     c1 = MonsterCandidate(0.55, 0.35, (0.53, 0.32, 0.57, 0.38), 0.002, 0.16, 0.09, -0.14, 0.8, 1.0)
@@ -163,7 +163,7 @@ def test_tracker_stickiness_rotation_and_blacklist() -> None:
 
 
 def test_kill_confirmer_rules_and_cooldown() -> None:
-    from core.navigation import KillConfirmer, MonsterCandidate
+    from rbx_manager.vision.monsters import KillConfirmer, MonsterCandidate
 
     kc = KillConfirmer()
     # Synthetic frames (320x180)
@@ -257,7 +257,7 @@ def test_replay_search_during_idle_window(video_replay_result) -> None:
 
 def test_hunt_state_machine_transitions_and_blacklist() -> None:
     from rbx_manager.features.switch_hit.hunt import HuntStateMachine
-    from core.navigation import MonsterCandidate
+    from rbx_manager.vision.monsters import MonsterCandidate
 
     base = Image.fromarray(np.full((180, 320, 3), 210, dtype=np.uint8))
     sm = HuntStateMachine(engage_radius=0.11, engage_max_sec=3.0, loot_pause_ms=300)
@@ -331,7 +331,7 @@ def test_legacy_mode_and_debug_overlay(tmp_path: Path, monkeypatch: pytest.Monke
 
 
 def test_idle_no_phantom_ice_targets() -> None:
-    from core.navigation import MonsterAppearanceDetector
+    from rbx_manager.vision.monsters import MonsterAppearanceDetector
 
     meta = LABELS["frames"]["t11.0_idle_no_monster.jpg"]
     img = Image.open(FRAMES_DIR / "t11.0_idle_no_monster.jpg").convert("RGB")
@@ -347,7 +347,8 @@ def test_idle_no_phantom_ice_targets() -> None:
 
 def test_detector_and_hunt_step_perf() -> None:
     from rbx_manager.features.switch_hit.hunt import HuntStateMachine
-    from core.navigation import MonsterAppearanceDetector, ObstacleMap
+    from rbx_manager.vision.monsters import MonsterAppearanceDetector
+    from rbx_manager.vision.obstacles import ObstacleMap
 
     img1 = Image.open(FRAMES_DIR / "t03.0_engaged_adjacent.jpg").convert("RGB")
     img2 = Image.open(FRAMES_DIR / "t04.5_engaged_hitting.jpg").convert("RGB")
@@ -449,7 +450,8 @@ def _clean_red_annotations(img: Image.Image) -> Image.Image:
 
 
 def test_rejects_snowflake_and_snow_ledges_user_fixture() -> None:
-    from core.navigation import MonsterAppearanceDetector, ObstacleMap
+    from rbx_manager.vision.monsters import MonsterAppearanceDetector
+    from rbx_manager.vision.obstacles import ObstacleMap
 
     fp_path = FIXTURE_DIR / "false_pos_snowflake_particle.jpg"
     raw = Image.open(fp_path).convert("RGB")
@@ -490,9 +492,9 @@ def test_rejects_snowflake_and_snow_ledges_user_fixture() -> None:
 
 
 def test_rejects_spinning_snowflake_in_nogo_fixture() -> None:
-    from core.navigation import MonsterAppearanceDetector
+    from rbx_manager.vision.monsters import MonsterAppearanceDetector
 
-    nogo_03 = Path(__file__).resolve().parents[2] / "fixtures" / "nogo" / "03_brazier_stairs_side_far.jpg"
+    nogo_03 = Path(__file__).resolve().parents[2] / "unit" / "fixtures" / "nogo" / "03_brazier_stairs_side_far.jpg"
     cleaned = _clean_red_annotations(Image.open(nogo_03).convert("RGB"))
     w, h = cleaned.size
     cands = MonsterAppearanceDetector.detect(cleaned, omap=None)
@@ -505,7 +507,7 @@ def test_rejects_spinning_snowflake_in_nogo_fixture() -> None:
 
 
 def test_rejects_falling_snowflake_and_cyan_drop_in_motion() -> None:
-    from core.navigation import MonsterAppearanceDetector, MonsterDetector
+    from rbx_manager.vision.monsters import MonsterAppearanceDetector, MonsterDetector
 
     base_img = _clean_red_annotations(
         Image.open(FIXTURE_DIR / "false_pos_snowflake_particle.jpg").convert("RGB")
@@ -514,7 +516,7 @@ def test_rejects_falling_snowflake_and_cyan_drop_in_motion() -> None:
 
     # Extract real falling snowflake sprite from nogo/03 (96, 93)
     src03 = np.array(
-        Image.open(Path(__file__).resolve().parents[2] / "fixtures" / "nogo" / "03_brazier_stairs_side_far.jpg").convert("RGB")
+        Image.open(Path(__file__).resolve().parents[2] / "unit" / "fixtures" / "nogo" / "03_brazier_stairs_side_far.jpg").convert("RGB")
     )
     sf = src03[77:109, 82:114]
     lum_sf = 0.299 * sf[:, :, 0] + 0.587 * sf[:, :, 1] + 0.114 * sf[:, :, 2]

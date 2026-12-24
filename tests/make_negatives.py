@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "nogo"
+FIXTURE_DIR = Path(__file__).resolve().parent / "unit" / "fixtures" / "nogo"
 LABELS_PATH = FIXTURE_DIR / "labels.json"
 
 

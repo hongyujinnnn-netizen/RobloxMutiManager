@@ -13,14 +13,9 @@ import pytest
 from PIL import Image
 
 from rbx_manager.features.switch_hit.config import SwitchHitConfig
-from core.navigation import (
-    DIRECTIONS_8,
-    Landmark,
-    LandmarkDetector,
-    NoGoMemory,
-    ObstacleMap,
-    choose_safe_direction,
-)
+from rbx_manager.vision._common import DIRECTIONS_8
+from rbx_manager.vision.landmarks import Landmark, LandmarkDetector, NoGoMemory
+from rbx_manager.vision.obstacles import ObstacleMap, choose_safe_direction
 
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "nogo"
 FLOOR_DIR = Path(__file__).resolve().parent / "fixtures" / "floor"

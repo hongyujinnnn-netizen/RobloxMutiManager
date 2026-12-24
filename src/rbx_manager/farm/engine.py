@@ -13,7 +13,7 @@ from typing import Any, Callable
 import mss
 from PIL import Image
 
-from core.matcher import VisualMatcher
+from rbx_manager.vision.matcher import VisualMatcher
 from core.models import HOTBAR_KEYS, AppSettings, FarmRule
 from rbx_manager.farm.base import FarmTask, TaskContext
 from rbx_manager.features import registry as feature_registry

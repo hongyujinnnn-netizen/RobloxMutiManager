@@ -12,7 +12,8 @@ from typing import Any, Callable
 import mss
 from PIL import Image
 
-from core.navigation import MonsterDetector, WallStuckHelper
+from rbx_manager.vision.monsters import MonsterDetector
+from rbx_manager.vision.obstacles import WallStuckHelper
 from rbx_manager.farm.base import TaskContext
 from rbx_manager.platform.capture import bgr_to_pil, capture_region_bgr, resolve_scan_rect
 from rbx_manager.platform.input_controller import interruptible_sleep

@@ -13,19 +13,18 @@ from typing import Literal
 
 from PIL import Image, ImageDraw
 
-from core.navigation import (
-    DIRECTIONS_8,
+from rbx_manager.vision._common import DIRECTIONS_8
+from rbx_manager.vision.monsters import (
     KillConfirmer,
     KillEvent,
     MonsterAppearanceDetector,
     MonsterCandidate,
     MonsterDetector,
-    ObstacleMap,
     TargetTracker,
     is_red_damage_tint,
-    pick_patrol_step,
-    vector_to_wasd,
 )
+from rbx_manager.vision.movement import pick_patrol_step, vector_to_wasd
+from rbx_manager.vision.obstacles import ObstacleMap
 
 # Tunable hunt constants (overridable from SwitchHitConfig)
 ENGAGE_RADIUS: float = 0.11
