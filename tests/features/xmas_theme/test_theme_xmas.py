@@ -279,3 +279,78 @@ def test_snowflake_physics_fall_sway_respawn_and_fade():
     for f in flakes:
         assert 0.0 <= f.opacity <= 1.0
         assert 4.0 <= f.x <= 184.0
+
+
+def test_christmas_event_card_timer_updates_from_tick(tmp_path: Path):
+    import time
+    import customtkinter as ctk
+    from rbx_manager.ui.app_shell import App
+
+    acc_file = tmp_path / "accounts.json"
+    st = Storage(path=acc_file)
+    st.theme = "dark"
+    st.skin = "christmas"
+    st.event_period = 300
+    st.event_anchor = time.time() - 120.0
+    st.save()
+
+    st2 = Storage(path=acc_file)
+    st2.load()
+
+    win = ctk.CTk()
+    win.withdraw()
+    try:
+        spec = theme_registry.apply_saved_theme(win, st2)
+        assert spec.id == "christmas"
+        app = App(win, st2)
+        win.update_idletasks()
+        card = app._seasonal_event_card
+        assert card is not None
+        assert card._remaining_text != "in --"
+        assert card._remaining_text.startswith("in ")
+        assert 0.3 <= card._fraction <= 0.5
+        if card._canvas is not None and card._time_item is not None:
+            assert card._canvas.itemcget(card._time_item, "text") == card._remaining_text
+        theme.decorate(app, "twinkle_stop")
+    finally:
+        win.destroy()
+
+
+@pytest.mark.parametrize("skin", ["default", "christmas"])
+def test_ui_busy_redraw_helpers_and_stacked_tab_switching(tmp_path: Path, skin: str):
+    import customtkinter as ctk
+    from rbx_manager.ui.app_shell import App
+
+    theme.notify_ui_busy(120)
+    assert theme.is_ui_busy() is True
+
+    acc_file = tmp_path / f"accounts_{skin}.json"
+    st = Storage(path=acc_file)
+    st.theme = "dark"
+    st.skin = skin
+    st.save()
+
+    st2 = Storage(path=acc_file)
+    st2.load()
+
+    win = ctk.CTk()
+    win.withdraw()
+    try:
+        theme_registry.apply_saved_theme(win, st2)
+        app = App(win, st2)
+        # All 6 views remain stacked under grid (no grid_remove reflow on switch)
+        for frame in app._views.values():
+            assert frame.winfo_manager() == "grid"
+        for tab in ("farm", "accounts", "friends", "saved", "activity", "settings", "accounts"):
+            app._switch_nav(tab)
+            assert app._active_nav == tab
+        # Redraw helpers and smooth-scroll stop must be safe on withdrawn/mapped widgets
+        assert theme.freeze_redraw(app.views_container) is None or isinstance(
+            theme.freeze_redraw(app.views_container), int
+        )
+        theme.thaw_redraw(app.views_container, target=app._views["accounts"])
+        theme.flush_dirty_paint(app.views_container)
+        theme.stop_all_smooth_scroll()
+        theme.decorate(app, "twinkle_stop")
+    finally:
+        win.destroy()

@@ -590,11 +590,23 @@ class XmasTheme(theme.ThemeSpec):
         return card
 
     @staticmethod
-    def _update_event_card(app: Any, **kwargs: Any) -> bool:
+    def _update_event_card(
+        app: Any,
+        *,
+        remaining_text: str,
+        fraction: float,
+        urgent: bool = False,
+        period_text: str | None = None,
+    ) -> bool:
         card = getattr(app, "_seasonal_event_card", None)
         if card is None:
             return False
-        card.update_timer(**kwargs)
+        card.update_timer(
+            remaining_text,
+            fraction=fraction,
+            urgent=urgent,
+            period_text=period_text,
+        )
         return True
 
     def _build_settings_extra(self, card: ctk.CTkFrame, *, app: Any) -> None:

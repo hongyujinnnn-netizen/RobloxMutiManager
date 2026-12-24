@@ -414,8 +414,8 @@ class App:
             self._build_command_bar(row_idx=0)
             views_row = 1
 
-        # Stacked views container
-        self.views_container = ctk.CTkFrame(self.content, fg_color="transparent")
+        # Stacked views container (opaque background so raised view fully occludes siblings)
+        self.views_container = ctk.CTkFrame(self.content, fg_color=theme.BG, corner_radius=0)
         self.views_container.grid(row=views_row, column=0, sticky="nsew")
         self.views_container.grid_columnconfigure(0, weight=1)
         self.views_container.grid_rowconfigure(0, weight=1)
@@ -428,10 +428,11 @@ class App:
         self._build_activity_view()
         self._build_settings_view()
 
-        # Grid every view once so grid_remove()/grid() preserves options without full reflow
+        # Keep every view gridded once with opaque BG and switch via tkraise()
+        # so tab changes never trigger full layout reflow or ghosting.
         for frame in self._views.values():
+            frame.configure(fg_color=theme.BG)
             frame.grid(row=0, column=0, sticky="nsew")
-            frame.grid_remove()
 
         self._switch_nav("accounts")
 
@@ -599,31 +600,37 @@ class App:
         if self._hotkey_capture_action is not None:
             self._cancel_hotkey_capture()
         t0 = time.perf_counter() if _PROFILE_ENABLED else 0.0
+        theme.notify_ui_busy(250)
+        theme.stop_all_smooth_scroll()
         prev = self._active_nav
         self._active_nav = key
 
-        if prev and prev in self._views:
-            self._views[prev].grid_remove()
+        if prev:
             self._style_nav_item(prev, False)
-
-        new_frame = self._views.get(key)
-        if new_frame is not None:
-            new_frame.grid()
         self._style_nav_item(key, True)
 
-        # Flush lazy dirty lists for the newly revealed tab
-        if key == "friends" and self._dirty_friends:
-            self._dirty_friends = False
-            self._dirty_friends_avatars.clear()
-            self._refresh_friends_view()
-        elif key == "saved" and self._dirty_saved:
-            self._dirty_saved = False
-            self._refresh_saved_servers_view()
-        elif key == "settings" and self._dirty_games:
-            self._dirty_games = False
-            self._refresh_games_settings()
+        new_frame = self._views.get(key)
+        theme.freeze_redraw(self.views_container)
+        try:
+            # Flush lazy dirty lists for the newly revealed tab
+            if key == "friends" and self._dirty_friends:
+                self._dirty_friends = False
+                self._dirty_friends_avatars.clear()
+                self._refresh_friends_view()
+            elif key == "saved" and self._dirty_saved:
+                self._dirty_saved = False
+                self._refresh_saved_servers_view()
+            elif key == "settings" and self._dirty_games:
+                self._dirty_games = False
+                self._refresh_games_settings()
 
-        # Defer non-visual work so the new view paints immediately
+            if new_frame is not None:
+                new_frame.tkraise()
+                new_frame.update_idletasks()
+        finally:
+            theme.thaw_redraw(self.views_container, target=new_frame)
+
+        # Defer non-visual work past the transition so tab switching stays instant
         def _post_switch(target_key: str = key) -> None:
             if self._active_nav != target_key:
                 return
@@ -637,7 +644,7 @@ class App:
                 if not self._friends_loaded_once and not self._friends_loading and self.storage.accounts:
                     self.refresh_friends()
 
-        self.root.after_idle(_post_switch)
+        self.root.after(100, _post_switch)
         _profile_log(f"_switch_nav({key})", t0)
 
     def set_farm_running(self, running: bool) -> None:
@@ -718,17 +725,22 @@ class App:
             self.storage.save()
         except Exception as e:
             self._append_log(f"Could not save theme preference: {e}")
-        theme.apply_theme(self.root, self.storage.theme)
-        self.theme_seg_var.set("Dark" if self.storage.theme == "dark" else "Light")
-        self.full_log_box.configure(
-            bg=theme.resolve(theme.CARD),
-            fg=theme.resolve(theme.TEXT_DIM),
-            insertbackground=theme.resolve(theme.TEXT),
-        )
-        self._style_log_tags()
-        if "farm" in self._views:
-            self._views["farm"].on_theme_changed()
-        self.root.update_idletasks()
+        theme.notify_ui_busy(250)
+        theme.freeze_redraw(self.root)
+        try:
+            theme.apply_theme(self.root, self.storage.theme)
+            self.theme_seg_var.set("Dark" if self.storage.theme == "dark" else "Light")
+            self.full_log_box.configure(
+                bg=theme.resolve(theme.CARD),
+                fg=theme.resolve(theme.TEXT_DIM),
+                insertbackground=theme.resolve(theme.TEXT),
+            )
+            self._style_log_tags()
+            if "farm" in self._views:
+                self._views["farm"].on_theme_changed()
+            self.root.update_idletasks()
+        finally:
+            theme.thaw_redraw(self.root)
         _profile_log("toggle_theme", t0)
 
     def _style_log_tags(self, *args: Any, **kwargs: Any) -> Any:
@@ -1062,7 +1074,7 @@ class App:
         urgent = remaining <= 30
         frac = max(0.0, min(1.0, 1.0 - (remaining / period)))
         try:
-            if theme.decorate(self, "event_card_update", time_text=f"in {_format_countdown(remaining)}", fraction=frac, urgent=urgent, period_text=f"every {_format_countdown(period)}"):
+            if theme.decorate(self, "event_card_update", remaining_text=f"in {_format_countdown(remaining)}", fraction=frac, urgent=urgent, period_text=f"every {_format_countdown(period)}"):
                 pass
             else:
                 theme.set_cfg(

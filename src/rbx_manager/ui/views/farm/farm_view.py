@@ -594,12 +594,25 @@ class FarmView(ctk.CTkFrame):
             return
         self.task_seg_var.set(self._task_label())
         val = self._active_task_value()
-        for panel in self._feature_panels.values():
-            panel.frame.grid_forget()
-        if val in self._feature_panels:
-            self._feature_panels[val].frame.grid(row=0, column=0, sticky="nsew")
-        elif self._feature_panels:
-            next(iter(self._feature_panels.values())).frame.grid(row=0, column=0, sticky="nsew")
+        theme.notify_ui_busy(200)
+        scroll_area = getattr(self, "config_area", None)
+        if scroll_area is not None:
+            theme.freeze_redraw(scroll_area)
+        try:
+            for panel in self._feature_panels.values():
+                panel.frame.grid_forget()
+            if val in self._feature_panels:
+                self._feature_panels[val].frame.grid(row=0, column=0, sticky="nsew")
+            elif self._feature_panels:
+                next(iter(self._feature_panels.values())).frame.grid(row=0, column=0, sticky="nsew")
+            if scroll_area is not None:
+                cv = getattr(scroll_area, "_parent_canvas", None)
+                if cv is not None:
+                    cv.yview_moveto(0.0)
+                scroll_area.update_idletasks()
+        finally:
+            if scroll_area is not None:
+                theme.thaw_redraw(scroll_area)
         self._sync_status_group()
         self._refresh_start_button_state()
 

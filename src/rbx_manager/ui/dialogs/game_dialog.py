@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import tkinter as tk
 from tkinter import messagebox
 
 import customtkinter as ctk
 
+from rbx_manager.roblox import launcher
 from rbx_manager.storage.app_storage import SavedGame
 from rbx_manager.ui.themes import base as theme
 from ..widgets.common import _bind_text_context_menus

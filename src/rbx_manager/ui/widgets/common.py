@@ -6,6 +6,8 @@ import os
 import time
 import tkinter as tk
 
+from rbx_manager.ui.themes import base as theme
+
 _PROFILE_ENABLED = os.environ.get("RMM_PROFILE", "").strip() == "1"
 _PROFILE_THRESHOLD_MS = 16.0
 _MAX_MSGS_PER_TICK = 200

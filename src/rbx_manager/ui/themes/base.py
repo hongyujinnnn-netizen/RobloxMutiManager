@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import time
 import tkinter as tk
 from tkinter import font as tkfont
 from typing import Any, Callable
@@ -743,18 +744,159 @@ def set_progress(bar: ctk.CTkProgressBar, value: float, eps: float = 1e-4) -> bo
     return True
 
 
+# ---------------------------------------------------------------------------
+# Win32 atomic redraw helpers & cooperative UI-busy signaling
+# ---------------------------------------------------------------------------
+
+_WM_SETREDRAW = 0x000B
+_RDW_INVALIDATE = 0x0001
+_RDW_ERASE = 0x0004
+_RDW_ALLCHILDREN = 0x0080
+_RDW_UPDATENOW = 0x0100
+_RDW_FRAME = 0x0400
+
+_USER32 = None
+if sys.platform == "win32":
+    try:
+        import ctypes as _ctypes
+
+        _USER32 = _ctypes.windll.user32
+    except Exception:
+        _USER32 = None
+
+_UI_BUSY_UNTIL: float = 0.0
+
+
+def notify_ui_busy(duration_ms: int = 200) -> None:
+    """Signal decorative background animations to yield briefly during transitions/scroll."""
+    global _UI_BUSY_UNTIL
+    until = time.monotonic() + max(0.0, float(duration_ms) / 1000.0)
+    if until > _UI_BUSY_UNTIL:
+        _UI_BUSY_UNTIL = until
+
+
+def is_ui_busy() -> bool:
+    """Return True while a tab switch, task switch, or scroll animation is active."""
+    return time.monotonic() < _UI_BUSY_UNTIL
+
+
+def freeze_redraw(widget: tk.Misc) -> int | None:
+    """Suppress Win32 paint messages for `widget` until `thaw_redraw` is called."""
+    if _USER32 is None:
+        return None
+    try:
+        if not widget.winfo_exists() or not widget.winfo_ismapped():
+            return None
+        hwnd = int(widget.winfo_id())
+        _USER32.SendMessageW(hwnd, _WM_SETREDRAW, 0, 0)
+        return hwnd
+    except Exception:
+        return None
+
+
+def thaw_redraw(
+    widget: tk.Misc,
+    *,
+    target: tk.Misc | None = None,
+    erase: bool = True,
+) -> None:
+    """Re-enable Win32 paint messages on `widget` and atomically repaint `target` (or `widget`)."""
+    if _USER32 is None:
+        return
+    try:
+        if not widget.winfo_exists():
+            return
+        hwnd = int(widget.winfo_id())
+        _USER32.SendMessageW(hwnd, _WM_SETREDRAW, 1, 0)
+        tgt = target if (target is not None and target.winfo_exists()) else widget
+        tgt_hwnd = int(tgt.winfo_id())
+        flags = _RDW_INVALIDATE | _RDW_ALLCHILDREN | _RDW_UPDATENOW
+        if erase:
+            flags |= _RDW_ERASE | _RDW_FRAME
+        _USER32.RedrawWindow(tgt_hwnd, None, None, flags)
+    except Exception:
+        pass
+
+
+def flush_dirty_paint(widget: tk.Misc) -> None:
+    """Flush already-invalidated scroll regions immediately without full erase/invalidate."""
+    if _USER32 is None:
+        return
+    try:
+        if not widget.winfo_exists():
+            return
+        hwnd = int(widget.winfo_id())
+        _USER32.RedrawWindow(hwnd, None, None, _RDW_ALLCHILDREN | _RDW_UPDATENOW)
+    except Exception:
+        pass
+
+
+_SMOOTH_SCROLL_ENTRIES: list[dict[str, Any]] = []
+_SMOOTH_SCROLL_ROOTS: set[int] = set()
+
+
+def stop_all_smooth_scroll() -> None:
+    """Cancel any in-flight smooth scroll animations (e.g. when switching tabs)."""
+    alive: list[dict[str, Any]] = []
+    for entry in _SMOOTH_SCROLL_ENTRIES:
+        sc = entry["scrollable"]
+        try:
+            if not sc.winfo_exists():
+                continue
+        except Exception:
+            continue
+        entry["cancel_anim"]()
+        entry["pending"] = 0.0
+        alive.append(entry)
+    _SMOOTH_SCROLL_ENTRIES[:] = alive
+
+
+def _resolve_wheel_target(root_widget: tk.Misc, event: tk.Event) -> tk.Misc | None:
+    """Prefer the topmost widget directly under the mouse pointer on Windows."""
+    xr = getattr(event, "x_root", None)
+    yr = getattr(event, "y_root", None)
+    if isinstance(xr, int) and isinstance(yr, int) and (xr != 0 or yr != 0):
+        try:
+            under = root_widget.winfo_containing(xr, yr)
+            if under is not None:
+                return under
+        except Exception:
+            pass
+    return getattr(event, "widget", None)
+
+
+def _dispatch_smooth_wheel(root_id: int, root_widget: tk.Misc, event: tk.Event) -> None:
+    target = _resolve_wheel_target(root_widget, event)
+    if target is None:
+        return
+    alive: list[dict[str, Any]] = []
+    handled = False
+    for entry in _SMOOTH_SCROLL_ENTRIES:
+        sc = entry["scrollable"]
+        try:
+            if not sc.winfo_exists():
+                continue
+        except Exception:
+            continue
+        alive.append(entry)
+        if handled or entry["root_id"] != root_id:
+            continue
+        if entry["handle_wheel"](target, event):
+            handled = True
+    _SMOOTH_SCROLL_ENTRIES[:] = alive
+
+
 def enable_smooth_scroll(
     scrollable: ctk.CTkScrollableFrame,
-    px_per_detent: int = 64,
+    px_per_detent: int = 84,
     step_px: int = 1,
 ) -> None:
     """Attach smooth pixel-eased mouse-wheel scrolling to a CTkScrollableFrame.
 
-    Neutralizes CustomTkinter's default coarse wheel handler on this frame so
-    nested child widgets reliably forward wheel events without double-scrolling,
-    resolves the widget under the mouse cursor (so focus elsewhere never blocks
-    scrolling on Windows), respects nested CTkScrollableFrames, and eases
-    scroll deltas smoothly.
+    Neutralizes CustomTkinter's default coarse wheel handler on this frame,
+    routes wheel events through one shared bind_all listener per Tk root,
+    respects nested CTkScrollableFrames, and flushes exposed scroll regions
+    immediately on Windows to eliminate child-HWND text smearing.
     """
     canvas = getattr(scrollable, "_parent_canvas", None)
     parent_frame = getattr(scrollable, "_parent_frame", None)
@@ -777,7 +919,15 @@ def enable_smooth_scroll(
     except Exception:
         pass
 
-    state = {"hovered": False, "pending": 0.0, "after_id": None}
+    root_widget = scrollable.winfo_toplevel()
+    root_id = id(root_widget)
+    state: dict[str, Any] = {
+        "scrollable": scrollable,
+        "root_id": root_id,
+        "hovered": False,
+        "pending": 0.0,
+        "after_id": None,
+    }
 
     def _is_descendant(widget: tk.Misc | None) -> bool:
         """Return True iff `widget` belongs to this scrollable (not a nested scrollable/textbox)."""
@@ -830,59 +980,52 @@ def enable_smooth_scroll(
             return
 
         rem = state["pending"]
-        if abs(rem) < 0.75:
+        if abs(rem) <= 8.0:
+            move = int(round(rem))
+            state["pending"] = 0.0
+        else:
+            step = rem * 0.50
+            if abs(step) < 1.0:
+                step = 1.0 if rem > 0 else -1.0
+            move = int(round(step))
+            if move == 0:
+                move = 1 if rem > 0 else -1
+            state["pending"] = rem - move
+
+        if move == 0:
             state["pending"] = 0.0
             return
 
-        # Exponential ease-out: move 38% of remaining distance per 16ms frame
-        step = rem * 0.38
-        if abs(step) < 1.0:
-            step = 1.0 if rem > 0 else -1.0
-        move = int(round(step))
-        if move == 0:
-            move = 1 if rem > 0 else -1
-        state["pending"] = rem - move
-
+        t0 = time.perf_counter()
+        notify_ui_busy(180)
         try:
             units = move if step_px <= 1 else int(round(move / step_px))
             if units != 0:
                 canvas.yview_scroll(units, "units")
+                canvas.update_idletasks()
+                flush_dirty_paint(canvas)
         except Exception:
             state["pending"] = 0.0
             return
 
-        if abs(state["pending"]) >= 0.75:
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if abs(state["pending"]) > 0.0:
+            delay = max(16, int(elapsed_ms) + 4)
             try:
-                state["after_id"] = scrollable.after(16, _animate)
+                state["after_id"] = scrollable.after(delay, _animate)
             except Exception:
                 state["after_id"] = None
-        else:
-            state["pending"] = 0.0
 
-    def _resolve_target_widget(event: tk.Event) -> tk.Misc | None:
-        """Prefer the widget directly under the mouse pointer on Windows (focus can be elsewhere)."""
-        xr = getattr(event, "x_root", None)
-        yr = getattr(event, "y_root", None)
-        if isinstance(xr, int) and isinstance(yr, int) and (xr != 0 or yr != 0):
-            try:
-                under = scrollable.winfo_containing(xr, yr)
-                if under is not None:
-                    return under
-            except Exception:
-                pass
-        return getattr(event, "widget", None)
-
-    def _on_wheel(event: tk.Event) -> None:
+    def _handle_wheel(target: tk.Misc, event: tk.Event) -> bool:
         try:
             if not scrollable.winfo_exists() or not scrollable.winfo_ismapped():
-                return
-            target = _resolve_target_widget(event)
+                return False
             if not _is_descendant(target):
-                return
+                return False
             if not _can_scroll():
-                return
+                return False
         except Exception:
-            return
+            return False
 
         if getattr(event, "num", None) == 4:
             delta_px = -float(px_per_detent)
@@ -891,7 +1034,7 @@ def enable_smooth_scroll(
         else:
             raw_delta = getattr(event, "delta", 0) or 0
             if raw_delta == 0:
-                return
+                return False
             if sys.platform == "darwin":
                 delta_px = -float(raw_delta) * 12.0
             else:
@@ -906,6 +1049,7 @@ def enable_smooth_scroll(
 
         if state["after_id"] is None:
             _animate()
+        return True
 
     def _on_enter(_e: tk.Event) -> None:
         state["hovered"] = True
@@ -916,34 +1060,57 @@ def enable_smooth_scroll(
     def _on_destroy(event: tk.Event) -> None:
         if event.widget is scrollable:
             _cancel_anim()
+            if state in _SMOOTH_SCROLL_ENTRIES:
+                _SMOOTH_SCROLL_ENTRIES.remove(state)
+        elif event.widget is root_widget:
+            _SMOOTH_SCROLL_ROOTS.discard(root_id)
+
+    state["cancel_anim"] = _cancel_anim
+    state["handle_wheel"] = _handle_wheel
+    _SMOOTH_SCROLL_ENTRIES.append(state)
 
     parent_frame.bind("<Enter>", _on_enter, add="+")
     parent_frame.bind("<Leave>", _on_leave, add="+")
     scrollable.bind("<Destroy>", _on_destroy, add="+")
-    if "linux" in sys.platform:
-        scrollable.bind_all("<Button-4>", _on_wheel, add="+")
-        scrollable.bind_all("<Button-5>", _on_wheel, add="+")
-    else:
-        scrollable.bind_all("<MouseWheel>", _on_wheel, add="+")
-    setattr(scrollable, "_smooth_scroll_handler", _on_wheel)
+    if root_id not in _SMOOTH_SCROLL_ROOTS:
+        _SMOOTH_SCROLL_ROOTS.add(root_id)
+        root_widget.bind("<Destroy>", _on_destroy, add="+")
+        if "linux" in sys.platform:
+            root_widget.bind_all(
+                "<Button-4>", lambda e, rid=root_id, rw=root_widget: _dispatch_smooth_wheel(rid, rw, e), add="+"
+            )
+            root_widget.bind_all(
+                "<Button-5>", lambda e, rid=root_id, rw=root_widget: _dispatch_smooth_wheel(rid, rw, e), add="+"
+            )
+        else:
+            root_widget.bind_all(
+                "<MouseWheel>", lambda e, rid=root_id, rw=root_widget: _dispatch_smooth_wheel(rid, rw, e), add="+"
+            )
+    setattr(scrollable, "_smooth_scroll_handler", lambda e: _handle_wheel(_resolve_wheel_target(root_widget, e) or e.widget, e))
 
 
 def prewarm_icons() -> int:
     """Render commonly used vector icons into _ICON_CACHE to prevent first-use hitches."""
     specs: list[tuple[str, tuple[str, str] | str, int]] = [
-        # Sidebar nav icons (active & inactive)
+        # Sidebar nav icons (active, seasonal white & inactive)
         ("nav_accounts", TEXT_DIM, 16),
         ("nav_accounts", BLUE_FG, 16),
+        ("nav_accounts", "#FFFFFF", 16),
         ("nav_farm", TEXT_DIM, 16),
         ("nav_farm", BLUE_FG, 16),
+        ("nav_farm", "#FFFFFF", 16),
         ("nav_friends", TEXT_DIM, 16),
         ("nav_friends", BLUE_FG, 16),
+        ("nav_friends", "#FFFFFF", 16),
         ("nav_saved", TEXT_DIM, 16),
         ("nav_saved", BLUE_FG, 16),
+        ("nav_saved", "#FFFFFF", 16),
         ("nav_activity", TEXT_DIM, 16),
         ("nav_activity", BLUE_FG, 16),
+        ("nav_activity", "#FFFFFF", 16),
         ("nav_settings", TEXT_DIM, 16),
         ("nav_settings", BLUE_FG, 16),
+        ("nav_settings", "#FFFFFF", 16),
         # Command bar & toolbars
         ("chevron_down", TEXT_DIM, 13),
         ("chevron_down", "#FFFFFF", 13),

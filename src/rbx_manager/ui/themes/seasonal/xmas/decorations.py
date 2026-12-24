@@ -2354,7 +2354,7 @@ class SnowfallEventCard(ctk.CTkFrame):
     """
 
     _ALPHA_LEVELS: tuple[float, ...] = (0.18, 0.38, 0.58, 0.78, 1.0)
-    _FRAME_MS: int = 40  # ~25 FPS smooth snowfall
+    _FRAME_MS: int = 45  # ~22 FPS gentle snowfall with low main-thread load
 
     def __init__(
         self,
@@ -2750,6 +2750,15 @@ class SnowfallEventCard(ctk.CTkFrame):
             top = self.winfo_toplevel()
             if top.state() == "iconic" or not self.winfo_viewable():
                 self._anim_after = self.after(250, self._animate_tick)
+                return
+        except Exception:
+            pass
+
+        # Yield cleanly while the user is switching tabs or scrolling
+        try:
+            from rbx_manager.ui.themes import base as _theme_base
+            if _theme_base.is_ui_busy():
+                self._anim_after = self.after(60, self._animate_tick)
                 return
         except Exception:
             pass
