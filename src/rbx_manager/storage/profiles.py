@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from core.models import ActionType, AppSettings, FarmRule, MatchMode
+from rbx_manager.models import ActionType, AppSettings, FarmRule, MatchMode
 from rbx_manager.features import registry as feature_registry
 from rbx_manager.storage.paths import get_profiles_dir
 

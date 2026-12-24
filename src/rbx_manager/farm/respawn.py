@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from rbx_manager.platform.input_controller import RobloxInputController
-from core.models import RespawnHotkeyConfig
+from rbx_manager.models import RespawnHotkeyConfig
 from rbx_manager.platform.window_manager import is_any_roblox_focused
 
 

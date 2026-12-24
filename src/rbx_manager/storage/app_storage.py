@@ -22,7 +22,7 @@ import win32timezone  # noqa: F401  # needed by CredRead (LastWritten) in PyInst
 
 from rbx_manager.platform.hotkey_registry import HotkeyConfig
 from rbx_manager.storage.paths import get_app_dir
-from core.models import RespawnHotkeyConfig
+from rbx_manager.models import RespawnHotkeyConfig
 
 # Legacy path (v1) next to the script/.exe, used only for one-time migration.
 _APP_DIR = get_app_dir()

@@ -44,11 +44,6 @@ def collect_patch_files(project_root: Path = ROOT) -> list[tuple[Path, str]]:
         if p.is_file():
             files.append((p, fname))
 
-    core_dir = project_root / "core"
-    if core_dir.is_dir():
-        for py in sorted(core_dir.glob("*.py")):
-            files.append((py, f"core/{py.name}"))
-
     pkg_dir = project_root / "src" / "rbx_manager"
     if pkg_dir.is_dir():
         src_root = project_root / "src"

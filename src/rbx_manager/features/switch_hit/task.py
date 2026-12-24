@@ -15,7 +15,7 @@ import numpy as np
 from PIL import Image
 
 from rbx_manager.vision.hotbar import compute_scaled_hotbar, detect_hotbar_from_frame, get_slot_screen_point
-from core.models import (
+from rbx_manager.models import (
     HOTBAR_KEYS,
     ActionType,
     AppSettings,

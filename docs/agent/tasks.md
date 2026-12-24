@@ -1,6 +1,6 @@
 # Refactor: Project Restructure (Feature-Based, Easy Removal)
 
-> Status: **Planned**
+> Status: **Completed (Phases 0–9)**
 > Created: 2026-12-24  ·  Previous feature (Christmas UI Theme) archived in [`tasks_done_xmas_theme.md`](tasks_done_xmas_theme.md)
 
 ---
@@ -281,9 +281,9 @@ Same for Christmas: delete `ui/themes/seasonal/xmas/` + its registry line (and `
 - [x] Move `tests/test_theme_xmas.py`
 
 ### Phase 9: Tests & Docs
-- [ ] Final test layout: `tests/unit/`, `tests/features/<id>/`
-- [ ] Update README "Project Structure" + "Architecture Overview"
-- [ ] Add `docs/adding_a_feature.md` and `docs/removing_a_feature.md`
+- [x] Final test layout: `tests/unit/`, `tests/features/<id>/`
+- [x] Update README "Project Structure" + "Architecture Overview"
+- [x] Add `docs/adding_a_feature.md` and `docs/removing_a_feature.md`
 
 ---
 
@@ -307,12 +307,12 @@ Use this only if Auto Mine must go before Phase 3. Order keeps the app runnable 
 
 ## 6. Acceptance Criteria
 
-- [ ] Removing a feature = delete its folder + 1 registry line + its tests; no other file edits
-- [ ] `platform/`, `vision/`, `farm/`, `ui/` contain zero imports of `features.*`
-- [ ] Features don't import each other
-- [ ] Old `data/` profiles and stats from previous versions load without errors
-- [ ] All existing tests pass; `.exe` build and hot-patch publish workflows succeed
-- [ ] No source file > ~800 lines (except generated/asset-like code)
+- [x] Removing a feature = delete its folder + 1 registry line + its tests; no other file edits
+- [x] `platform/`, `vision/`, `farm/`, `ui/` contain zero imports of `features.*`
+- [x] Features don't import each other
+- [x] Old `data/` profiles and stats from previous versions load without errors
+- [x] All existing tests pass; `.exe` build and hot-patch publish workflows succeed
+- [ ] No source file > ~800 lines (except generated/asset-like code) — tracked as warnings by `tests/unit/test_architecture.py::test_file_size_warning_report` (13 legacy files moved verbatim remain > 800 lines)
 
 ---
 

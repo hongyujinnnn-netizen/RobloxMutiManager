@@ -9,7 +9,7 @@ from pynput import keyboard
 
 from rbx_manager.platform.hotkey_registry import HotkeyBinding, HotkeyConfig
 from rbx_manager.platform.hotkeys import ArmedBinding, GlobalHotkeyManager, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED
-from core.models import AppSettings, RespawnHotkeyConfig
+from rbx_manager.models import AppSettings, RespawnHotkeyConfig
 from rbx_manager.farm.respawn import RespawnService
 from rbx_manager.farm.controller import FarmController
 from rbx_manager.storage.app_storage import Storage

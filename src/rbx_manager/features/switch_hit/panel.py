@@ -8,7 +8,7 @@ from typing import Any
 import customtkinter as ctk
 
 from rbx_manager.ui.themes import base as theme
-from core.models import HOTBAR_KEYS
+from rbx_manager.models import HOTBAR_KEYS
 from rbx_manager.farm.base import PanelContext
 from rbx_manager.features.switch_hit.config import (
     HIT_MODE_LABELS,

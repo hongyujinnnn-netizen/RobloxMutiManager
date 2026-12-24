@@ -7,7 +7,7 @@ import ctypes.wintypes as wintypes
 import os
 from dataclasses import dataclass
 
-from core.models import Rect
+from rbx_manager.models import Rect
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32

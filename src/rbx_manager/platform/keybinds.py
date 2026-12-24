@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable
 
-from core.models import AppSettings, FarmRule, HOTBAR_KEYS
+from rbx_manager.models import AppSettings, FarmRule, HOTBAR_KEYS
 
 
 @dataclass(frozen=True)

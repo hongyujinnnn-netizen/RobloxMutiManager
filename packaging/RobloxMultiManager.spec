@@ -17,8 +17,6 @@ app_builtin_datas = [
     for f in APP_TOP_FILES
     if (ROOT / f).is_file()
 ]
-for core_py in sorted((ROOT / 'core').glob('*.py')):
-    app_builtin_datas.append((str(core_py), 'app_builtin/core'))
 src_root = ROOT / 'src'
 for pkg_py in sorted((src_root / 'rbx_manager').rglob('*.py')):
     if '__pycache__' in pkg_py.parts:
@@ -62,11 +60,15 @@ a = Analysis(
     datas=datas,
     hiddenimports=[
         # Win32 / DPAPI / Credential Manager
+        'win32api',
         'win32cred',
         'win32crypt',
         'win32timezone',
         'pywintypes',
         # UI / Imaging
+        'tkinter',
+        'tkinter.messagebox',
+        'tkinter.filedialog',
         'customtkinter',
         'PIL',
         'PIL.Image',
@@ -93,6 +95,7 @@ a = Analysis(
         'pynput.mouse._win32',
         # Stdlib modules used by dynamically loaded app code
         'webbrowser',
+        'winreg',
         'zipfile',
         'hashlib',
         'shutil',

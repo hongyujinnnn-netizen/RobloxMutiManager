@@ -563,7 +563,7 @@ def test_rejects_falling_snowflake_and_cyan_drop_in_motion() -> None:
 
 def test_engine_switch_hit_starts_runs_updates_and_stops_without_deadlock() -> None:
     from unittest.mock import MagicMock
-    from core.models import AppSettings
+    from rbx_manager.models import AppSettings
     from rbx_manager.farm.engine import FarmEngine
 
     ctrl = MagicMock()

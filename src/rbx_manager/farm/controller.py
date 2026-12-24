@@ -107,7 +107,7 @@ class FarmController:
             import rbx_manager.platform.capture as core_capture
             import rbx_manager.platform.window_manager as core_wm
             import rbx_manager.storage.profiles as core_storage
-            from core.models import AppSettings
+            from rbx_manager.models import AppSettings
             from rbx_manager.farm.engine import FarmEngine
             from rbx_manager.farm.stats import FarmStatsStore
             from rbx_manager.features import registry as feature_registry

@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from core.models import HOTBAR_KEYS
+from rbx_manager.models import HOTBAR_KEYS
 
 
 class HitMode(str, Enum):

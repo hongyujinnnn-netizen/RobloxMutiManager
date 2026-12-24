@@ -6,7 +6,7 @@ import mss
 import numpy as np
 from PIL import Image, ImageGrab
 
-from core.models import Rect, ScanTarget
+from rbx_manager.models import Rect, ScanTarget
 from rbx_manager.platform.window_manager import (
     find_roblox_window,
     get_primary_screen_rect,

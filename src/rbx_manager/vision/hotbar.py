@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 from PIL import Image
 
-from core.models import HOTBAR_KEYS, Rect
+from rbx_manager.models import HOTBAR_KEYS, Rect
 
 # Reference 1600x900 hotbar defaults matching Roblox 10-slot bottom bar
 DEFAULT_REF_WIDTH = 1600

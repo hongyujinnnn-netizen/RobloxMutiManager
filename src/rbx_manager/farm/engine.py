@@ -14,7 +14,7 @@ import mss
 from PIL import Image
 
 from rbx_manager.vision.matcher import VisualMatcher
-from core.models import HOTBAR_KEYS, AppSettings, FarmRule
+from rbx_manager.models import HOTBAR_KEYS, AppSettings, FarmRule
 from rbx_manager.farm.base import FarmTask, TaskContext
 from rbx_manager.features import registry as feature_registry
 from rbx_manager.platform.capture import bgr_to_pil, capture_region_bgr, resolve_scan_rect

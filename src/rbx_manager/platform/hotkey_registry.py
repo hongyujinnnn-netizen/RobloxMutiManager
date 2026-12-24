@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from rbx_manager.platform.keybinds import display_binding, normalize_binding
-from core.models import RespawnHotkeyConfig
+from rbx_manager.models import RespawnHotkeyConfig
 
 
 @dataclass(frozen=True)

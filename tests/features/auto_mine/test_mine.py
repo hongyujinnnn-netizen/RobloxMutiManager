@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from core.models import (
+from rbx_manager.models import (
     AppSettings,
     Rect,
 )

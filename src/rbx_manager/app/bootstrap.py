@@ -19,7 +19,7 @@ import sys
 import traceback
 
 # Compiled into the frozen .exe; bump only when requirements.txt changes.
-EMBEDDED_RUNTIME_VERSION = "1.0.0"
+EMBEDDED_RUNTIME_VERSION = "2.0.0"
 MAX_BOOT_ATTEMPTS = 2
 _VER_RE = re.compile(r"APP_VERSION\s*(?::\s*str\s*)?=\s*[\"']([^\"']+)[\"']")
 _SEMVER_RE = re.compile(r"^[vV]?\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?")

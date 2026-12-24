@@ -7,7 +7,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from core.models import FarmRule, MatchMode, MatchResult, Rect
+from rbx_manager.models import FarmRule, MatchMode, MatchResult, Rect
 from rbx_manager.storage.paths import resolve_template_path
 
 

@@ -59,34 +59,46 @@ A modern Windows desktop application built with Python and **CustomTkinter** for
 
 ```mermaid
 flowchart TD
-    Boot["bootstrap.py (Thin Runtime .exe)"] -->|"Loads verified patch or app_builtin"| Main["main.py (DPI, Mutex, Storage, Boot)"]
-    Main --> Mutex["mutex.py (ROBLOX_singletonMutex)"]
-    Main --> Storage["storage.py (accounts.json + DPAPI cookies.vault)"]
-    Main --> UI["ui.py + theme.py (CustomTkinter Desktop UI)"]
+    Boot["src/rbx_manager/app/bootstrap.py (Thin Runtime .exe)"] -->|"Loads verified patch or app_builtin"| Main["main.py -> rbx_manager/app/main.py (DPI, Mutex, Storage, Boot)"]
+    Main --> Mutex["app/single_instance.py (ROBLOX_singletonMutex)"]
+    Main --> Storage["storage/app_storage.py (accounts.json + DPAPI cookies.vault)"]
+    Main --> Shell["ui/app_shell.py (CustomTkinter Desktop UI)"]
 
-    UI --> Launch["launcher.py + roblox_api.py (Auth Tickets, Fast Hop, Friends, Win32 PIDs)"]
-    UI --> FarmView["farm_view.py (Farm UI Panel)"]
-    UI --> Updater["core/updater.py (SHA-256 Hot-Patch / EXE Updater)"]
+    Shell --> Views["ui/views/* (Accounts, Friends, Servers, Activity, Settings)"]
+    Shell --> Dialogs["ui/dialogs/* + ui/widgets/*"]
+    Shell --> ThemeReg["ui/themes/registry.py (Light / Dark / Seasonal Themes)"]
+    ThemeReg --> XmasTheme["ui/themes/seasonal/xmas/ (isolated)"]
+    Shell --> Launch["ui/launch_controller.py -> roblox/api.py + roblox/launcher.py"]
+    Shell --> Updater["updater/updater.py (SHA-256 Hot-Patch / EXE Updater)"]
 
-    FarmView --> FarmCtrl["farm_controller.py (Thread-Safe Adapter)"]
-    FarmCtrl --> Engine["core/engine.py (FarmEngine)"]
-    FarmCtrl --> Hotkeys["core/hotkeys.py + hotkey_registry.py + keybinds.py"]
-    UI --> Respawn["core/respawn.py (Fast Esc -> R -> Enter)"]
+    Views --> FarmView["ui/views/farm/ (generic FarmView, TargetCard, StatusPanel)"]
+    FarmView --> FarmCtrl["farm/controller.py (Thread-Safe Adapter)"]
+    FarmCtrl --> Engine["farm/engine.py (Generic Lifecycle Runner)"]
+    FarmCtrl --> Hotkeys["platform/hotkeys.py + hotkey_registry.py + keybinds.py"]
+    Shell --> Respawn["farm/respawn.py (Fast Esc -> R -> Enter)"]
 
-    Engine --> Vision["Vision: capture.py, fishing.py, mining.py, hunt.py, navigation.py, hotbar.py, matcher.py"]
-    Engine --> Input["core/input_controller.py (Win32 SendInput Scan Codes)"]
-    Engine --> WinMgr["core/window_manager.py (HWND / PID Focus & Rects)"]
+    Engine --> FeatReg["features/registry.py (the only feature on/off switch)"]
+    FarmView --> FeatReg
+    FeatReg --> SH["features/switch_hit/"]
+    FeatReg --> FI["features/fishing/"]
+    FeatReg --> AM["features/auto_mine/"]
+
+    SH --> Shared["Shared: vision/, platform/, farm/base.py, models.py"]
+    FI --> Shared
+    AM --> Shared
 ```
+
+See [`docs/adding_a_feature.md`](docs/adding_a_feature.md) and [`docs/removing_a_feature.md`](docs/removing_a_feature.md) for plugin conventions.
 
 ---
 
 ## How It Works
 
-1. **Singleton Mutex (`mutex.py`)**: On startup, Roblox checks whether the named Windows mutex `ROBLOX_singletonMutex` already exists. By creating and holding this mutex first, every Roblox client launched afterward sees an existing owner and stays open instead of closing older instances.
-2. **Authentication Ticket (`roblox_api.py`)**: For each account launch, the app reuses a pooled HTTP keep-alive session and cached `x-csrf-token` to request a one-time `rbx-authentication-ticket` using the account's `.ROBLOSECURITY` cookie. The raw cookie is never passed on the command line or written to URLs.
-3. **Protocol / Direct Launch (`launcher.py`)**: Builds a `roblox-player:` launch payload (`RequestGame` or `RequestGameJob` for a specific `jobId`) and launches `RobloxPlayerBeta.exe` directly (resolved from the Windows Registry) or via the `roblox-player:` URI handler.
-4. **Process & Window Correlation (`launcher.py`, `core/window_manager.py`)**: Tracks `RobloxPlayerBeta.exe` PIDs via Win32 `CreateToolhelp32Snapshot` and filters out `--launch-to-tray` and `--crashhandler` processes via `NtQueryInformationProcess`, correlating windows for live status, targeting, and focus checks.
-5. **Hardware Scan-Code Input & Vision (`core/`)**: Because Roblox Player uses DirectInput/RawInput, `core/input_controller.py` sends Win32 `SendInput` hardware scan codes (`KEYEVENTF_SCANCODE`) and a 1 px mouse wiggle before clicks, paired with high-speed `mss` screen capture and OpenCV/NumPy detectors.
+1. **Singleton Mutex (`src/rbx_manager/app/single_instance.py`)**: On startup, Roblox checks whether the named Windows mutex `ROBLOX_singletonMutex` already exists. By creating and holding this mutex first, every Roblox client launched afterward sees an existing owner and stays open instead of closing older instances.
+2. **Authentication Ticket (`src/rbx_manager/roblox/api.py`)**: For each account launch, the app reuses a pooled HTTP keep-alive session and cached `x-csrf-token` to request a one-time `rbx-authentication-ticket` using the account's `.ROBLOSECURITY` cookie. The raw cookie is never passed on the command line or written to URLs.
+3. **Protocol / Direct Launch (`src/rbx_manager/roblox/launcher.py`)**: Builds a `roblox-player:` launch payload (`RequestGame` or `RequestGameJob` for a specific `jobId`) and launches `RobloxPlayerBeta.exe` directly (resolved from the Windows Registry) or via the `roblox-player:` URI handler.
+4. **Process & Window Correlation (`src/rbx_manager/roblox/launcher.py`, `src/rbx_manager/platform/window_manager.py`)**: Tracks `RobloxPlayerBeta.exe` PIDs via Win32 `CreateToolhelp32Snapshot` and filters out `--launch-to-tray` and `--crashhandler` processes via `NtQueryInformationProcess`, correlating windows for live status, targeting, and focus checks.
+5. **Hardware Scan-Code Input & Vision (`src/rbx_manager/platform/`, `src/rbx_manager/vision/`)**: Because Roblox Player uses DirectInput/RawInput, `platform/input_controller.py` sends Win32 `SendInput` hardware scan codes (`KEYEVENTF_SCANCODE`) and a 1 px mouse wiggle before clicks, paired with high-speed `mss` screen capture and OpenCV/NumPy detectors.
 
 ---
 
@@ -222,13 +234,13 @@ Open **Settings → Appearance** to switch between **Light**, **Dark**, and **�
 
 Open **Settings → App Update** to check your current App & Runtime versions, toggle **Auto-check for updates on startup**, or click **Check for updates** and **Update & Restart**.
 
-- **Fast Python patches (no `.exe` rebuild):** Most updates ship a `~150 KB` `app_patch_<version>.zip` downloaded over HTTPS from allowlisted GitHub hosts, verified by SHA-256 and Zip-Slip checks, and loaded by the thin `.exe` bootstrapper (`bootstrap.py`) from `%LOCALAPPDATA%\RobloxMultiManager\updates\`. Your `accounts.json` and `cookies.vault` are never touched, and any patch that fails to start cleanly automatically rolls back to the previous working version.
+- **Fast Python patches (no `.exe` rebuild):** Most updates ship a `~150 KB` `app_patch_<version>.zip` downloaded over HTTPS from allowlisted GitHub hosts, verified by SHA-256 and Zip-Slip checks, and loaded by the thin `.exe` bootstrapper ([`src/rbx_manager/app/bootstrap.py`](src/rbx_manager/app/bootstrap.py)) from `%LOCALAPPDATA%\RobloxMultiManager\updates\`. Your `accounts.json` and `cookies.vault` are never touched, and any patch that fails to start cleanly automatically rolls back to the previous working version.
 - **Publishing a new Python update (developer):**
-  1. Bump `APP_VERSION` in [`version.py`](version.py) (e.g. `"1.1.0"`).
-  2. Commit and push a `v*` tag: `git tag v1.1.0 && git push origin main --tags`.
-  3. GitHub Actions ([`.github/workflows/publish-patch.yml`](.github/workflows/publish-patch.yml)) builds `app_patch_1.1.0.zip` + `update_manifest.json` in ~15 seconds and publishes the GitHub Release (or run `python scripts/build_patch.py` locally).
-- **Publishing a new Runtime `.exe` (only when `requirements.txt` changes):**
-  1. Bump both `RUNTIME_VERSION` (in [`version.py`](version.py) and `EMBEDDED_RUNTIME_VERSION` in [`bootstrap.py`](bootstrap.py)) and `APP_VERSION`.
+  1. Bump `APP_VERSION` in [`src/rbx_manager/app/version.py`](src/rbx_manager/app/version.py) (e.g. `"2.0.1"`).
+  2. Commit and push a `v*` tag: `git tag v2.0.1 && git push origin main --tags`.
+  3. GitHub Actions ([`.github/workflows/publish-patch.yml`](.github/workflows/publish-patch.yml)) builds `app_patch_2.0.1.zip` + `update_manifest.json` in ~15 seconds and publishes the GitHub Release (or run `python scripts/build_patch.py` locally).
+- **Publishing a new Runtime `.exe` (only when `requirements.txt` or runtime layout changes):**
+  1. Bump both `RUNTIME_VERSION` (in [`src/rbx_manager/app/version.py`](src/rbx_manager/app/version.py) and `EMBEDDED_RUNTIME_VERSION` in [`src/rbx_manager/app/bootstrap.py`](src/rbx_manager/app/bootstrap.py)) and `APP_VERSION`.
   2. Push a `runtime-v*` tag to trigger [`.github/workflows/build-exe.yml`](.github/workflows/build-exe.yml) (or run PyInstaller locally with [`packaging/RobloxMultiManager.spec`](packaging/RobloxMultiManager.spec)).
 
 ---
@@ -275,9 +287,9 @@ Sensitive credentials and non-sensitive configuration are strictly separated und
 
 Roblox occasionally updates its client startup behavior:
 
-- **Mutex name changed:** Update `MUTEX_NAME` in [`mutex.py`](mutex.py). You can inspect the active `Mutant` handle on `RobloxPlayerBeta.exe` using Sysinternals **Process Explorer** (*View → Lower Pane → Handles*).
-- **Launch URL format changed:** Inspect `build_launch_url()` in [`launcher.py`](launcher.py) and compare it against a live `RobloxPlayerBeta.exe` command line (visible in Task Manager → *Details* → *Command line* column, or Process Explorer) when launching a game from the Roblox website.
-- **Auth ticket endpoint/headers changed:** Check `get_csrf_token()` and `get_auth_ticket()` in [`roblox_api.py`](roblox_api.py) if Roblox rejects ticket requests.
+- **Mutex name changed:** Update `MUTEX_NAME` in [`src/rbx_manager/app/single_instance.py`](src/rbx_manager/app/single_instance.py). You can inspect the active `Mutant` handle on `RobloxPlayerBeta.exe` using Sysinternals **Process Explorer** (*View → Lower Pane → Handles*).
+- **Launch URL format changed:** Inspect `build_launch_url()` in [`src/rbx_manager/roblox/launcher.py`](src/rbx_manager/roblox/launcher.py) and compare it against a live `RobloxPlayerBeta.exe` command line (visible in Task Manager → *Details* → *Command line* column, or Process Explorer) when launching a game from the Roblox website.
+- **Auth ticket endpoint/headers changed:** Check `get_csrf_token()` and `get_auth_ticket()` in [`src/rbx_manager/roblox/api.py`](src/rbx_manager/roblox/api.py) if Roblox rejects ticket requests.
 
 ---
 
@@ -285,42 +297,92 @@ Roblox occasionally updates its client startup behavior:
 
 ```text
 Muti_Roblox/
-├── bootstrap.py               # Thin .exe entry point & auto-rollback hot-patch loader
-├── main.py                    # DPI setup, platform/install checks, mutex claim, storage load, UI boot
-├── ui.py                      # Main CustomTkinter UI (Accounts, Join friends, Saved servers, Activity, Settings)
-├── theme.py                   # Light/Dark/Christmas design tokens, Windows dark title bar, Pillow icons & smooth scroll
-├── theme_xmas.py              # Procedural Pillow Christmas decorations (garland, snow caps, holly, Santa hats, candy bar)
-├── farm_view.py               # Farm tab UI (Switch Hit, Fishing, Auto Mine, safety & live telemetry)
-├── farm_controller.py         # Thread-safe adapter between Farm UI, FarmEngine, and global hotkeys
-├── mutex.py                   # Win32 CreateMutexW / ReleaseMutex wrapper for ROBLOX_singletonMutex
-├── roblox_api.py              # Pooled Roblox API client (CSRF cache, auth tickets, server probing, friends, games)
-├── launcher.py                # Place ID parser, direct/URI launcher, Win32 PID & log session tracking
-├── storage.py                 # Split storage: accounts.json + DPAPI cookies.vault + Credential Manager key
-├── version.py                 # App & runtime semver metadata and GitHub release URLs
-├── packaging/RobloxMultiManager.spec  # Thin-runtime PyInstaller build specification
-├── requirements.txt           # Python dependencies (requests, pywin32, customtkinter, pillow, mss, numpy, opencv-python, pynput)
-├── core/
-│   ├── engine.py              # Multi-threaded FarmEngine orchestrator
-│   ├── models.py              # Dataclasses & configs (SwitchHit, Fishing, AutoMine, FarmRule, AppSettings)
-│   ├── navigation.py          # 160x90 ObstacleMap, MonsterDetector, WallStuckHelper, No-Go Landmark avoidance
-│   ├── hunt.py                # Offline-testable Auto Monster HuntStateMachine
-│   ├── mining.py              # Single-frame OreDetector & MineStateMachine
-│   ├── fishing.py             # ClickFastDetector, failure banner & item detectors, Windows WinRT OCR worker
-│   ├── hotbar.py              # Roblox bottom hotbar geometry scaling & slot-digit auto-detection
-│   ├── matcher.py             # OpenCV template matching & RGB color blob matcher
-│   ├── capture.py             # Fast thread-local mss screen capture with Pillow fallback
-│   ├── input_controller.py    # Win32 SendInput DirectInput hardware scan-code keyboard & mouse controller
-│   ├── window_manager.py      # Roblox HWND/PID detection, focus helpers & multi-monitor client rects
-│   ├── hotkey_registry.py     # Central registry & persistence for all configurable hotkey actions
-│   ├── hotkeys.py             # pynput global hotkey engine (press, tap, chord, double-press)
-│   ├── keybinds.py            # Key normalization & automatic conflict/overlap validator
-│   ├── respawn.py             # Fast Respawn service (Esc -> R -> Enter scan-code sequence)
-│   ├── updater.py             # Hybrid in-app updater (HTTPS allowlist, SHA-256, Zip-Slip guard, rollback)
-│   ├── storage.py             # Farm profile JSON load/save
-│   └── paths.py               # Active app directory, asset & template path resolution
-├── data/profiles/             # Persisted Farm profiles (farm_default.json)
-├── scripts/build_patch.py     # Builds app_patch_<version>.zip and update_manifest.json
-├── assets/                    # Application icons and logos (icon.ico, logo.png, header_logo.png)
-├── .github/workflows/         # GitHub Actions CI/CD (publish-patch.yml, build-exe.yml)
-└── tests/                     # 8 pytest suites + offline video/image detector replay harnesses & fixtures
+├── .github/workflows/             # GitHub Actions CI/CD (build-exe.yml, publish-patch.yml)
+├── assets/                        # Application icons and logos (icon.ico, logo.png, header_logo.png)
+├── data/                          # Persisted Farm profiles (farm_default.json), templates, farm_stats.json
+├── docs/
+│   ├── adding_a_feature.md        # Guide for adding a new feature plugin
+│   ├── removing_a_feature.md      # Guide for removing a feature, theme, or event landmark pack
+│   └── agent/                     # Refactor plan, archived task notes, and design references
+├── packaging/
+│   └── RobloxMultiManager.spec    # Thin-runtime PyInstaller build specification
+├── scripts/
+│   └── build_patch.py             # Builds app_patch_<version>.zip and update_manifest.json
+├── src/
+│   └── rbx_manager/
+│       ├── __init__.py
+│       ├── models.py              # Shared dataclasses (FarmRule, AppSettings, RespawnHotkeyConfig, Rect, MatchResult)
+│       ├── app/
+│       │   ├── __init__.py
+│       │   ├── bootstrap.py       # Thin .exe entry point & auto-rollback hot-patch loader
+│       │   ├── main.py            # DPI setup, platform checks, mutex claim, storage load, UI boot
+│       │   ├── single_instance.py # Win32 CreateMutexW / ReleaseMutex wrapper for ROBLOX_singletonMutex
+│       │   └── version.py         # App & runtime semver metadata and GitHub release URLs
+│       ├── farm/
+│       │   ├── __init__.py
+│       │   ├── base.py            # Feature plugin contracts (FarmFeature, FarmTask, FeaturePanel, contexts)
+│       │   ├── controller.py      # Thread-safe adapter between Farm UI, FarmEngine, and global hotkeys
+│       │   ├── engine.py          # Generic multi-threaded FarmEngine lifecycle runner
+│       │   ├── respawn.py         # Fast Respawn service (Esc -> R -> Enter scan-code sequence)
+│       │   └── stats.py           # Generic stats store with per-feature JSON sections
+│       ├── features/
+│       │   ├── __init__.py
+│       │   ├── registry.py        # Central feature registry (only on/off switch for game features)
+│       │   ├── auto_mine/         # __init__, config, detector, state_machine, task, panel
+│       │   ├── fishing/           # __init__, config, detector, stats, task, panel
+│       │   └── switch_hit/        # __init__, config, hunt, stats, task, panel
+│       ├── platform/
+│       │   ├── __init__.py
+│       │   ├── capture.py         # Thread-local mss screen capture with Pillow fallback
+│       │   ├── hotkey_registry.py # Central registry & persistence for configurable hotkey actions
+│       │   ├── hotkeys.py         # pynput global hotkey engine (press, tap, chord, double-press)
+│       │   ├── input_controller.py # Win32 SendInput hardware scan-code keyboard & mouse controller
+│       │   ├── keybinds.py        # Key normalization & automatic conflict/overlap validator
+│       │   └── window_manager.py  # Roblox HWND/PID detection, focus helpers & client rects
+│       ├── roblox/
+│       │   ├── __init__.py
+│       │   ├── api.py             # Pooled Roblox API client (CSRF, auth tickets, probing, friends, games)
+│       │   └── launcher.py        # Place ID parser, direct/URI launcher, Win32 PID & log tracking
+│       ├── storage/
+│       │   ├── __init__.py
+│       │   ├── app_storage.py     # accounts.json + DPAPI cookies.vault + Credential Manager key
+│       │   ├── paths.py           # Active app directory, asset & template path resolution
+│       │   └── profiles.py        # Farm profile JSON load/save with per-feature sections
+│       ├── ui/
+│       │   ├── __init__.py
+│       │   ├── app_shell.py       # Main window, sidebar, routing, toasts, event timer
+│       │   ├── launch_controller.py # Account launch, hop, rejoin, and status orchestration
+│       │   ├── dialogs/           # account_dialog, game_dialog, save_server_dialog
+│       │   ├── themes/
+│       │   │   ├── __init__.py
+│       │   │   ├── base.py        # Light/Dark tokens, ThemeSpec hooks, icons & smooth scroll
+│       │   │   ├── registry.py    # Central theme registry (fallback to Dark)
+│       │   │   └── seasonal/xmas/ # __init__, apply, decorations, tokens (isolated seasonal theme)
+│       │   ├── views/
+│       │   │   ├── accounts.py, activity.py, friends.py, saved_servers.py
+│       │   │   ├── settings.py, settings_hotkeys.py, settings_updates.py
+│       │   │   └── farm/          # farm_view, target_card, status_panel (generic containers)
+│       │   └── widgets/           # common, floating_menu, tooltip
+│       ├── updater/
+│       │   ├── __init__.py
+│       │   └── updater.py         # Hybrid in-app updater (HTTPS allowlist, SHA-256, Zip-Slip, rollback)
+│       └── vision/
+│           ├── __init__.py
+│           ├── _common.py         # Shared grid helpers & constants
+│           ├── hotbar.py          # Bottom hotbar geometry scaling & slot-digit auto-detection
+│           ├── matcher.py         # OpenCV template matching & RGB color blob matcher
+│           ├── monsters.py        # MonsterDetector, TargetTracker, KillConfirmer, particle filters
+│           ├── movement.py        # vector_to_wasd & patrol helpers
+│           ├── obstacles.py       # ObstacleMap, choose_safe_direction, WallStuckHelper
+│           └── landmarks/         # base (generic LandmarkDetector/NoGoMemory), xmas_event (event pack)
+├── tests/
+│   ├── features/                  # Per-feature suites & fixtures (auto_mine, fishing, switch_hit, xmas_theme)
+│   ├── unit/                      # Unit tests (architecture, farm_stats, fast_hop, hotkeys, keybinds, nogo_landmarks, registry, updater)
+│   ├── make_negatives.py          # Offline detector harness helper
+│   ├── replay_video.py            # Offline video replay helper
+│   └── run_detector_on_folder.py  # Offline landmark overlay helper
+├── .gitignore
+├── main.py                        # Thin entry-point shim delegating to rbx_manager.app.main
+├── pyproject.toml                 # Pytest config & src layout
+└── requirements.txt               # Python dependencies
 ```

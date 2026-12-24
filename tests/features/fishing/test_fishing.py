@@ -13,7 +13,7 @@ import pytest
 
 from rbx_manager.farm.engine import EngineStatus, FarmEngine
 from rbx_manager.farm.stats import FarmStatsStore
-from core.models import AppSettings
+from rbx_manager.models import AppSettings
 from rbx_manager.features.switch_hit.config import SwitchHitConfig
 from rbx_manager.features.fishing.config import FishingConfig
 from rbx_manager.features.fishing.detector import (

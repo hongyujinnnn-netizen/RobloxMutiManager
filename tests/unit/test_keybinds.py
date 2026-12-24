@@ -19,7 +19,7 @@ from rbx_manager.platform.keybinds import (
     tk_event_modifiers,
     tk_keysym_to_name,
 )
-from core.models import AppSettings, FarmRule
+from rbx_manager.models import AppSettings, FarmRule
 from rbx_manager.features.switch_hit.config import SwitchHitConfig
 
 

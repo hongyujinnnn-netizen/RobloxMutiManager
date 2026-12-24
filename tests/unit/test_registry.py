@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from core.models import AppSettings
+from rbx_manager.models import AppSettings
 from rbx_manager.farm.base import FarmFeature
 from rbx_manager.farm.engine import FarmEngine
 from rbx_manager.farm.stats import FarmStatsStore
