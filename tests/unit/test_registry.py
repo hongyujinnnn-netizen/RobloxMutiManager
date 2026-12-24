@@ -8,13 +8,15 @@ from pathlib import Path
 
 import pytest
 
-from core.engine import FarmEngine
-from core.farm_stats import FarmStatsStore
-from core.models import AppSettings, SwitchHitConfig, TaskMode
+from core.models import AppSettings
 from rbx_manager.farm.base import FarmFeature
+from rbx_manager.farm.engine import FarmEngine
+from rbx_manager.farm.stats import FarmStatsStore
 from rbx_manager.features import registry
 from rbx_manager.features.fishing import FEATURE as FISHING
 from rbx_manager.features.switch_hit import FEATURE as SWITCH_HIT
+from rbx_manager.features.switch_hit.config import SwitchHitConfig
+from rbx_manager.features.switch_hit.stats import SwitchHitStats
 from rbx_manager.storage import profiles
 
 
@@ -42,13 +44,13 @@ def test_unknown_feature_id_falls_back_in_registry_and_engine() -> None:
     logs: list[str] = []
     engine = FarmEngine(on_log=logs.append)
     started = engine.start(
-        SwitchHitConfig(enabled=False),
+        {"switch_hit": SwitchHitConfig(enabled=False)},
         None,
         AppSettings(auto_focus_roblox_on_start=False),
-        active_task="does_not_exist",  # type: ignore[arg-type]
+        active_task="does_not_exist",
     )
     assert started is False
-    assert engine._active_task == TaskMode(default_feat.id)
+    assert engine._active_task == default_feat.id
     assert any("does_not_exist" in msg and "falling back" in msg.lower() for msg in logs)
 
 
@@ -77,10 +79,11 @@ def test_profile_ignores_unknown_keys_and_preserves_unknown_features(
         encoding="utf-8",
     )
 
-    task, sh, _rule, settings, feature_configs = profiles.load_profile("unknown_keys")
+    task, _rule, settings, feature_configs = profiles.load_profile("unknown_keys")
+    sh = feature_configs["switch_hit"]
     fi = feature_configs["fishing"]
     am = feature_configs["auto_mine"]
-    assert task == TaskMode.SWITCH_HIT
+    assert task == "switch_hit"
     assert fi.hold_seconds == pytest.approx(1.4)
     assert am.mine_wait_sec == pytest.approx(3.0)
     assert sh.enabled is True
@@ -88,7 +91,6 @@ def test_profile_ignores_unknown_keys_and_preserves_unknown_features(
 
     profiles.save_profile(
         "unknown_keys",
-        sh,
         profiles.create_default_screen_rule(),
         settings,
         task,
@@ -113,8 +115,8 @@ def test_profile_with_auto_mine_falls_back_when_removed_from_registry(
         (tmp_path / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
         caplog.clear()
         with caplog.at_level(logging.WARNING):
-            task, _sh, _rule, _settings, _fcfg = profiles.load_profile(name)
-        assert task == TaskMode.SWITCH_HIT
+            task, _rule, _settings, _fcfg = profiles.load_profile(name)
+        assert task == "switch_hit"
         assert any("auto_mine" in rec.message for rec in caplog.records)
 
     labels = [f.label for f in registry.get_features()]
@@ -141,8 +143,9 @@ def test_stats_per_feature_sections_preserve_unknown_and_migrate_flat_keys(tmp_p
     )
     store = FarmStatsStore(path=nested_path)
     loaded = store.load()
-    assert loaded.switch_hit.swings == 120
-    assert loaded.switch_hit.kills == 3
+    sh_loaded = SwitchHitStats.from_dict(loaded.feature_section("switch_hit"))
+    assert sh_loaded.swings == 120
+    assert sh_loaded.kills == 3
     assert loaded.feature_section("fishing").get("catches") == 10
     assert loaded.feature_section("auto_mine").get("ores_mined") == 7
     assert loaded.feature_section("removed_event") == {"points": 42, "last_state": "Archived"}
@@ -151,7 +154,6 @@ def test_stats_per_feature_sections_preserve_unknown_and_migrate_flat_keys(tmp_p
     persisted = json.loads(nested_path.read_text(encoding="utf-8"))
     assert persisted["features"]["removed_event"] == {"points": 42, "last_state": "Archived"}
     assert persisted["features"]["switch_hit"]["swings"] == 120
-    assert persisted["switch_hit"]["swings"] == 120
 
     # 2. Legacy flat top-level keys migrated on load
     flat_path = tmp_path / "stats_flat.json"
@@ -169,9 +171,10 @@ def test_stats_per_feature_sections_preserve_unknown_and_migrate_flat_keys(tmp_p
         encoding="utf-8",
     )
     flat_data = FarmStatsStore(path=flat_path).load()
-    assert flat_data.switch_hit.swings == 33
-    assert flat_data.switch_hit.loops == 4
-    assert flat_data.switch_hit.kills == 2
+    sh_flat = SwitchHitStats.from_dict(flat_data.feature_section("switch_hit"))
+    assert sh_flat.swings == 33
+    assert sh_flat.loops == 4
+    assert sh_flat.kills == 2
     assert flat_data.feature_section("fishing").get("catches") == 7
     assert flat_data.feature_section("fishing").get("casts") == 9
     assert flat_data.feature_section("auto_mine").get("ores_mined") == 11

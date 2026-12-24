@@ -16,16 +16,21 @@ from PIL import Image
 from core.models import (
     AppSettings,
     Rect,
-    SwitchHitConfig,
-    TaskMode,
 )
+from rbx_manager.features.switch_hit.config import SwitchHitConfig
 from rbx_manager.features.auto_mine.config import AUTO_MINE_WAIT_PRESETS, AutoMineConfig
 from rbx_manager.features.auto_mine.detector import OreCandidate, OreDetector
 from rbx_manager.features.auto_mine.state_machine import MINE_RADIUS, MineStateMachine
 
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "ore"
 NOGO_DIR = Path(__file__).resolve().parents[2] / "fixtures" / "nogo"
-MONSTER_DIR = Path(__file__).resolve().parents[2] / "fixtures" / "monster"
+MONSTER_DIR = (
+    Path(__file__).resolve().parents[2]
+    / "features"
+    / "switch_hit"
+    / "fixtures"
+    / "monster"
+)
 
 # Normalized centers of the 5 primary highlighted ores in ores_annotated.jpg
 ANNOTATED_ORE_CENTERS = [
@@ -374,9 +379,9 @@ def test_storage_profile_roundtrip_and_v3_compat(tmp_path: Path, monkeypatch: py
         json.dumps({"version": 3, "profile_name": "legacy_v3", "active_task": "switch_hit"}),
         encoding="utf-8",
     )
-    task, sh, rule, settings, feature_configs = st.load_profile("legacy_v3")
+    task, rule, settings, feature_configs = st.load_profile("legacy_v3")
     mine = feature_configs["auto_mine"]
-    assert task == TaskMode.SWITCH_HIT
+    assert task == "switch_hit"
     assert mine.mine_wait_sec == 2.5
     assert mine.smart_camera is True
 
@@ -384,13 +389,12 @@ def test_storage_profile_roundtrip_and_v3_compat(tmp_path: Path, monkeypatch: py
     custom_mine = AutoMineConfig(mine_wait_sec=3.0, early_leave_on_break=True, smart_camera=True, move_step_ms=280)
     st.save_profile(
         "mine_test",
-        SwitchHitConfig(),
         st.create_default_screen_rule(),
         AppSettings(),
         active_task="auto_mine",
         feature_configs={"auto_mine": custom_mine},
     )
-    task2, _sh2, _rule2, _set2, feature_configs2 = st.load_profile("mine_test")
+    task2, _rule2, _set2, feature_configs2 = st.load_profile("mine_test")
     mine2 = feature_configs2["auto_mine"]
     assert task2 == "auto_mine"
     assert mine2.mine_wait_sec == 3.0
@@ -404,7 +408,7 @@ def test_storage_profile_roundtrip_and_v3_compat(tmp_path: Path, monkeypatch: py
 
 
 def test_engine_auto_mine_moves_closer_and_never_clicks_or_switches() -> None:
-    from core.engine import FarmEngine
+    from rbx_manager.farm.engine import FarmEngine
 
     far_img = Image.open(FIXTURE_DIR / "t00.0_approach_far.jpg").convert("RGB")
     adj_img = Image.open(FIXTURE_DIR / "t01.0_mining_adjacent.jpg").convert("RGB")
@@ -443,11 +447,10 @@ def test_engine_auto_mine_moves_closer_and_never_clicks_or_switches() -> None:
         patch("rbx_manager.features.auto_mine.task.is_roblox_focused", return_value=True),
     ):
         started = engine.start(
-            SwitchHitConfig(),
+            {"auto_mine": mine_cfg},
             None,
             settings,
             active_task="auto_mine",
-            feature_configs={"auto_mine": mine_cfg},
         )
         assert started is True
 

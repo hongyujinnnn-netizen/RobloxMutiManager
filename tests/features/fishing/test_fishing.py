@@ -11,9 +11,10 @@ from typing import Any
 from PIL import Image, ImageDraw
 import pytest
 
-from core.engine import EngineStatus, FarmEngine
-from core.farm_stats import FarmStatsStore
-from core.models import AppSettings, SwitchHitConfig
+from rbx_manager.farm.engine import EngineStatus, FarmEngine
+from rbx_manager.farm.stats import FarmStatsStore
+from core.models import AppSettings
+from rbx_manager.features.switch_hit.config import SwitchHitConfig
 from rbx_manager.features.fishing.config import FishingConfig
 from rbx_manager.features.fishing.detector import (
     CaughtItem,
@@ -246,11 +247,10 @@ def _run_scripted_fishing(
     )
     settings = AppSettings(only_when_roblox_focused=False, anti_afk_enabled=False)
     engine.start(
-        SwitchHitConfig(),
+        {"fishing": fish_cfg},
         None,
         settings,
         active_task="fishing",
-        feature_configs={"fishing": fish_cfg},
     )
     assert engine._thread is not None
     engine._thread.join(timeout=6.0)

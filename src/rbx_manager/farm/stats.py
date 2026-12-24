@@ -17,24 +17,13 @@ from typing import Any
 from rbx_manager.storage.paths import get_farm_stats_path
 
 STATS_SCHEMA_VERSION = 1
-VALID_TASK_KEYS = ("switch_hit",)
-_RESERVED_TOP_KEYS = frozenset({"version", "updated_at", "switch_hit", "features"})
+_RESERVED_TOP_KEYS = frozenset({"version", "updated_at", "features"})
 
 
 def _safe_int(value: Any, default: int = 0, *, minimum: int = 0) -> int:
     try:
         out = int(round(float(value)))
     except (TypeError, ValueError):
-        return default
-    return max(minimum, out)
-
-
-def _safe_float(value: Any, default: float = 0.0, *, minimum: float = 0.0) -> float:
-    try:
-        out = float(value)
-    except (TypeError, ValueError):
-        return default
-    if out != out:  # NaN guard
         return default
     return max(minimum, out)
 
@@ -49,83 +38,23 @@ def _normalize_task_key(task: Any) -> str:
 
 
 @dataclass
-class SwitchHitStats:
-    runtime_sec: int = 0
-    swings: int = 0
-    loops: int = 0
-    last_hits_per_sec: float = 0.0
-    kills: int = 0
-    ttk_sum_sec: float = 0.0
-    ttk_count: int = 0
-    last_state: str = "Idle"
-
-    @property
-    def avg_ttk(self) -> float:
-        if self.ttk_count <= 0:
-            return 0.0
-        return self.ttk_sum_sec / float(self.ttk_count)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "runtime_sec": max(0, int(self.runtime_sec)),
-            "swings": max(0, int(self.swings)),
-            "loops": max(0, int(self.loops)),
-            "last_hits_per_sec": round(max(0.0, float(self.last_hits_per_sec)), 2),
-            "kills": max(0, int(self.kills)),
-            "ttk_sum_sec": round(max(0.0, float(self.ttk_sum_sec)), 3),
-            "ttk_count": max(0, int(self.ttk_count)),
-            "last_state": str(self.last_state or "Idle"),
-        }
-
-    @classmethod
-    def from_dict(cls, raw: Any) -> SwitchHitStats:
-        if not isinstance(raw, dict):
-            return cls()
-        kills = _safe_int(raw.get("kills", 0))
-        ttk_count = _safe_int(raw.get("ttk_count", 0))
-        ttk_sum = _safe_float(raw.get("ttk_sum_sec", 0.0))
-        if ttk_count == 0 and kills > 0 and "avg_ttk_sec" in raw:
-            avg_v = _safe_float(raw.get("avg_ttk_sec", 0.0))
-            if avg_v > 0.0:
-                ttk_count = kills
-                ttk_sum = avg_v * kills
-        return cls(
-            runtime_sec=_safe_int(raw.get("runtime_sec", 0)),
-            swings=_safe_int(raw.get("swings", 0)),
-            loops=_safe_int(raw.get("loops", 0)),
-            last_hits_per_sec=_safe_float(raw.get("last_hits_per_sec", 0.0)),
-            kills=kills,
-            ttk_sum_sec=ttk_sum,
-            ttk_count=ttk_count,
-            last_state=str(raw.get("last_state") or "Idle"),
-        )
-
-
-@dataclass
 class FarmStatsData:
     version: int = STATS_SCHEMA_VERSION
     updated_at: str = ""
-    switch_hit: SwitchHitStats = field(default_factory=SwitchHitStats)
     feature_sections: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def runtime_for(self, task: Any) -> int:
         key = _normalize_task_key(task)
-        if key == "switch_hit":
-            return self.switch_hit.runtime_sec
         sec = self.feature_sections.get(key)
         return _safe_int(sec.get("runtime_sec", 0), 0) if isinstance(sec, dict) else 0
 
     def last_state_for(self, task: Any) -> str:
         key = _normalize_task_key(task)
-        if key == "switch_hit":
-            return self.switch_hit.last_state or "Idle"
         sec = self.feature_sections.get(key)
         return str(sec.get("last_state") or "Idle") if isinstance(sec, dict) else "Idle"
 
     def feature_section(self, feature_id: str) -> dict[str, Any]:
         key = str(getattr(feature_id, "value", feature_id) or "").strip().lower()
-        if key == "switch_hit":
-            return self.switch_hit.to_dict()
         sec = self.feature_sections.get(key)
         return dict(sec) if isinstance(sec, dict) else {}
 
@@ -133,15 +62,12 @@ class FarmStatsData:
         return FarmStatsData.from_dict(self.to_dict())
 
     def to_dict(self) -> dict[str, Any]:
-        sh_dict = self.switch_hit.to_dict()
         features: dict[str, Any] = {
             str(k): dict(v) for k, v in self.feature_sections.items() if isinstance(v, dict)
         }
-        features["switch_hit"] = sh_dict
         return {
             "version": STATS_SCHEMA_VERSION,
             "updated_at": self.updated_at or _now_iso(),
-            "switch_hit": sh_dict,
             "features": features,
         }
 
@@ -151,8 +77,21 @@ class FarmStatsData:
             return cls()
         raw_features = raw.get("features") if isinstance(raw.get("features"), dict) else {}
 
-        def _legacy_sh() -> dict[str, Any]:
-            out: dict[str, Any] = {}
+        feature_sections: dict[str, dict[str, Any]] = {}
+        # Load any legacy top-level dict section (e.g. switch_hit, fishing, auto_mine)
+        for k, v in raw.items():
+            key = str(k or "").strip().lower()
+            if key and key not in _RESERVED_TOP_KEYS and isinstance(v, dict):
+                feature_sections[key] = dict(v)
+        # Overlay nested "features" dict sections (takes precedence over legacy top-level)
+        for k, v in raw_features.items():
+            key = str(k or "").strip().lower()
+            if key and isinstance(v, dict):
+                feature_sections[key] = dict(v)
+
+        # Legacy flat-key migration compatibility
+        if "switch_hit" not in feature_sections:
+            sh_legacy: dict[str, Any] = {}
             for dst, srcs in (
                 ("swings", ("swings", "total_swings")),
                 ("loops", ("loops", "total_loops")),
@@ -164,31 +103,10 @@ class FarmStatsData:
             ):
                 for s in srcs:
                     if s in raw:
-                        out[dst] = raw[s]
+                        sh_legacy[dst] = raw[s]
                         break
-            return out
-
-        def _pick_section(fid: str, legacy_fn) -> dict[str, Any]:
-            direct = raw.get(fid)
-            if isinstance(direct, dict):
-                return direct
-            nested = raw_features.get(fid)
-            if isinstance(nested, dict):
-                return nested
-            return legacy_fn()
-
-        feature_sections: dict[str, dict[str, Any]] = {}
-        # Load any legacy top-level dict section for non-typed features
-        for k, v in raw.items():
-            key = str(k or "").strip().lower()
-            if key and key not in _RESERVED_TOP_KEYS and isinstance(v, dict):
-                feature_sections[key] = dict(v)
-        # Overlay nested "features" dict sections (takes precedence over legacy top-level)
-        for k, v in raw_features.items():
-            key = str(k or "").strip().lower()
-            if key and key not in VALID_TASK_KEYS and isinstance(v, dict):
-                feature_sections[key] = dict(v)
-        # Legacy flat-key migration compatibility
+            if sh_legacy:
+                feature_sections["switch_hit"] = sh_legacy
         if "ores_mined" in raw and "auto_mine" not in feature_sections:
             feature_sections["auto_mine"] = {"ores_mined": _safe_int(raw["ores_mined"], 0)}
         if "fishing" not in feature_sections:
@@ -211,7 +129,6 @@ class FarmStatsData:
         return cls(
             version=STATS_SCHEMA_VERSION,
             updated_at=str(raw.get("updated_at") or ""),
-            switch_hit=SwitchHitStats.from_dict(_pick_section("switch_hit", _legacy_sh)),
             feature_sections=feature_sections,
         )
 
@@ -224,7 +141,7 @@ class FarmStatsStore:
         self._lock = threading.RLock()
         self._data: FarmStatsData = FarmStatsData()
         self._last_disk_sig: tuple[int, int] | None = None
-        self._runtime_frac: dict[str, float] = {k: 0.0 for k in VALID_TASK_KEYS}
+        self._runtime_frac: dict[str, float] = {}
 
     @property
     def path(self) -> Path:
@@ -314,13 +231,10 @@ class FarmStatsStore:
             whole = int(total)
             self._runtime_frac[key] = total - whole
             if whole > 0:
-                if key == "switch_hit":
-                    self._data.switch_hit.runtime_sec += whole
-                else:
-                    sec = self._data.feature_sections.setdefault(
-                        key, {"runtime_sec": 0, "last_state": "Idle"}
-                    )
-                    sec["runtime_sec"] = _safe_int(sec.get("runtime_sec", 0), 0) + whole
+                sec = self._data.feature_sections.setdefault(
+                    key, {"runtime_sec": 0, "last_state": "Idle"}
+                )
+                sec["runtime_sec"] = _safe_int(sec.get("runtime_sec", 0), 0) + whole
             if persist:
                 self.save()
             return self._data.runtime_for(key)
@@ -334,8 +248,7 @@ class FarmStatsStore:
     ) -> bool:
         """Merge an `EngineStatus` update into the JSON model.
 
-        Returns True when a milestone changed (catch, kill, feature stat, stop reason)
-        so callers know to flush to disk immediately.
+        Returns True when a milestone changed so callers know to flush to disk immediately.
         """
         task_key = _normalize_task_key(getattr(st, "task_mode", "switch_hit"))
         state_label = str(getattr(st, "state_label", "") or "").strip() or "Idle"
@@ -345,54 +258,23 @@ class FarmStatsStore:
             if runtime_delta_sec > 0.0:
                 self.add_runtime(task_key, runtime_delta_sec, persist=False)
 
-            # Generic feature sections never overwrite legacy typed task sections
-            if task_key not in VALID_TASK_KEYS:
-                sec = self._data.feature_sections.setdefault(
-                    task_key, {"runtime_sec": 0, "last_state": "Idle"}
-                )
-                raw_fstats = getattr(st, "feature_stats", None)
-                if isinstance(raw_fstats, dict):
-                    for k, v in raw_fstats.items():
-                        if k in ("runtime_sec", "last_state"):
-                            continue
-                        if sec.get(k) != v:
-                            milestone = True
-                        sec[k] = v
-                sec["last_state"] = state_label
-                if persist or milestone:
-                    self.save()
-                return milestone
-
-            # Switch Hit counters
-            sh = self._data.switch_hit
-            new_swings = _safe_int(getattr(st, "total_swings", sh.swings), sh.swings)
-            new_loops = _safe_int(getattr(st, "total_loops", sh.loops), sh.loops)
-            new_kills = _safe_int(getattr(st, "kills", sh.kills), sh.kills)
-            new_hps = _safe_float(getattr(st, "hits_per_sec", 0.0), 0.0)
-            new_ttk_sum = _safe_float(getattr(st, "ttk_sum_sec", sh.ttk_sum_sec), sh.ttk_sum_sec)
-            new_ttk_cnt = _safe_int(getattr(st, "ttk_count", sh.ttk_count), sh.ttk_count)
-            # Fallback if only avg_ttk is provided on custom/mock status objects
-            if new_ttk_cnt == 0 and new_kills > 0:
-                avg_ttk = _safe_float(getattr(st, "avg_ttk", 0.0), 0.0)
-                if avg_ttk > 0.0:
-                    new_ttk_cnt = new_kills
-                    new_ttk_sum = avg_ttk * new_kills
-
-            if new_kills != sh.kills:
-                milestone = True
-            sh.swings = new_swings
-            sh.loops = new_loops
-            if new_hps > 0.0:
-                sh.last_hits_per_sec = new_hps
-            sh.kills = new_kills
-            sh.ttk_sum_sec = new_ttk_sum
-            sh.ttk_count = new_ttk_cnt
-            if task_key == "switch_hit":
-                sh.last_state = state_label
-
+            sec = self._data.feature_sections.setdefault(
+                task_key, {"runtime_sec": 0, "last_state": "Idle"}
+            )
+            raw_fstats = getattr(st, "feature_stats", None)
+            if isinstance(raw_fstats, dict):
+                for k, v in raw_fstats.items():
+                    if k in ("runtime_sec", "last_state"):
+                        continue
+                    if sec.get(k) != v:
+                        milestone = True
+                    sec[k] = v
+            explicit_milestone = getattr(st, "stats_milestone", None)
+            if isinstance(explicit_milestone, bool):
+                milestone = explicit_milestone
+            sec["last_state"] = state_label
             if persist or milestone:
                 self.save()
-
             return milestone
 
     def reset_task(self, task: Any) -> FarmStatsData:
@@ -400,17 +282,14 @@ class FarmStatsStore:
         key = _normalize_task_key(task)
         with self._lock:
             self._runtime_frac[key] = 0.0
-            if key == "switch_hit":
-                self._data.switch_hit = SwitchHitStats()
-            else:
-                self._data.feature_sections[key] = {"runtime_sec": 0, "last_state": "Idle"}
+            self._data.feature_sections[key] = {"runtime_sec": 0, "last_state": "Idle"}
             self.save()
             return self._data.clone()
 
     def reset_all(self) -> FarmStatsData:
         """Reset all tasks and persist immediately to JSON."""
         with self._lock:
-            self._runtime_frac = {k: 0.0 for k in VALID_TASK_KEYS}
+            self._runtime_frac.clear()
             self._data = FarmStatsData()
             self.save()
             return self._data.clone()

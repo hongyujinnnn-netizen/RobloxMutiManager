@@ -18,7 +18,7 @@ class TaskContext:
     controller: Any
     stop_event: threading.Event
     input_paused: threading.Event
-    lock: threading.Lock
+    lock: Any
     emit_status: Callable[..., None]
     log: Callable[[str], None]
     stats: Any
@@ -26,6 +26,8 @@ class TaskContext:
     capture: Any = None
     get_config: Callable[[], Any] | None = None
     capture_pil_frame: Callable[..., Any] | None = None
+    capture_pil_with_rect: Callable[..., Any] | None = None
+    matcher: Any = None
     safe_move: Callable[..., Any] | None = None
     estop_key_label: str = "F8"
     ocr_fn: Any = None
@@ -47,6 +49,7 @@ class PanelContext:
     make_entry: Callable[..., Any] | None = None
     make_stat_row: Callable[..., Any] | None = None
     post_event: Callable[[str, Any], None] | None = None
+    set_start_blocked: Callable[[str | None], None] | None = None
 
 
 @runtime_checkable

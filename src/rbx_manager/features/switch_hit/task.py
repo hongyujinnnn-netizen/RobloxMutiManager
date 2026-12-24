@@ -1,4 +1,4 @@
-"""Background Switch Hit + concurrent Auto Move (Off / Auto Monster / Random) + Visual Screen engine."""
+"""Switch Hit + concurrent Auto Move (Auto Monster / Random) + Visual Screen task."""
 
 from __future__ import annotations
 
@@ -7,34 +7,21 @@ import random
 import re
 import threading
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import mss
 import numpy as np
 from PIL import Image
 
-from rbx_manager.farm.base import FarmTask, TaskContext
-from rbx_manager.features import registry as feature_registry
-from rbx_manager.platform.capture import bgr_to_pil, capture_region_bgr, resolve_scan_rect
-from core.farm_stats import FarmStatsData
 from core.hotbar import compute_scaled_hotbar, detect_hotbar_from_frame, get_slot_screen_point
-from rbx_manager.platform.input_controller import RobloxInputController, interruptible_sleep
-from core.matcher import VisualMatcher
 from core.models import (
     HOTBAR_KEYS,
     ActionType,
     AppSettings,
     FarmRule,
-    HitMode,
     MatchResult,
-    MoveMode,
-    SwitchHitConfig,
-    SwitchMethod,
-    TaskMode,
 )
-from core.hunt import HuntStateMachine, plan_search_miss_actions
 from core.navigation import (
     LANDMARK_RETREAT_DIST,
     MonsterAppearanceDetector,
@@ -46,371 +33,121 @@ from core.navigation import (
     pick_patrol_step,
     vector_to_wasd,
 )
-from rbx_manager.platform.window_manager import find_roblox_window, focus_window, is_roblox_focused
+from rbx_manager.farm.base import TaskContext
+from rbx_manager.features.switch_hit.config import (
+    HitMode,
+    MoveMode,
+    SwitchHitConfig,
+    SwitchMethod,
+)
+from rbx_manager.features.switch_hit.hunt import HuntStateMachine
+from rbx_manager.features.switch_hit.stats import SwitchHitStats
+from rbx_manager.platform.capture import bgr_to_pil, capture_region_bgr, resolve_scan_rect
+from rbx_manager.platform.input_controller import interruptible_sleep
+from rbx_manager.platform.window_manager import is_roblox_focused
 
 
-@dataclass
-class EngineStatus:
-    running: bool
-    state_label: str
-    task_mode: Any = TaskMode.SWITCH_HIT
-    active_slot: str = ""
-    total_swings: int = 0
-    total_loops: int = 0
-    hits_per_sec: float = 0.0
-    screen_triggers: int = 0
-    move_status: str = ""
-    kills: int = 0
-    avg_ttk: float = 0.0
-    ttk_sum_sec: float = 0.0
-    ttk_count: int = 0
-    feature_stats: dict[str, Any] = field(default_factory=dict)
-    feature_live: dict[str, Any] = field(default_factory=dict)
-
-
-class FarmEngine:
+class SwitchHitTask:
     """Runs Switch Hit hotbar cycling concurrently with optional Auto Monster / Random Move."""
 
-    def __init__(
-        self,
-        matcher: VisualMatcher | None = None,
-        controller: RobloxInputController | None = None,
-        on_log: Callable[[str], None] | None = None,
-        on_status: Callable[[EngineStatus], None] | None = None,
-        ocr_fn: Any = None,
-    ) -> None:
-        self.matcher = matcher or VisualMatcher()
-        self.controller = controller or RobloxInputController()
-        self._on_log = on_log
-        self._on_status = on_status
-        self._ocr_fn_override = ocr_fn
+    def __init__(self, ctx: TaskContext) -> None:
+        self._ctx = ctx
+        self.controller = ctx.controller
+        self._stop_event = ctx.stop_event
+        self._input_paused = ctx.input_paused
+        self._lock = ctx.lock
+        self.matcher = ctx.matcher
 
-        self._lock = threading.Lock()
-        self._active_task: Any = TaskMode.SWITCH_HIT
-        self._switch_hit = SwitchHitConfig()
-        self._feature_configs: dict[str, Any] = {}
-        self._feature_stats: dict[str, dict[str, Any]] = {}
-        self._feature_live: dict[str, dict[str, Any]] = {}
-        self._screen_rule: FarmRule | None = None
-        self._settings = AppSettings()
-
-        self._stop_event = threading.Event()
-        self._input_paused = threading.Event()
-        self._thread: threading.Thread | None = None
+        raw_cfg = ctx.get_config() if ctx.get_config is not None else None
+        self._switch_hit: SwitchHitConfig = (
+            SwitchHitConfig.from_dict(raw_cfg.to_dict())
+            if isinstance(raw_cfg, SwitchHitConfig)
+            else SwitchHitConfig()
+        )
         self._move_thread: threading.Thread | None = None
-        self._task: FarmTask | None = None
 
+        saved = SwitchHitStats.from_dict(ctx.stats)
         self._active_slot = ""
         self._move_status = ""
-        self._total_swings = 0
-        self._total_loops = 0
+        self._total_swings = max(0, int(saved.swings))
+        self._total_loops = max(0, int(saved.loops))
+        self._last_hits_per_sec = max(0.0, float(saved.last_hits_per_sec))
+        self._last_emitted_kills = max(0, int(saved.kills))
         self._screen_triggers = 0
         self._last_screen_scan = 0.0
         self._last_screen_trigger = 0.0
-        self._last_anti_afk = 0.0
+        self._last_anti_afk = time.monotonic()
+
         self._nogo_mem = NoGoMemory()
         self._last_nogo_log = 0.0
         self._last_nogo_debug_save = 0.0
         self._hunt = HuntStateMachine()
+        self._hunt.hydrate_stats(saved.kills, saved.ttk_sum_sec, saved.ttk_count)
         self._last_hunt_debug_save = 0.0
         self._last_approach_log = 0.0
-
-    @property
-    def is_running(self) -> bool:
-        return self._thread is not None and self._thread.is_alive() and not self._stop_event.is_set()
-
-    def pause_input(self) -> bool:
-        """Temporarily pause all farm keyboard/mouse output (e.g. during quick respawn)."""
-        if not self.is_running:
-            return False
-        self._input_paused.set()
-        self.controller.release_all((*HOTBAR_KEYS, "e", "w", "a", "s", "d", "left", "right", "i", "o", "space", "shift"))
-        return True
-
-    def resume_input(self) -> None:
-        """Resume farm input after pause_input()."""
-        self._input_paused.clear()
-
-    def _get_settings(self) -> AppSettings:
-        with self._lock:
-            return self._settings
-
-    def _get_screen_rule(self) -> FarmRule | None:
-        with self._lock:
-            return self._screen_rule
-
-    def _task_id(self, task: Any = None) -> str:
-        t = self._active_task if task is None else task
-        return str(getattr(t, "value", t) or feature_registry.DEFAULT_FEATURE_ID).strip().lower()
-
-    def _get_feature_config(self, feature_id: str, config_cls: type | None = None) -> Any:
-        with self._lock:
-            cfg = self._feature_configs.get(feature_id)
-            if cfg is None and config_cls is not None:
-                cfg = config_cls()
-                self._feature_configs[feature_id] = cfg
-            return cfg
-
-    def get_feature_stats(self, feature_id: str) -> dict[str, Any]:
-        key = str(getattr(feature_id, "value", feature_id) or "").strip().lower()
-        with self._lock:
-            return dict(self._feature_stats.get(key, {}))
-
-    def update_config(
-        self,
-        switch_hit: SwitchHitConfig,
-        screen_rule: FarmRule | None,
-        settings: AppSettings,
-        active_task: Any | None = None,
-        feature_configs: dict[str, Any] | None = None,
-    ) -> None:
-        task_ref: FarmTask | None = None
-        task_cfg = None
-        with self._lock:
-            self._switch_hit = SwitchHitConfig.from_dict(switch_hit.to_dict())
-            if isinstance(feature_configs, dict):
-                for fid, cfg in feature_configs.items():
-                    key = str(fid).strip().lower()
-                    if hasattr(cfg, "to_dict") and hasattr(cfg.__class__, "from_dict"):
-                        self._feature_configs[key] = cfg.__class__.from_dict(cfg.to_dict())
-                    else:
-                        self._feature_configs[key] = cfg
-            if active_task is not None:
-                self._active_task = active_task
-            self._screen_rule = screen_rule
-            self._settings = settings
-            task_ref = self._task
-            active_id = self._task_id()
-            if active_id == "switch_hit":
-                task_cfg = self._switch_hit
-            else:
-                task_cfg = self._feature_configs.get(active_id)
-        if task_ref is not None:
-            task_ref.on_config_changed(task_cfg)
-
-    def load_stats(self, stats: FarmStatsData) -> None:
-        """Hydrate cumulative engine counters from persisted JSON stats."""
-        with self._lock:
-            self._total_swings = max(0, int(stats.switch_hit.swings))
-            self._total_loops = max(0, int(stats.switch_hit.loops))
-            self._hunt.hydrate_stats(
-                stats.switch_hit.kills,
-                stats.switch_hit.ttk_sum_sec,
-                stats.switch_hit.ttk_count,
-            )
-
-            self._feature_stats = {
-                str(k): dict(v)
-                for k, v in stats.feature_sections.items()
-                if isinstance(v, dict)
-            }
-
-    def reset_stats(self, task: Any | None = None) -> None:
-        """Reset stats for all tasks (task=None) or a single feature ID / TaskMode."""
-        task_key = None if task is None else self._task_id(task)
-        task_ref: FarmTask | None = None
-        with self._lock:
-            if task_key is None or task_key == "switch_hit":
-                self._total_swings = 0
-                self._total_loops = 0
-                self._screen_triggers = 0
-                self._active_slot = ""
-                self._hunt.reset_stats()
-            if task_key is None:
-                self._feature_stats.clear()
-                self._feature_live.clear()
-                task_ref = self._task
-            elif task_key != "switch_hit":
-                self._feature_stats[task_key] = {}
-                self._feature_live.pop(task_key, None)
-                if self._task_id() == task_key:
-                    task_ref = self._task
-        if task_ref is not None and hasattr(task_ref, "reset_stats"):
-            task_ref.reset_stats()
 
     def _log(self, msg: str) -> None:
-        if self._on_log:
-            self._on_log(msg)
+        self._ctx.log(msg)
 
-    def _emit_status(
-        self,
-        running: bool,
-        label: str,
-        hps: float = 0.0,
-        *,
-        move_status: str | None = None,
-        feature_stats: dict[str, Any] | None = None,
-        feature_live: dict[str, Any] | None = None,
-    ) -> None:
-        active_id = self._task_id()
-        if move_status is not None:
-            self._move_status = move_status
-        if isinstance(feature_stats, dict):
-            sec = self._feature_stats.setdefault(active_id, {})
-            sec.update(feature_stats)
-        if running and isinstance(feature_live, dict):
-            self._feature_live[active_id] = dict(feature_live)
-        elif not running:
-            self._feature_live.pop(active_id, None)
+    def _get_settings(self) -> AppSettings:
+        return self._ctx.get_settings()
 
-        if self._on_status:
-            self._on_status(
-                EngineStatus(
-                    running=running,
-                    state_label=label,
-                    task_mode=self._active_task,
-                    active_slot=self._active_slot if running else "",
-                    total_swings=self._total_swings,
-                    total_loops=self._total_loops,
-                    hits_per_sec=hps,
-                    screen_triggers=self._screen_triggers,
-                    move_status=self._move_status if running else "",
-                    kills=self._hunt.kills,
-                    avg_ttk=self._hunt.avg_ttk,
-                    ttk_sum_sec=self._hunt.ttk_sum_sec,
-                    ttk_count=self._hunt.ttk_count,
-                    feature_stats=dict(self._feature_stats.get(active_id, {})),
-                    feature_live=dict(self._feature_live.get(active_id, {})) if running else {},
-                )
-            )
+    def _get_screen_rule(self) -> FarmRule | None:
+        return self._ctx.get_screen_rule() if self._ctx.get_screen_rule is not None else None
 
-    def start(
-        self,
-        switch_hit: SwitchHitConfig,
-        screen_rule: FarmRule | None,
-        settings: AppSettings,
-        active_task: Any = TaskMode.SWITCH_HIT,
-        feature_configs: dict[str, Any] | None = None,
-        estop_key_label: str = "F8",
-    ) -> bool:
-        if self.is_running:
-            return False
+    def _stats_payload(self) -> dict[str, Any]:
+        return {
+            "swings": self._total_swings,
+            "loops": self._total_loops,
+            "last_hits_per_sec": round(max(0.0, float(self._last_hits_per_sec)), 2),
+            "kills": self._hunt.kills,
+            "ttk_sum_sec": round(max(0.0, float(self._hunt.ttk_sum_sec)), 3),
+            "ttk_count": self._hunt.ttk_count,
+        }
 
-        feature, fell_back = feature_registry.resolve_feature(active_task)
-        if fell_back:
-            raw_id = getattr(active_task, "value", active_task)
-            self._log(f"Unknown or disabled task '{raw_id}'; falling back to {feature.label}.")
-        try:
-            resolved_task: Any = TaskMode(feature.id)
-        except ValueError:
-            resolved_task = feature.id
-
-        self.update_config(
-            switch_hit,
-            screen_rule,
-            settings,
-            active_task=resolved_task,
-            feature_configs=feature_configs,
-        )
-
-        if feature.id == "switch_hit":
-            switch_ready = switch_hit.enabled and len(switch_hit.valid_slots()) > 0
-            screen_ready = bool(screen_rule and screen_rule.enabled and screen_rule.is_configured())
-            if not switch_ready and not screen_ready:
-                self._log(
-                    "Cannot start: select at least one Switch Hit slot (1–0) or enable a configured Auto Screen Trigger."
-                )
-                return False
-
-        if settings.auto_focus_roblox_on_start:
-            win = find_roblox_window()
-            if win:
-                focus_window(win.hwnd)
-                self._log("Focused Roblox Player window.")
-
-        self._stop_event.clear()
-        self._input_paused.clear()
-        self._active_slot = ""
-        self._move_status = ""
-        self._last_screen_scan = 0.0
-        self._last_screen_trigger = 0.0
-        self._last_anti_afk = time.monotonic()
-        self._nogo_mem.clear()
-        self._last_nogo_log = 0.0
-        self._last_nogo_debug_save = 0.0
-        self._last_hunt_debug_save = 0.0
-        self._last_approach_log = 0.0
-        self._feature_live.pop(feature.id, None)
-        # Reset transient hunt tracker state while preserving cumulative session stats
-        self._hunt.tracker.reset()
-        self._hunt.confirmer.reset_target()
-        self._hunt.state = "SEARCH"
-        self._hunt.state_entered_t = time.monotonic()
-        self._hunt.miss_scans = 0
-        self._hunt.last_status_text = "Searching"
-
-        ctx = TaskContext(
-            controller=self.controller,
-            stop_event=self._stop_event,
-            input_paused=self._input_paused,
-            lock=self._lock,
-            emit_status=self._emit_status,
-            log=self._log,
-            stats=self._feature_stats.setdefault(feature.id, {}),
-            get_settings=self._get_settings,
-            capture=capture_region_bgr,
-            get_config=lambda fid=feature.id, cls=feature.config_cls: self._get_feature_config(fid, cls),
-            capture_pil_frame=lambda sct, s: self._capture_pil_frame(sct, s),
-            safe_move=lambda *a, **kw: self._safe_move(*a, **kw),
-            estop_key_label=estop_key_label,
-            ocr_fn=self._ocr_fn_override,
-            maybe_run_screen_match=lambda sct, rule, s: self._maybe_run_screen_match(sct, rule, s),
-            get_screen_rule=self._get_screen_rule,
-            engine=self,
-        )
-        self._task = feature.create_task(ctx)
-        thread_name = getattr(feature, "thread_name", f"{feature.id}_worker")
-        self._thread = threading.Thread(
-            target=self._task.run,
-            args=(self._stop_event,),
-            name=thread_name,
-            daemon=True,
-        )
-        self._thread.start()
-
-        if feature.id != "switch_hit":
-            return True
-
-        wait_s = max(0.0, min(60.0, switch_hit.move_pause_ms / 1000.0))
-        cam_tag = ", Smart Cam" if switch_hit.smart_camera else ""
-        nogo_tag = ", no-go on" if switch_hit.avoid_landmarks else ""
-        hunt_tag = f", {switch_hit.hunt_mode}" if switch_hit.move_mode == MoveMode.AUTO_MONSTER else ""
-        move_desc = {
-            MoveMode.OFF: "Off",
-            MoveMode.AUTO_MONSTER: (
-                f"Auto Monster ({switch_hit.move_step_ms}ms, wait {wait_s:.1f}s{cam_tag}, "
-                f"wall-back {switch_hit.wall_stuck_timeout_sec:.0f}s{nogo_tag}{hunt_tag})"
+    def _emit_status(self, running: bool, label: str, hps: float = 0.0) -> None:
+        if hps > 0.0:
+            self._last_hits_per_sec = float(hps)
+        kills_changed = self._hunt.kills != self._last_emitted_kills
+        self._last_emitted_kills = self._hunt.kills
+        self._ctx.emit_status(
+            running,
+            label,
+            move_status=self._move_status if running else "",
+            feature_stats=self._stats_payload(),
+            feature_live=(
+                {
+                    "active_slot": self._active_slot,
+                    "hits_per_sec": float(hps),
+                    "move_status": self._move_status,
+                    "screen_triggers": self._screen_triggers,
+                }
+                if running
+                else {}
             ),
-            MoveMode.RANDOM: f"Random Move ({switch_hit.move_step_ms}ms, wait {wait_s:.1f}s{nogo_tag})",
-        }.get(switch_hit.move_mode, "Off")
+            stats_milestone=kills_changed,
+        )
 
-        parts: list[str] = []
-        if switch_hit.enabled and switch_hit.valid_slots():
-            parts.append(f"Switch Hit [{switch_hit.loop_preview()}] | Move: {move_desc}")
-        if screen_rule and screen_rule.enabled and screen_rule.is_configured():
-            parts.append(f"Auto Screen [{screen_rule.name}]")
-        self._log(f"STARTED: {' + '.join(parts)}. Press {estop_key_label} for Emergency Stop.")
-        self._emit_status(True, "Starting...", 0.0)
-        return True
+    def on_config_changed(self, cfg: Any) -> None:
+        if isinstance(cfg, SwitchHitConfig):
+            with self._lock:
+                self._switch_hit = SwitchHitConfig.from_dict(cfg.to_dict())
 
-    def stop(self, emergency: bool = False) -> None:
-        was_running = self.is_running
+    def reset_stats(self) -> None:
+        with self._lock:
+            self._total_swings = 0
+            self._total_loops = 0
+            self._last_hits_per_sec = 0.0
+            self._last_emitted_kills = 0
+            self._screen_triggers = 0
+            self._active_slot = ""
+            self._hunt.reset_stats()
+
+    def stop(self) -> None:
         self._stop_event.set()
-        self._input_paused.clear()
-        self.controller.release_all((*HOTBAR_KEYS, "e", "w", "a", "s", "d", "left", "right", "i", "o", "space", "shift"))
-        for th in (self._move_thread, self._thread):
-            if th and th.is_alive() and th is not threading.current_thread():
-                th.join(timeout=1.5)
+        if self._move_thread and self._move_thread.is_alive() and self._move_thread is not threading.current_thread():
+            self._move_thread.join(timeout=1.5)
         self._move_thread = None
-        self._thread = None
-        self._task = None
-        self._active_slot = ""
-        self._move_status = ""
-        self._feature_live.clear()
-        if was_running or emergency:
-            prefix = "EMERGENCY STOP" if emergency else "STOPPED"
-            self._log(f"{prefix} — all keys released.")
-            self._emit_status(False, "Stopped", 0.0)
 
     def test_single_rule(
         self,
@@ -523,10 +260,14 @@ class FarmEngine:
     # ------------------------------------------------------------------
 
     def _capture_pil_frame(self, sct: mss.mss, settings: AppSettings) -> Image.Image | None:
+        if self._ctx.capture_pil_frame is not None:
+            return self._ctx.capture_pil_frame(sct, settings)
         img, _ = self._capture_pil_with_rect(sct, settings)
         return img
 
     def _capture_pil_with_rect(self, sct: mss.mss, settings: AppSettings):
+        if self._ctx.capture_pil_with_rect is not None:
+            return self._ctx.capture_pil_with_rect(sct, settings)
         scan_rect, _ = resolve_scan_rect(settings.scan_target)
         if scan_rect is None:
             return None, None
@@ -896,7 +637,7 @@ class FarmEngine:
                 while not self._stop_event.is_set():
                     with self._lock:
                         cfg = self._switch_hit
-                        settings = self._settings
+                    settings = self._get_settings()
 
                     mode = cfg.move_mode
                     if mode == MoveMode.OFF:
@@ -1699,6 +1440,10 @@ class FarmEngine:
     # Primary Switch Hit Worker Loop
     # ------------------------------------------------------------------
 
+    def run(self, stop_event: threading.Event) -> None:
+        self._stop_event = stop_event
+        self._run_loop()
+
     def _run_loop(self) -> None:
         slot_index = 0
         swings_in_window = 0
@@ -1708,13 +1453,50 @@ class FarmEngine:
         last_wait_log = 0.0
         camera_setup_done = False
 
+        self._nogo_mem.clear()
+        self._last_nogo_log = 0.0
+        self._last_nogo_debug_save = 0.0
+        self._last_hunt_debug_save = 0.0
+        self._last_approach_log = 0.0
+        self._last_screen_scan = 0.0
+        self._last_screen_trigger = 0.0
+        self._last_anti_afk = time.monotonic()
+        # Reset transient hunt tracker state while preserving cumulative session stats
+        self._hunt.tracker.reset()
+        self._hunt.confirmer.reset_target()
+        self._hunt.state = "SEARCH"
+        self._hunt.state_entered_t = time.monotonic()
+        self._hunt.miss_scans = 0
+        self._hunt.last_status_text = "Searching"
+
+        with self._lock:
+            init_sh = self._switch_hit
+        init_settings = self._get_settings()
+        init_rule = self._get_screen_rule()
+
+        wait_s = max(0.0, min(60.0, init_sh.move_pause_ms / 1000.0))
+        cam_tag = ", Smart Cam" if init_sh.smart_camera else ""
+        nogo_tag = ", no-go on" if init_sh.avoid_landmarks else ""
+        hunt_tag = f", {init_sh.hunt_mode}" if init_sh.move_mode == MoveMode.AUTO_MONSTER else ""
+        move_desc = {
+            MoveMode.OFF: "Off",
+            MoveMode.AUTO_MONSTER: (
+                f"Auto Monster ({init_sh.move_step_ms}ms, wait {wait_s:.1f}s{cam_tag}, "
+                f"wall-back {init_sh.wall_stuck_timeout_sec:.0f}s{nogo_tag}{hunt_tag})"
+            ),
+            MoveMode.RANDOM: f"Random Move ({init_sh.move_step_ms}ms, wait {wait_s:.1f}s{nogo_tag})",
+        }.get(init_sh.move_mode, "Off")
+
+        parts: list[str] = []
+        if init_sh.enabled and init_sh.valid_slots():
+            parts.append(f"Switch Hit [{init_sh.loop_preview()}] | Move: {move_desc}")
+        if init_rule and init_rule.enabled and init_rule.is_configured():
+            parts.append(f"Auto Screen [{init_rule.name}]")
+        self._log(f"STARTED: {' + '.join(parts)}. Press {self._ctx.estop_key_label} for Emergency Stop.")
+        self._emit_status(True, "Starting...", 0.0)
+
         try:
             with mss.mss() as sct:
-                # Start companion movement thread if Auto Monster or Random is selected
-                with self._lock:
-                    init_sh = self._switch_hit
-                    init_settings = self._settings
-
                 # One-time Smart Camera overview setup (wait until Roblox focused if focus-guard is ON)
                 if (
                     init_sh.move_mode == MoveMode.AUTO_MONSTER
@@ -1740,8 +1522,8 @@ class FarmEngine:
                 while not self._stop_event.is_set():
                     with self._lock:
                         switch_hit = self._switch_hit
-                        screen_rule = self._screen_rule
-                        settings = self._settings
+                    screen_rule = self._get_screen_rule()
+                    settings = self._get_settings()
 
                     # Dynamically spawn movement thread if user switches mode from Off -> Auto Monster/Random live
                     if (

@@ -26,7 +26,6 @@ TOP_LEVEL_PY = (
     "ui.py",
     "theme.py",
     "theme_xmas.py",
-    "farm_controller.py",
     "farm_view.py",
 )
 

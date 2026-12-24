@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from core.models import SwitchHitConfig
+from rbx_manager.features.switch_hit.config import SwitchHitConfig
 
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "monster"
 FRAMES_DIR = FIXTURE_DIR / "frames"
@@ -64,7 +64,7 @@ def test_detect_static_monsters() -> None:
 
 
 def test_detect_engaged_monster() -> None:
-    from core.hunt import ENGAGE_RADIUS
+    from rbx_manager.features.switch_hit.hunt import ENGAGE_RADIUS
     from core.navigation import MonsterAppearanceDetector
 
     meta = LABELS["frames"]["t03.0_engaged_adjacent.jpg"]
@@ -89,7 +89,7 @@ def test_detect_engaged_monster() -> None:
 
 @pytest.mark.parametrize("size", [(1280, 720), (1906, 984)])
 def test_resolution_independent(size: tuple[int, int]) -> None:
-    from core.hunt import ENGAGE_RADIUS
+    from rbx_manager.features.switch_hit.hunt import ENGAGE_RADIUS
     from core.navigation import MonsterAppearanceDetector
 
     rw, rh = size
@@ -222,7 +222,7 @@ def test_kill_confirm_on_video(video_replay_result) -> None:
 
 
 def test_no_backaway_while_engaged(video_replay_result) -> None:
-    from core.hunt import MICRO_STEP_MS
+    from rbx_manager.features.switch_hit.hunt import MICRO_STEP_MS
 
     res = video_replay_result
     t_start, t_end = LABELS["video"]["engage_window"]
@@ -256,7 +256,7 @@ def test_replay_search_during_idle_window(video_replay_result) -> None:
 
 
 def test_hunt_state_machine_transitions_and_blacklist() -> None:
-    from core.hunt import HuntStateMachine
+    from rbx_manager.features.switch_hit.hunt import HuntStateMachine
     from core.navigation import MonsterCandidate
 
     base = Image.fromarray(np.full((180, 320, 3), 210, dtype=np.uint8))
@@ -287,7 +287,9 @@ def test_hunt_state_machine_transitions_and_blacklist() -> None:
 
 
 def test_legacy_mode_and_debug_overlay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from core.engine import FarmEngine
+    import threading
+    from rbx_manager.farm.base import TaskContext
+    from rbx_manager.features.switch_hit.task import SwitchHitTask
 
     class _DummyCtrl:
         def hold_movement_keys(self, *_a, **_kw):
@@ -305,7 +307,17 @@ def test_legacy_mode_and_debug_overlay(tmp_path: Path, monkeypatch: pytest.Monke
         def release_all(self, *_a, **_kw):
             pass
 
-    eng = FarmEngine(controller=_DummyCtrl())
+    ctx = TaskContext(
+        controller=_DummyCtrl(),
+        stop_event=threading.Event(),
+        input_paused=threading.Event(),
+        lock=threading.Lock(),
+        emit_status=lambda *_a, **_kw: None,
+        log=lambda _m: None,
+        stats={},
+        get_settings=lambda: None,
+    )
+    task = SwitchHitTask(ctx)
     cfg_legacy = SwitchHitConfig.from_dict({"hunt_mode": "legacy", "move_mode": "auto_monster"})
     assert cfg_legacy.hunt_mode == "legacy"
 
@@ -313,7 +325,7 @@ def test_legacy_mode_and_debug_overlay(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("RMM_HUNT_DEBUG", "1")
     img = Image.fromarray(np.full((180, 320, 3), 220, dtype=np.uint8))
-    eng._maybe_save_hunt_debug(img)
+    task._maybe_save_hunt_debug(img)
     saved = list((tmp_path / "data" / "debug").glob("hunt_*.png"))
     assert len(saved) == 1
 
@@ -334,7 +346,7 @@ def test_idle_no_phantom_ice_targets() -> None:
 
 
 def test_detector_and_hunt_step_perf() -> None:
-    from core.hunt import HuntStateMachine
+    from rbx_manager.features.switch_hit.hunt import HuntStateMachine
     from core.navigation import MonsterAppearanceDetector, ObstacleMap
 
     img1 = Image.open(FRAMES_DIR / "t03.0_engaged_adjacent.jpg").convert("RGB")
@@ -394,7 +406,14 @@ def test_old_profile_loads_hunt_defaults() -> None:
 
 
 def test_no_direct_hold_movement_keys_outside_safe_move() -> None:
-    engine_path = Path(__file__).resolve().parent.parent / "core" / "engine.py"
+    engine_path = (
+        Path(__file__).resolve().parents[3]
+        / "src"
+        / "rbx_manager"
+        / "features"
+        / "switch_hit"
+        / "task.py"
+    )
     tree = ast.parse(engine_path.read_text(encoding="utf-8"))
 
     bad_calls: list[tuple[str, int]] = []
@@ -473,7 +492,7 @@ def test_rejects_snowflake_and_snow_ledges_user_fixture() -> None:
 def test_rejects_spinning_snowflake_in_nogo_fixture() -> None:
     from core.navigation import MonsterAppearanceDetector
 
-    nogo_03 = Path(__file__).resolve().parent / "fixtures" / "nogo" / "03_brazier_stairs_side_far.jpg"
+    nogo_03 = Path(__file__).resolve().parents[2] / "fixtures" / "nogo" / "03_brazier_stairs_side_far.jpg"
     cleaned = _clean_red_annotations(Image.open(nogo_03).convert("RGB"))
     w, h = cleaned.size
     cands = MonsterAppearanceDetector.detect(cleaned, omap=None)
@@ -495,7 +514,7 @@ def test_rejects_falling_snowflake_and_cyan_drop_in_motion() -> None:
 
     # Extract real falling snowflake sprite from nogo/03 (96, 93)
     src03 = np.array(
-        Image.open(Path(__file__).resolve().parent / "fixtures" / "nogo" / "03_brazier_stairs_side_far.jpg").convert("RGB")
+        Image.open(Path(__file__).resolve().parents[2] / "fixtures" / "nogo" / "03_brazier_stairs_side_far.jpg").convert("RGB")
     )
     sf = src03[77:109, 82:114]
     lum_sf = 0.299 * sf[:, :, 0] + 0.587 * sf[:, :, 1] + 0.114 * sf[:, :, 2]
@@ -538,4 +557,72 @@ def test_rejects_falling_snowflake_and_cyan_drop_in_motion() -> None:
         Image.fromarray(m1), Image.fromarray(m2)
     )
     assert not cam_r and len(mc_real) >= 1, "Real moving golem on snow should still be detected by motion"
+
+
+def test_engine_switch_hit_starts_runs_updates_and_stops_without_deadlock() -> None:
+    from unittest.mock import MagicMock
+    from core.models import AppSettings
+    from rbx_manager.farm.engine import FarmEngine
+
+    ctrl = MagicMock()
+    logs: list[str] = []
+    statuses = []
+    engine = FarmEngine(
+        controller=ctrl,
+        on_log=logs.append,
+        on_status=statuses.append,
+    )
+    sh_cfg = SwitchHitConfig(
+        enabled=True,
+        slots=["1", "3"],
+        equip_delay_ms=10,
+        switch_delay_ms=10,
+    )
+    settings = AppSettings(
+        only_when_roblox_focused=False,
+        auto_focus_roblox_on_start=False,
+        anti_afk_enabled=False,
+    )
+
+    started = engine.start(
+        {"switch_hit": sh_cfg},
+        None,
+        settings,
+        active_task="switch_hit",
+    )
+    assert started is True
+
+    try:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not (
+            ctrl.press_key.called and ctrl.click_in_place.called
+        ):
+            time.sleep(0.02)
+
+        assert any(msg.startswith("STARTED:") for msg in logs), f"Missing STARTED log: {logs}"
+        assert ctrl.press_key.called, "SwitchHitTask did not press any hotbar key"
+        assert ctrl.click_in_place.called, "SwitchHitTask did not perform hit click"
+        assert any(st.running and st.task_mode == "switch_hit" for st in statuses)
+
+        # Live config update must acquire lock immediately without deadlocking
+        sh_updated = SwitchHitConfig(
+            enabled=True,
+            slots=["1", "4"],
+            equip_delay_ms=10,
+            switch_delay_ms=10,
+        )
+        t_upd = time.monotonic()
+        engine.update_config(
+            {"switch_hit": sh_updated},
+            None,
+            settings,
+            active_task="switch_hit",
+        )
+        assert (time.monotonic() - t_upd) < 0.5
+    finally:
+        t_stop = time.monotonic()
+        engine.stop()
+        assert (time.monotonic() - t_stop) < 1.0
+        assert engine._thread is None
+
 

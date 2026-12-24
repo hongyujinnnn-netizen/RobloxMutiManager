@@ -1,6 +1,6 @@
-"""Adapter between the Farm UI and the `./core` automation engine.
+"""Adapter between the Farm UI and the generic FarmEngine.
 
-Keeps all `core.*` imports lazy and isolated so missing optional dependencies
+Keeps automation imports lazy and isolated so missing optional dependencies
 (mss, numpy, opencv-python, pynput) degrade gracefully without crashing the app.
 """
 
@@ -12,23 +12,17 @@ import time
 from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
-    from core.engine import EngineStatus, FarmEngine
-    from core.farm_stats import FarmStatsData, FarmStatsStore
+    from rbx_manager.farm.engine import EngineStatus, FarmEngine
+    from rbx_manager.farm.stats import FarmStatsData, FarmStatsStore
     from rbx_manager.platform.hotkey_registry import HotkeyConfig
     from rbx_manager.platform.hotkeys import ArmedBinding, GlobalHotkeyManager
     from rbx_manager.platform.input_controller import RobloxInputController
     from rbx_manager.platform.keybinds import KeyConflict
-    from core.models import (
-        AppSettings,
-        FarmRule,
-        SwitchHitConfig,
-        TaskMode,
-    )
     from rbx_manager.platform.window_manager import WindowInfo
 
 
 class FarmController:
-    """Thread-safe controller wrapping `core.engine.FarmEngine` and profile storage."""
+    """Thread-safe controller wrapping `rbx_manager.farm.engine.FarmEngine` and profile storage."""
 
     STATUS_THROTTLE_SEC: float = 0.125  # max ~8 status updates/sec
     STATS_FLUSH_INTERVAL_SEC: float = 5.0  # periodic disk flush while running
@@ -45,8 +39,7 @@ class FarmController:
 
         self.available: bool = False
         self.import_error: str | None = None
-        self.active_task: Any = None
-        self.switch_hit: Any = None
+        self.active_task: str = ""
         self.feature_configs: dict[str, Any] = {}
         self.settings: Any = None
         self.screen_rule: Any = None
@@ -61,7 +54,7 @@ class FarmController:
 
         # Runtime & periodic JSON flush tracking
         self._runtime_last_tick: float | None = None
-        self._running_task_mode: Any = None
+        self._running_task_mode: str | None = None
         self._last_stats_flush: float = 0.0
 
         # Core module / class handles populated on successful lazy import
@@ -70,7 +63,6 @@ class FarmController:
         self._core_wm: Any = None
         self._GlobalHotkeyManager: Any = None
         self._ArmedBinding: Any = None
-        self._TaskMode: Any = None
         self._find_conflicts: Any = None
         self._find_all_conflicts: Any = None
         self._HotkeyConfig: Any = None
@@ -113,15 +105,11 @@ class FarmController:
 
         try:
             import rbx_manager.platform.capture as core_capture
-            import rbx_manager.storage.profiles as core_storage
             import rbx_manager.platform.window_manager as core_wm
-            from core.engine import FarmEngine
-            from core.farm_stats import FarmStatsStore
-            from core.models import (
-                AppSettings,
-                SwitchHitConfig,
-                TaskMode,
-            )
+            import rbx_manager.storage.profiles as core_storage
+            from core.models import AppSettings
+            from rbx_manager.farm.engine import FarmEngine
+            from rbx_manager.farm.stats import FarmStatsStore
             from rbx_manager.features import registry as feature_registry
         except Exception as exc:
             self.available = False
@@ -134,15 +122,13 @@ class FarmController:
         self._core_capture = core_capture
         self._core_storage = core_storage
         self._core_wm = core_wm
-        self._TaskMode = TaskMode
         self._feature_registry = feature_registry
 
         self.available = True
         self.import_error = None
 
         # Initialize safe defaults before attempting profile load
-        self.active_task = TaskMode.SWITCH_HIT
-        self.switch_hit = SwitchHitConfig()
+        self.active_task = feature_registry.get_default_feature().id
         self.feature_configs = {
             f.id: f.config_cls() for f in feature_registry.get_features()
         }
@@ -266,9 +252,13 @@ class FarmController:
         if self.screen_rule is not None:
             self.screen_rule.enabled = False
 
-        if self.active_task == self._TaskMode.SWITCH_HIT:
-            if not (self.switch_hit.enabled and self.switch_hit.valid_slots()):
-                self._post("toast", "Select at least one hotbar slot first.", "warn")
+        feat, _fell_back = self._feature_registry.resolve_feature(self.active_task)
+        can_start_fn = getattr(feat, "can_start", None)
+        if callable(can_start_fn):
+            cfg = self.get_feature_config(feat.id)
+            ok_ready, reason = can_start_fn(cfg, self.screen_rule)
+            if not ok_ready:
+                self._post("toast", reason or f"Cannot start {feat.label}.", "warn")
                 return False
 
         win = self.detect_window()
@@ -297,14 +287,13 @@ class FarmController:
         with self._status_lock:
             self.started_at = now
             self._runtime_last_tick = now
-            self._running_task_mode = self.active_task
+            self._running_task_mode = feat.id
             self._last_stats_flush = now
         ok = self._engine.start(
-            self.switch_hit,
+            self.feature_configs,
             self.screen_rule,
             self.settings,
-            active_task=self.active_task,
-            feature_configs=self.feature_configs,
+            active_task=feat.id,
             estop_key_label=self.get_hotkey_display("farm_estop"),
         )
         if not ok:
@@ -361,11 +350,10 @@ class FarmController:
         if self.screen_rule is not None:
             self.screen_rule.enabled = False
         self._engine.update_config(
-            self.switch_hit,
+            self.feature_configs,
             self.screen_rule,
             self.settings,
             active_task=self.active_task,
-            feature_configs=self.feature_configs,
         )
         if self._initialized:
             self._revalidate_hotkeys(emit_change=True)
@@ -392,20 +380,11 @@ class FarmController:
                 return None
         return self._fallback_controller
 
-    def _coerce_task_mode(self, task: Any) -> Any:
+    def _coerce_task_mode(self, task: Any) -> str | None:
         if task is None:
             return None
         raw = str(getattr(task, "value", task) or "").strip().lower()
-        if not raw:
-            return None
-        if self._TaskMode is not None:
-            if isinstance(task, self._TaskMode):
-                return task
-            try:
-                return self._TaskMode(raw)
-            except ValueError:
-                return raw
-        return raw
+        return raw or None
 
     def get_feature_config(self, feature_id: str) -> Any:
         key = str(getattr(feature_id, "value", feature_id) or "").strip().lower()
@@ -463,7 +442,7 @@ class FarmController:
             return base
 
     def reset_stats(self, task: Any = None) -> FarmStatsData | None:
-        """Reset stats for one task (e.g. `TaskMode.FISHING`) or all tasks (`task=None`)."""
+        """Reset stats for one task (e.g. `"fishing"`) or all tasks (`task=None`)."""
         if not self.available or self._engine is None:
             return None
         target_mode = self._coerce_task_mode(task)
@@ -520,12 +499,11 @@ class FarmController:
             return
         self.profile_name = profile
         try:
-            active_task, switch_hit, screen_rule, settings, feature_configs = (
+            active_task, screen_rule, settings, feature_configs = (
                 self._core_storage.load_profile(profile)
             )
             screen_rule.enabled = False
             self.active_task = active_task
-            self.switch_hit = switch_hit
             self.feature_configs = dict(feature_configs or {})
             self.screen_rule = screen_rule
             self.settings = settings
@@ -542,7 +520,6 @@ class FarmController:
                 self.screen_rule.enabled = False
             self._core_storage.save_profile(
                 self.profile_name,
-                self.switch_hit,
                 self.screen_rule,
                 self.settings,
                 active_task=self.active_task,
@@ -588,7 +565,7 @@ class FarmController:
                 allow_chord=allow_chord,
                 can_unbind=can_unbind,
                 app_settings=self.settings,
-                switch_hit=self.switch_hit,
+                switch_hit=self.feature_configs.get("switch_hit"),
                 screen_rule=self.screen_rule,
             )
         )
@@ -629,7 +606,7 @@ class FarmController:
         return self._find_all_conflicts(
             self._hotkeys_cfg,
             app_settings=self.settings,
-            switch_hit=self.switch_hit,
+            switch_hit=self.feature_configs.get("switch_hit"),
             screen_rule=self.screen_rule,
         )
 

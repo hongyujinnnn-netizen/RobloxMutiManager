@@ -1,35 +1,13 @@
-"""Switch Hit / Auto Monster Hunt feature registration (Phase 2 adapter)."""
+"""Switch Hit / Auto Monster Hunt feature registration."""
 
 from __future__ import annotations
 
-import threading
 from typing import Any
 
-from core.models import SwitchHitConfig
 from rbx_manager.farm.base import PanelContext, TaskContext
-
-
-class _PlaceholderPanel:
-    def __init__(self, frame: Any) -> None:
-        self.frame = frame
-
-    def sync_from_config(self) -> None:
-        return None
-
-
-class _EngineLoopAdapter:
-    """Transitional adapter calling the existing FarmEngine._run_loop."""
-
-    def __init__(self, ctx: TaskContext) -> None:
-        self._ctx = ctx
-
-    def run(self, stop_event: threading.Event) -> None:
-        del stop_event
-        self._ctx.engine._run_loop()
-
-    def on_config_changed(self, cfg: Any) -> None:
-        del cfg
-        return None
+from .config import SwitchHitConfig
+from .panel import SwitchHitPanel, SwitchHitStatusGroup
+from .task import SwitchHitTask
 
 
 class SwitchHitFeature:
@@ -48,12 +26,28 @@ class SwitchHitFeature:
     )
     thread_name: str = "SwitchHitWorker"
 
-    def create_task(self, ctx: TaskContext) -> _EngineLoopAdapter:
-        return _EngineLoopAdapter(ctx)
+    def can_start(self, cfg: Any, screen_rule: Any = None) -> tuple[bool, str]:
+        switch_ready = bool(
+            isinstance(cfg, SwitchHitConfig) and cfg.enabled and len(cfg.valid_slots()) > 0
+        )
+        screen_ready = bool(
+            screen_rule is not None and screen_rule.enabled and screen_rule.is_configured()
+        )
+        if not switch_ready and not screen_ready:
+            return (
+                False,
+                "Cannot start: select at least one Switch Hit slot (1–0) or enable a configured Auto Screen Trigger.",
+            )
+        return True, ""
 
-    def build_panel(self, parent: Any, ctx: PanelContext) -> _PlaceholderPanel:
-        del ctx
-        return _PlaceholderPanel(parent)
+    def create_task(self, ctx: TaskContext) -> SwitchHitTask:
+        return SwitchHitTask(ctx)
+
+    def build_panel(self, parent: Any, ctx: PanelContext) -> SwitchHitPanel:
+        return SwitchHitPanel(parent, ctx)
+
+    def build_status_group(self, parent: Any, ctx: PanelContext) -> SwitchHitStatusGroup:
+        return SwitchHitStatusGroup(parent, ctx)
 
 
 FEATURE = SwitchHitFeature()

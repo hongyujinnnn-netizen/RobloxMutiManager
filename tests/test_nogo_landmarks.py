@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from core.models import SwitchHitConfig
+from rbx_manager.features.switch_hit.config import SwitchHitConfig
 from core.navigation import (
     DIRECTIONS_8,
     Landmark,
@@ -203,7 +203,9 @@ def test_nogo_memory_rotation_and_decay() -> None:
 
 
 def test_engine_safe_move_redirects_and_logs() -> None:
-    from core.engine import FarmEngine
+    import threading
+    from rbx_manager.farm.base import TaskContext
+    from rbx_manager.features.switch_hit.task import SwitchHitTask
 
     class _DummyController:
         def __init__(self) -> None:
@@ -221,11 +223,21 @@ def test_engine_safe_move_redirects_and_logs() -> None:
 
     logs: list[str] = []
     ctrl = _DummyController()
-    eng = FarmEngine(controller=ctrl, on_log=logs.append)
+    ctx = TaskContext(
+        controller=ctrl,
+        stop_event=threading.Event(),
+        input_paused=threading.Event(),
+        lock=threading.Lock(),
+        emit_status=lambda *_a, **_kw: None,
+        log=logs.append,
+        stats={},
+        get_settings=lambda: None,
+    )
+    task = SwitchHitTask(ctx)
     img = Image.open(FIXTURE_DIR / "01_brazier_stairs_front.jpg").convert("RGB")
     omap = ObstacleMap.build(img)
 
-    ok, skeys, sux, suy, sdur = eng._safe_move(
+    ok, skeys, sux, suy, sdur = task._safe_move(
         ("W",), 0.0, -1.0, 400, omap, tag="AUTO MONSTER", avoid_landmarks=True, safe_distance=40.0, frame=img
     )
     assert ok is True

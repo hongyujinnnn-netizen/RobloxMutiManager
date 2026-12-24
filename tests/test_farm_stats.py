@@ -8,13 +8,13 @@ import time
 
 import pytest
 
-from core.engine import EngineStatus, FarmEngine
-from core.farm_stats import (
+from rbx_manager.farm.engine import EngineStatus, FarmEngine
+from rbx_manager.farm.stats import (
     FarmStatsData,
     FarmStatsStore,
 )
-from core.models import TaskMode
-from farm_controller import FarmController
+from rbx_manager.farm.controller import FarmController
+from rbx_manager.features.switch_hit.stats import SwitchHitStats
 
 
 def test_store_roundtrip_and_atomic_write(tmp_path: Path) -> None:
@@ -23,7 +23,7 @@ def test_store_roundtrip_and_atomic_write(tmp_path: Path) -> None:
 
     # First load on missing file returns zeroed defaults
     initial = store.load()
-    assert initial.switch_hit.swings == 0
+    assert SwitchHitStats.from_dict(initial.feature_section("switch_hit")).swings == 0
     assert initial.feature_section("fishing").get("catches", 0) == 0
     assert initial.feature_section("auto_mine").get("ores_mined", 0) == 0
     assert not stats_file.exists()
@@ -32,14 +32,17 @@ def test_store_roundtrip_and_atomic_write(tmp_path: Path) -> None:
     st_sh = EngineStatus(
         running=True,
         state_label="Slot 1 · HUNT",
-        task_mode=TaskMode.SWITCH_HIT,
-        total_swings=250,
-        total_loops=25,
-        hits_per_sec=4.5,
-        kills=3,
-        avg_ttk=6.0,
-        ttk_sum_sec=18.0,
-        ttk_count=3,
+        task_mode="switch_hit",
+        feature_stats={
+            "swings": 250,
+            "loops": 25,
+            "last_hits_per_sec": 4.5,
+            "kills": 3,
+            "ttk_sum_sec": 18.0,
+            "ttk_count": 3,
+        },
+        feature_live={"active_slot": "1", "hits_per_sec": 4.5},
+        stats_milestone=True,
     )
     assert store.sync_from_engine_status(st_sh, runtime_delta_sec=12.4, persist=False) is True
     assert stats_file.is_file()
@@ -73,11 +76,12 @@ def test_store_roundtrip_and_atomic_write(tmp_path: Path) -> None:
     # Reload from disk into a brand-new store instance
     reloaded_store = FarmStatsStore(path=stats_file)
     data = reloaded_store.load()
-    assert data.switch_hit.runtime_sec == 12
-    assert data.switch_hit.swings == 250
-    assert data.switch_hit.loops == 25
-    assert data.switch_hit.kills == 3
-    assert data.switch_hit.avg_ttk == pytest.approx(6.0)
+    sh_data = SwitchHitStats.from_dict(data.feature_section("switch_hit"))
+    assert sh_data.runtime_sec == 12
+    assert sh_data.swings == 250
+    assert sh_data.loops == 25
+    assert sh_data.kills == 3
+    assert sh_data.avg_ttk == pytest.approx(6.0)
 
     fi_sec = data.feature_section("fishing")
     assert fi_sec["runtime_sec"] == 30
@@ -98,7 +102,7 @@ def test_corrupt_json_recovery(tmp_path: Path) -> None:
 
     store = FarmStatsStore(path=stats_file)
     data = store.load()
-    assert data.switch_hit.swings == 0
+    assert SwitchHitStats.from_dict(data.feature_section("switch_hit")).swings == 0
     assert data.feature_section("fishing").get("catches", 0) == 0
     assert stats_file.with_suffix(".json.bak").is_file()
     # Rewritten file is now valid JSON
@@ -113,12 +117,14 @@ def test_engine_hydration_and_scoped_reset(tmp_path: Path) -> None:
         EngineStatus(
             running=False,
             state_label="Stopped",
-            task_mode=TaskMode.SWITCH_HIT,
-            total_swings=900,
-            total_loops=90,
-            kills=4,
-            ttk_sum_sec=32.0,
-            ttk_count=4,
+            task_mode="switch_hit",
+            feature_stats={
+                "swings": 900,
+                "loops": 90,
+                "kills": 4,
+                "ttk_sum_sec": 32.0,
+                "ttk_count": 4,
+            },
         ),
         persist=True,
     )
@@ -143,10 +149,11 @@ def test_engine_hydration_and_scoped_reset(tmp_path: Path) -> None:
 
     engine = FarmEngine()
     engine.load_stats(store.load())
-    assert engine._total_swings == 900
-    assert engine._total_loops == 90
-    assert engine._hunt.kills == 4
-    assert engine._hunt.avg_ttk == pytest.approx(8.0)
+    sh_loaded = SwitchHitStats.from_dict(engine.get_feature_stats("switch_hit"))
+    assert sh_loaded.swings == 900
+    assert sh_loaded.loops == 90
+    assert sh_loaded.kills == 4
+    assert sh_loaded.avg_ttk == pytest.approx(8.0)
     fi_loaded = engine.get_feature_stats("fishing")
     assert fi_loaded["casts"] == 20
     assert fi_loaded["catches"] == 15
@@ -158,14 +165,16 @@ def test_engine_hydration_and_scoped_reset(tmp_path: Path) -> None:
     assert engine.get_feature_stats("fishing").get("casts", 0) == 0
     assert engine.get_feature_stats("fishing").get("catches", 0) == 0
     assert engine.get_feature_stats("fishing").get("items_total", {}) == {}
-    assert engine._total_swings == 900
-    assert engine._hunt.kills == 4
+    sh_after_fi = SwitchHitStats.from_dict(engine.get_feature_stats("switch_hit"))
+    assert sh_after_fi.swings == 900
+    assert sh_after_fi.kills == 4
     assert engine.get_feature_stats("auto_mine")["ores_mined"] == 19
 
     # Reset all -> everything zeroed
     engine.reset_stats(None)
-    assert engine._total_swings == 0
-    assert engine._hunt.kills == 0
+    sh_after_all = SwitchHitStats.from_dict(engine.get_feature_stats("switch_hit"))
+    assert sh_after_all.swings == 0
+    assert sh_after_all.kills == 0
     assert engine.get_feature_stats("auto_mine").get("ores_mined", 0) == 0
 
 
@@ -310,14 +319,15 @@ def test_farm_view_reads_json_and_renders_recent_and_summary(tmp_path: Path, mon
     root.withdraw()
     ctrl = FarmController(lambda *_args: None, enable_hotkeys=False, stats_path=stats_file)
     try:
-        ctrl.active_task = TaskMode.SWITCH_HIT
+        ctrl.active_task = "switch_hit"
         view = FarmView(root, _DummyApp(), ctrl)
         root.update_idletasks()
 
         # Switch Hit hydrated directly from farm_stats.json
-        assert view._st_swings_lbl.cget("text") == "4,200"
-        assert view._st_loops_lbl.cget("text") == "420"
-        assert view._st_kills_lbl.cget("text") == "12  (8.0s)"
+        sh_grp = view._feature_status_groups["switch_hit"]
+        assert sh_grp.swings_lbl.cget("text") == "4,200"
+        assert sh_grp.loops_lbl.cget("text") == "420"
+        assert sh_grp.kills_lbl.cget("text") == "12  (8.0s)"
         assert view._st_runtime_lbl.cget("text") == "01:01:01"
         assert view._st_reset_btn.cget("text") == "Reset Switch Hit"
 
@@ -361,9 +371,9 @@ def test_farm_view_reads_json_and_renders_recent_and_summary(tmp_path: Path, mon
         root.update_idletasks()
         if "auto_mine" in view._feature_status_groups:
             assert view._feature_status_groups["auto_mine"].ores_mined_lbl.cget("text") == "0"
-        assert view._st_swings_lbl.cget("text") == "0"
+        assert sh_grp.swings_lbl.cget("text") == "0"
         persisted = json.loads(stats_file.read_text(encoding="utf-8"))
-        assert persisted["switch_hit"]["swings"] == 0
+        assert persisted["features"].get("switch_hit", {}).get("swings", 0) == 0
         assert persisted["features"].get("fishing", {}).get("catches", 0) == 0
         assert persisted["features"].get("auto_mine", {}).get("ores_mined", 0) == 0
     finally:

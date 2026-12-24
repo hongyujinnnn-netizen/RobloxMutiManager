@@ -251,12 +251,12 @@ Same for Christmas: delete `ui/themes/seasonal/xmas/` + its registry line (and `
 - [x] Move `tests/test_fishing.py`
 
 ### Phase 5: Extract Switch-Hit / Hunt
-- [ ] `config.py` ← `SwitchHitConfig`, `MoveMode`, `HitMode`, `SwitchMethod`
-- [ ] `hunt.py` ← `core/hunt.py`
-- [ ] `task.py` ← `engine._run_loop`, `_run_movement_loop`, `_execute_wall_escape`, `_safe_move`, switch/rule actions
-- [ ] `panel.py` ← `farm_view._sh_*`
-- [ ] Move `tests/test_hunt.py`, `tests/fixtures/monster/`
-- [ ] `farm/engine.py` now only has lifecycle (start/stop/pause/status) — target < 400 lines
+- [x] `config.py` ← `SwitchHitConfig`, `MoveMode`, `HitMode`, `SwitchMethod`
+- [x] `hunt.py` ← `core/hunt.py`
+- [x] `task.py` ← `engine._run_loop`, `_run_movement_loop`, `_execute_wall_escape`, `_safe_move`, switch/rule actions
+- [x] `panel.py` ← `farm_view._sh_*`
+- [x] Move `tests/test_hunt.py`, `tests/fixtures/monster/`
+- [x] `farm/engine.py` now only has lifecycle (start/stop/pause/status) — target < 400 lines
 
 ### Phase 6: Split `navigation.py`
 - [ ] `vision/obstacles.py` ← `ObstacleMap`, `choose_safe_direction`, `WallStuckHelper`, `PortalInfo`

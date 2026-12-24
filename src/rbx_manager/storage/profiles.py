@@ -1,4 +1,4 @@
-"""JSON profile persistence for Switch Hit, Fishing, Auto Screen Match, and settings."""
+"""JSON profile persistence for farm features, Auto Screen Match, and settings."""
 
 from __future__ import annotations
 
@@ -6,15 +6,9 @@ import json
 import logging
 import re
 from pathlib import Path
+from typing import Any
 
-from core.models import (
-    ActionType,
-    AppSettings,
-    FarmRule,
-    MatchMode,
-    SwitchHitConfig,
-    TaskMode,
-)
+from core.models import ActionType, AppSettings, FarmRule, MatchMode
 from rbx_manager.features import registry as feature_registry
 from rbx_manager.storage.paths import get_profiles_dir
 
@@ -27,7 +21,6 @@ _KNOWN_PROFILE_KEYS = frozenset(
         "active_task",
         "task",
         "settings",
-        "switch_hit",
         "screen_rule",
         "rules",
         "features",
@@ -69,14 +62,15 @@ def list_profiles() -> list[str]:
 
 def save_profile(
     profile_name: str,
-    switch_hit: SwitchHitConfig,
     screen_rule: FarmRule,
     settings: AppSettings,
-    active_task: Any = TaskMode.SWITCH_HIT,
+    active_task: Any = None,
     feature_configs: dict[str, Any] | None = None,
 ) -> Path:
     path = get_profile_path(profile_name)
-    active_task_val = str(getattr(active_task, "value", active_task) or feature_registry.DEFAULT_FEATURE_ID)
+    active_task_val = str(
+        getattr(active_task, "value", active_task) or feature_registry.DEFAULT_FEATURE_ID
+    )
 
     existing: dict = {}
     if path.is_file():
@@ -98,14 +92,12 @@ def save_profile(
             "profile_name": sanitize_profile_name(profile_name),
             "active_task": active_task_val,
             "settings": settings.to_dict(),
-            "switch_hit": switch_hit.to_dict(),
             "screen_rule": screen_rule.to_dict(),
         }
     )
 
     existing_features = existing.get("features")
     merged_features: dict = dict(existing_features) if isinstance(existing_features, dict) else {}
-    merged_features["switch_hit"] = switch_hit.to_dict()
     if isinstance(feature_configs, dict):
         for fid, cfg in feature_configs.items():
             if hasattr(cfg, "to_dict"):
@@ -120,7 +112,7 @@ def save_profile(
 
 def load_profile(
     profile_name: str,
-) -> tuple[Any, SwitchHitConfig, FarmRule, AppSettings, dict[str, Any]]:
+) -> tuple[str, FarmRule, AppSettings, dict[str, Any]]:
     path = get_profile_path(profile_name)
     safe_name = sanitize_profile_name(profile_name)
     if not path.exists():
@@ -128,8 +120,7 @@ def load_profile(
             f.id: f.config_cls() for f in feature_registry.get_features()
         }
         return (
-            TaskMode.SWITCH_HIT,
-            SwitchHitConfig(),
+            feature_registry.get_default_feature().id,
             create_default_screen_rule(),
             AppSettings(last_profile_name=safe_name),
             default_feature_configs,
@@ -150,10 +141,6 @@ def load_profile(
             raw_task,
             feature.id,
         )
-    try:
-        active_task: Any = TaskMode(feature.id)
-    except ValueError:
-        active_task = feature.id
 
     raw_features = raw.get("features") if isinstance(raw.get("features"), dict) else {}
 
@@ -165,8 +152,6 @@ def load_profile(
         if isinstance(direct, dict):
             return direct
         return None
-
-    switch_hit = SwitchHitConfig.from_dict(_feature_cfg("switch_hit"))
 
     feature_configs: dict[str, Any] = {}
     for feat in feature_registry.get_features():
@@ -183,4 +168,4 @@ def load_profile(
     else:
         screen_rule = create_default_screen_rule()
 
-    return active_task, switch_hit, screen_rule, settings, feature_configs
+    return feature.id, screen_rule, settings, feature_configs

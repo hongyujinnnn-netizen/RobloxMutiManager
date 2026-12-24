@@ -34,10 +34,10 @@ from rbx_manager.platform.keybinds import (
     tk_event_modifiers,
     tk_keysym_to_name,
 )
-from core.respawn import RespawnService
+from rbx_manager.farm.respawn import RespawnService
 from rbx_manager.updater import updater as app_updater
 from rbx_manager.platform.window_manager import get_client_rect_screen, get_foreground_roblox_pid
-from farm_controller import FarmController
+from rbx_manager.farm.controller import FarmController
 from farm_view import FarmView
 from rbx_manager.storage.app_storage import Account, SavedGame, SavedServer, Storage
 from rbx_manager.app.version import APP_VERSION, RELEASES_PAGE_URL, get_runtime_version

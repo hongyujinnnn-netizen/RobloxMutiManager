@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable
 
-from core.models import AppSettings, FarmRule, HOTBAR_KEYS, SwitchHitConfig
+from core.models import AppSettings, FarmRule, HOTBAR_KEYS
 
 
 @dataclass(frozen=True)
@@ -411,7 +411,7 @@ def find_conflicts(
     allow_chord: bool = True,
     can_unbind: bool = True,
     app_settings: AppSettings | None = None,
-    switch_hit: SwitchHitConfig | None = None,
+    switch_hit: Any = None,
     screen_rule: FarmRule | None = None,
 ) -> list[KeyConflict]:
     """Return every conflict for a candidate hotkey binding (empty list = valid).
@@ -514,7 +514,7 @@ def find_all_conflicts(
     bindings: Any,
     *,
     app_settings: AppSettings | None = None,
-    switch_hit: SwitchHitConfig | None = None,
+    switch_hit: Any = None,
     screen_rule: FarmRule | None = None,
 ) -> dict[str, list[KeyConflict]]:
     """Validate every enabled action in a HotkeyConfig or binding mapping.
