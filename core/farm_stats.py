@@ -17,9 +17,8 @@ from typing import Any
 from rbx_manager.storage.paths import get_farm_stats_path
 
 STATS_SCHEMA_VERSION = 1
-MAX_FISHING_HISTORY = 500
-VALID_TASK_KEYS = ("switch_hit", "fishing")
-_RESERVED_TOP_KEYS = frozenset({"version", "updated_at", "switch_hit", "fishing", "features"})
+VALID_TASK_KEYS = ("switch_hit",)
+_RESERVED_TOP_KEYS = frozenset({"version", "updated_at", "switch_hit", "features"})
 
 
 def _safe_int(value: Any, default: int = 0, *, minimum: int = 0) -> int:
@@ -47,55 +46,6 @@ def _now_iso() -> str:
 def _normalize_task_key(task: Any) -> str:
     raw = str(getattr(task, "value", task) or "").strip().lower()
     return raw or "switch_hit"
-
-
-@dataclass
-class CatchRecord:
-    ts: str = ""
-    time: str = ""
-    item: str = ""
-    qty: int = 0
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "ts": self.ts,
-            "time": self.time,
-            "item": self.item,
-            "qty": max(0, int(self.qty)),
-        }
-
-    def to_tuple(self) -> tuple[str, str, int]:
-        return (self.time or self.ts, self.item, max(0, int(self.qty)))
-
-    @classmethod
-    def from_raw(cls, raw: Any) -> CatchRecord | None:
-        if isinstance(raw, CatchRecord):
-            if not raw.item:
-                return None
-            return cls(ts=raw.ts, time=raw.time, item=raw.item, qty=max(0, int(raw.qty)))
-        if isinstance(raw, dict):
-            item = str(raw.get("item") or raw.get("name") or "").strip()
-            if not item:
-                return None
-            ts_val = str(raw.get("ts") or "").strip()
-            time_val = str(raw.get("time") or "").strip()
-            if not time_val and ts_val:
-                time_val = ts_val[-8:] if len(ts_val) >= 8 else ts_val
-            if not ts_val and time_val:
-                ts_val = time_val
-            qty = _safe_int(raw.get("qty", 0), 0)
-            return cls(ts=ts_val, time=time_val, item=item, qty=qty)
-        if isinstance(raw, (list, tuple)) and len(raw) >= 3:
-            time_val = str(raw[0] or "").strip()
-            item = str(raw[1] or "").strip()
-            if not item:
-                return None
-            qty = _safe_int(raw[2], 0)
-            ts_val = time_val
-            if len(time_val) == 8 and ":" in time_val:
-                ts_val = f"{time.strftime('%Y-%m-%d')} {time_val}"
-            return cls(ts=ts_val, time=time_val, item=item, qty=qty)
-        return None
 
 
 @dataclass
@@ -134,7 +84,6 @@ class SwitchHitStats:
         kills = _safe_int(raw.get("kills", 0))
         ttk_count = _safe_int(raw.get("ttk_count", 0))
         ttk_sum = _safe_float(raw.get("ttk_sum_sec", 0.0))
-        # Fallback if an older/hand-edited JSON only set avg_ttk_sec + kills
         if ttk_count == 0 and kills > 0 and "avg_ttk_sec" in raw:
             avg_v = _safe_float(raw.get("avg_ttk_sec", 0.0))
             if avg_v > 0.0:
@@ -153,79 +102,14 @@ class SwitchHitStats:
 
 
 @dataclass
-class FishingStats:
-    runtime_sec: int = 0
-    casts: int = 0
-    catches: int = 0
-    last_item: str = ""
-    last_stop_reason: str = ""
-    items_total: dict[str, int] = field(default_factory=dict)
-    history: list[CatchRecord] = field(default_factory=list)
-    last_state: str = "Idle"
-
-    def history_tuples(self) -> list[tuple[str, str, int]]:
-        return [rec.to_tuple() for rec in self.history]
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "runtime_sec": max(0, int(self.runtime_sec)),
-            "casts": max(0, int(self.casts)),
-            "catches": max(0, int(self.catches)),
-            "last_item": str(self.last_item or ""),
-            "last_stop_reason": str(self.last_stop_reason or ""),
-            "items_total": {
-                str(k): max(0, int(v))
-                for k, v in self.items_total.items()
-                if str(k).strip()
-            },
-            "history": [rec.to_dict() for rec in self.history[-MAX_FISHING_HISTORY:]],
-            "last_state": str(self.last_state or "Idle"),
-        }
-
-    @classmethod
-    def from_dict(cls, raw: Any) -> FishingStats:
-        if not isinstance(raw, dict):
-            return cls()
-        items_total: dict[str, int] = {}
-        raw_items = raw.get("items_total")
-        if isinstance(raw_items, dict):
-            for k, v in raw_items.items():
-                name = str(k or "").strip()
-                if name:
-                    items_total[name] = _safe_int(v, 0)
-
-        history: list[CatchRecord] = []
-        raw_hist = raw.get("history")
-        if isinstance(raw_hist, list):
-            for entry in raw_hist[-MAX_FISHING_HISTORY:]:
-                rec = CatchRecord.from_raw(entry)
-                if rec is not None:
-                    history.append(rec)
-
-        return cls(
-            runtime_sec=_safe_int(raw.get("runtime_sec", 0)),
-            casts=_safe_int(raw.get("casts", 0)),
-            catches=_safe_int(raw.get("catches", 0)),
-            last_item=str(raw.get("last_item") or ""),
-            last_stop_reason=str(raw.get("last_stop_reason") or ""),
-            items_total=items_total,
-            history=history,
-            last_state=str(raw.get("last_state") or "Idle"),
-        )
-
-
-@dataclass
 class FarmStatsData:
     version: int = STATS_SCHEMA_VERSION
     updated_at: str = ""
     switch_hit: SwitchHitStats = field(default_factory=SwitchHitStats)
-    fishing: FishingStats = field(default_factory=FishingStats)
     feature_sections: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def runtime_for(self, task: Any) -> int:
         key = _normalize_task_key(task)
-        if key == "fishing":
-            return self.fishing.runtime_sec
         if key == "switch_hit":
             return self.switch_hit.runtime_sec
         sec = self.feature_sections.get(key)
@@ -233,8 +117,6 @@ class FarmStatsData:
 
     def last_state_for(self, task: Any) -> str:
         key = _normalize_task_key(task)
-        if key == "fishing":
-            return self.fishing.last_state or "Idle"
         if key == "switch_hit":
             return self.switch_hit.last_state or "Idle"
         sec = self.feature_sections.get(key)
@@ -244,8 +126,6 @@ class FarmStatsData:
         key = str(getattr(feature_id, "value", feature_id) or "").strip().lower()
         if key == "switch_hit":
             return self.switch_hit.to_dict()
-        if key == "fishing":
-            return self.fishing.to_dict()
         sec = self.feature_sections.get(key)
         return dict(sec) if isinstance(sec, dict) else {}
 
@@ -254,17 +134,14 @@ class FarmStatsData:
 
     def to_dict(self) -> dict[str, Any]:
         sh_dict = self.switch_hit.to_dict()
-        fi_dict = self.fishing.to_dict()
         features: dict[str, Any] = {
             str(k): dict(v) for k, v in self.feature_sections.items() if isinstance(v, dict)
         }
         features["switch_hit"] = sh_dict
-        features["fishing"] = fi_dict
         return {
             "version": STATS_SCHEMA_VERSION,
             "updated_at": self.updated_at or _now_iso(),
             "switch_hit": sh_dict,
-            "fishing": fi_dict,
             "features": features,
         }
 
@@ -284,22 +161,6 @@ class FarmStatsData:
                 ("ttk_sum_sec", ("ttk_sum_sec",)),
                 ("ttk_count", ("ttk_count",)),
                 ("avg_ttk_sec", ("avg_ttk_sec", "avg_ttk")),
-            ):
-                for s in srcs:
-                    if s in raw:
-                        out[dst] = raw[s]
-                        break
-            return out
-
-        def _legacy_fi() -> dict[str, Any]:
-            out: dict[str, Any] = {}
-            for dst, srcs in (
-                ("casts", ("casts", "fishing_loops")),
-                ("catches", ("catches", "fishing_catches")),
-                ("last_item", ("last_item", "fishing_last_item")),
-                ("last_stop_reason", ("last_stop_reason", "fishing_stop_reason")),
-                ("items_total", ("items_total", "fishing_items")),
-                ("history", ("history", "fishing_item_history")),
             ):
                 for s in srcs:
                     if s in raw:
@@ -330,12 +191,27 @@ class FarmStatsData:
         # Legacy flat-key migration compatibility
         if "ores_mined" in raw and "auto_mine" not in feature_sections:
             feature_sections["auto_mine"] = {"ores_mined": _safe_int(raw["ores_mined"], 0)}
+        if "fishing" not in feature_sections:
+            fi_legacy: dict[str, Any] = {}
+            for dst, srcs in (
+                ("casts", ("casts", "fishing_loops")),
+                ("catches", ("catches", "fishing_catches")),
+                ("last_item", ("last_item", "fishing_last_item")),
+                ("last_stop_reason", ("last_stop_reason", "fishing_stop_reason")),
+                ("items_total", ("items_total", "fishing_items")),
+                ("history", ("history", "fishing_item_history")),
+            ):
+                for s in srcs:
+                    if s in raw:
+                        fi_legacy[dst] = raw[s]
+                        break
+            if fi_legacy:
+                feature_sections["fishing"] = fi_legacy
 
         return cls(
             version=STATS_SCHEMA_VERSION,
             updated_at=str(raw.get("updated_at") or ""),
             switch_hit=SwitchHitStats.from_dict(_pick_section("switch_hit", _legacy_sh)),
-            fishing=FishingStats.from_dict(_pick_section("fishing", _legacy_fi)),
             feature_sections=feature_sections,
         )
 
@@ -438,9 +314,7 @@ class FarmStatsStore:
             whole = int(total)
             self._runtime_frac[key] = total - whole
             if whole > 0:
-                if key == "fishing":
-                    self._data.fishing.runtime_sec += whole
-                elif key == "switch_hit":
+                if key == "switch_hit":
                     self._data.switch_hit.runtime_sec += whole
                 else:
                     sec = self._data.feature_sections.setdefault(
@@ -516,60 +390,6 @@ class FarmStatsStore:
             if task_key == "switch_hit":
                 sh.last_state = state_label
 
-            # Fishing counters
-            fi = self._data.fishing
-            new_casts = _safe_int(getattr(st, "fishing_loops", fi.casts), fi.casts)
-            new_catches = _safe_int(getattr(st, "fishing_catches", fi.catches), fi.catches)
-            new_last_item = str(getattr(st, "fishing_last_item", "") or "")
-            new_stop_reason = str(getattr(st, "fishing_stop_reason", "") or "")
-
-            if new_catches != fi.catches:
-                milestone = True
-            if new_stop_reason and new_stop_reason != fi.last_stop_reason:
-                milestone = True
-
-            fi.casts = new_casts
-            fi.catches = new_catches
-            if new_last_item:
-                fi.last_item = new_last_item
-            fi.last_stop_reason = new_stop_reason
-
-            raw_items = getattr(st, "fishing_items", None)
-            if isinstance(raw_items, dict):
-                fi.items_total = {
-                    str(k).strip(): _safe_int(v, 0)
-                    for k, v in raw_items.items()
-                    if str(k).strip()
-                }
-
-            raw_hist = getattr(st, "fishing_item_history", None)
-            if isinstance(raw_hist, (list, tuple)):
-                trimmed = list(raw_hist[-MAX_FISHING_HISTORY:])
-                old_by_tuple: dict[tuple[str, str, int], list[CatchRecord]] = {}
-                for old_rec in fi.history:
-                    old_by_tuple.setdefault(old_rec.to_tuple(), []).append(old_rec)
-
-                parsed_hist: list[CatchRecord] = []
-                for entry in trimmed:
-                    rec = CatchRecord.from_raw(entry)
-                    if rec is None:
-                        continue
-                    bucket = old_by_tuple.get(rec.to_tuple())
-                    if bucket:
-                        # Preserve original full timestamp for already-saved records
-                        parsed_hist.append(bucket.pop(0))
-                    else:
-                        parsed_hist.append(rec)
-
-                old_sig = [r.to_tuple() for r in fi.history]
-                new_sig = [r.to_tuple() for r in parsed_hist]
-                if new_sig != old_sig:
-                    milestone = True
-                fi.history = parsed_hist
-
-            if task_key == "fishing":
-                fi.last_state = state_label
-
             if persist or milestone:
                 self.save()
 
@@ -580,9 +400,7 @@ class FarmStatsStore:
         key = _normalize_task_key(task)
         with self._lock:
             self._runtime_frac[key] = 0.0
-            if key == "fishing":
-                self._data.fishing = FishingStats()
-            elif key == "switch_hit":
+            if key == "switch_hit":
                 self._data.switch_hit = SwitchHitStats()
             else:
                 self._data.feature_sections[key] = {"runtime_sec": 0, "last_state": "Idle"}

@@ -28,6 +28,9 @@ class TaskContext:
     capture_pil_frame: Callable[..., Any] | None = None
     safe_move: Callable[..., Any] | None = None
     estop_key_label: str = "F8"
+    ocr_fn: Any = None
+    maybe_run_screen_match: Callable[..., bool] | None = None
+    get_screen_rule: Callable[[], Any] | None = None
     engine: Any = None
 
 

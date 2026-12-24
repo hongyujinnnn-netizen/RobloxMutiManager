@@ -10,10 +10,8 @@ import pytest
 
 from core.engine import EngineStatus, FarmEngine
 from core.farm_stats import (
-    CatchRecord,
     FarmStatsData,
     FarmStatsStore,
-    MAX_FISHING_HISTORY,
 )
 from core.models import TaskMode
 from farm_controller import FarmController
@@ -26,7 +24,7 @@ def test_store_roundtrip_and_atomic_write(tmp_path: Path) -> None:
     # First load on missing file returns zeroed defaults
     initial = store.load()
     assert initial.switch_hit.swings == 0
-    assert initial.fishing.catches == 0
+    assert initial.feature_section("fishing").get("catches", 0) == 0
     assert initial.feature_section("auto_mine").get("ores_mined", 0) == 0
     assert not stats_file.exists()
 
@@ -50,20 +48,17 @@ def test_store_roundtrip_and_atomic_write(tmp_path: Path) -> None:
     st_fi = EngineStatus(
         running=True,
         state_label="CAUGHT 8x Void Pearl",
-        task_mode=TaskMode.FISHING,
-        total_swings=250,
-        total_loops=25,
-        kills=3,
-        ttk_sum_sec=18.0,
-        ttk_count=3,
-        fishing_loops=10,
-        fishing_catches=8,
-        fishing_items={"Void Pearl": 24, "Gold Fish": 3},
-        fishing_item_history=[
-            ("22:01:00", "Gold Fish", 3),
-            ("22:05:12", "Void Pearl", 8),
-        ],
-        fishing_last_item="8x Void Pearl",
+        task_mode="fishing",
+        feature_stats={
+            "casts": 10,
+            "catches": 8,
+            "items_total": {"Void Pearl": 24, "Gold Fish": 3},
+            "history": [
+                {"ts": "2026-12-24 22:01:00", "time": "22:01:00", "item": "Gold Fish", "qty": 3},
+                {"ts": "2026-12-24 22:05:12", "time": "22:05:12", "item": "Void Pearl", "qty": 8},
+            ],
+            "last_item": "8x Void Pearl",
+        },
     )
     assert store.sync_from_engine_status(st_fi, runtime_delta_sec=30.0, persist=False) is True
 
@@ -71,18 +66,6 @@ def test_store_roundtrip_and_atomic_write(tmp_path: Path) -> None:
         running=True,
         state_label="Mining ore",
         task_mode="auto_mine",
-        total_swings=250,
-        total_loops=25,
-        kills=3,
-        ttk_sum_sec=18.0,
-        ttk_count=3,
-        fishing_loops=10,
-        fishing_catches=8,
-        fishing_items={"Void Pearl": 24, "Gold Fish": 3},
-        fishing_item_history=[
-            ("22:01:00", "Gold Fish", 3),
-            ("22:05:12", "Void Pearl", 8),
-        ],
         feature_stats={"ores_mined": 14},
     )
     assert store.sync_from_engine_status(st_am, runtime_delta_sec=45.0, persist=False) is True
@@ -96,13 +79,14 @@ def test_store_roundtrip_and_atomic_write(tmp_path: Path) -> None:
     assert data.switch_hit.kills == 3
     assert data.switch_hit.avg_ttk == pytest.approx(6.0)
 
-    assert data.fishing.runtime_sec == 30
-    assert data.fishing.casts == 10
-    assert data.fishing.catches == 8
-    assert data.fishing.items_total == {"Void Pearl": 24, "Gold Fish": 3}
-    assert len(data.fishing.history) == 2
-    assert data.fishing.history[-1].item == "Void Pearl"
-    assert data.fishing.history[-1].qty == 8
+    fi_sec = data.feature_section("fishing")
+    assert fi_sec["runtime_sec"] == 30
+    assert fi_sec["casts"] == 10
+    assert fi_sec["catches"] == 8
+    assert fi_sec["items_total"] == {"Void Pearl": 24, "Gold Fish": 3}
+    assert len(fi_sec["history"]) == 2
+    assert fi_sec["history"][-1]["item"] == "Void Pearl"
+    assert fi_sec["history"][-1]["qty"] == 8
 
     assert data.feature_section("auto_mine")["runtime_sec"] == 45
     assert data.feature_section("auto_mine")["ores_mined"] == 14
@@ -115,86 +99,43 @@ def test_corrupt_json_recovery(tmp_path: Path) -> None:
     store = FarmStatsStore(path=stats_file)
     data = store.load()
     assert data.switch_hit.swings == 0
-    assert data.fishing.catches == 0
+    assert data.feature_section("fishing").get("catches", 0) == 0
     assert stats_file.with_suffix(".json.bak").is_file()
     # Rewritten file is now valid JSON
     parsed = json.loads(stats_file.read_text(encoding="utf-8"))
     assert parsed["version"] == 1
 
 
-def test_fishing_history_capped_with_exact_totals_and_preserved_ts(tmp_path: Path) -> None:
-    stats_file = tmp_path / "farm_stats.json"
-    store = FarmStatsStore(path=stats_file)
-
-    # Pre-seed an entry with a past date timestamp
-    raw_seed = FarmStatsData()
-    raw_seed.fishing.history.append(
-        CatchRecord(ts="2026-12-20 10:00:00", time="10:00:00", item="Old Fish", qty=1)
-    )
-    raw_seed.fishing.items_total = {"Old Fish": 1}
-    raw_seed.fishing.catches = 1
-    stats_file.write_text(json.dumps(raw_seed.to_dict()), encoding="utf-8")
-    store.load()
-
-    # Sync keeping old entry plus adding 520 new catches
-    hist = [("10:00:00", "Old Fish", 1)] + [
-        (f"11:{(i // 60) % 60:02d}:{i % 60:02d}", "Void Pearl", 2) for i in range(520)
-    ]
-    st = EngineStatus(
-        running=True,
-        state_label="CAUGHT 2x Void Pearl",
-        task_mode=TaskMode.FISHING,
-        fishing_loops=521,
-        fishing_catches=521,
-        fishing_items={"Old Fish": 1, "Void Pearl": 1040},
-        fishing_item_history=hist,
-        fishing_last_item="2x Void Pearl",
-    )
-    store.sync_from_engine_status(st, persist=True)
-
-    reloaded = FarmStatsStore(path=stats_file).load()
-    assert len(reloaded.fishing.history) == MAX_FISHING_HISTORY
-    assert reloaded.fishing.items_total == {"Old Fish": 1, "Void Pearl": 1040}
-    assert reloaded.fishing.catches == 521
-
-    # Also verify original ts is preserved when entry stays within the 500 window
-    stats_file2 = tmp_path / "farm_stats_preserve.json"
-    stats_file2.write_text(json.dumps(raw_seed.to_dict()), encoding="utf-8")
-    store2 = FarmStatsStore(path=stats_file2)
-    store2.load()
-    st2 = EngineStatus(
-        running=True,
-        state_label="CAUGHT 5x Gem",
-        task_mode=TaskMode.FISHING,
-        fishing_loops=2,
-        fishing_catches=2,
-        fishing_items={"Old Fish": 1, "Gem": 5},
-        fishing_item_history=[("10:00:00", "Old Fish", 1), ("23:00:01", "Gem", 5)],
-    )
-    store2.sync_from_engine_status(st2, persist=True)
-    reloaded2 = FarmStatsStore(path=stats_file2).load()
-    assert reloaded2.fishing.history[0].ts == "2026-12-20 10:00:00"
-    assert reloaded2.fishing.history[1].item == "Gem"
-
-
 def test_engine_hydration_and_scoped_reset(tmp_path: Path) -> None:
     stats_file = tmp_path / "farm_stats.json"
     store = FarmStatsStore(path=stats_file)
-    st = EngineStatus(
-        running=False,
-        state_label="Stopped",
-        task_mode=TaskMode.FISHING,
-        total_swings=900,
-        total_loops=90,
-        kills=4,
-        ttk_sum_sec=32.0,
-        ttk_count=4,
-        fishing_loops=20,
-        fishing_catches=15,
-        fishing_items={"Void Pearl": 40},
-        fishing_item_history=[("12:00:00", "Void Pearl", 4)],
+    store.sync_from_engine_status(
+        EngineStatus(
+            running=False,
+            state_label="Stopped",
+            task_mode=TaskMode.SWITCH_HIT,
+            total_swings=900,
+            total_loops=90,
+            kills=4,
+            ttk_sum_sec=32.0,
+            ttk_count=4,
+        ),
+        persist=True,
     )
-    store.sync_from_engine_status(st, persist=True)
+    store.sync_from_engine_status(
+        EngineStatus(
+            running=False,
+            state_label="Stopped",
+            task_mode="fishing",
+            feature_stats={
+                "casts": 20,
+                "catches": 15,
+                "items_total": {"Void Pearl": 40},
+                "history": [{"ts": "2026-12-24 12:00:00", "time": "12:00:00", "item": "Void Pearl", "qty": 4}],
+            },
+        ),
+        persist=True,
+    )
     store.sync_from_engine_status(
         EngineStatus(running=False, state_label="Stopped", task_mode="auto_mine", feature_stats={"ores_mined": 19}),
         persist=True,
@@ -206,16 +147,17 @@ def test_engine_hydration_and_scoped_reset(tmp_path: Path) -> None:
     assert engine._total_loops == 90
     assert engine._hunt.kills == 4
     assert engine._hunt.avg_ttk == pytest.approx(8.0)
-    assert engine._fishing_loops == 20
-    assert engine._fishing_catches == 15
-    assert engine._fishing_items == {"Void Pearl": 40}
+    fi_loaded = engine.get_feature_stats("fishing")
+    assert fi_loaded["casts"] == 20
+    assert fi_loaded["catches"] == 15
+    assert fi_loaded["items_total"] == {"Void Pearl": 40}
     assert engine.get_feature_stats("auto_mine")["ores_mined"] == 19
 
     # Reset only Fishing -> Switch Hit and Auto Mine stay intact
-    engine.reset_stats(TaskMode.FISHING)
-    assert engine._fishing_loops == 0
-    assert engine._fishing_catches == 0
-    assert engine._fishing_items == {}
+    engine.reset_stats("fishing")
+    assert engine.get_feature_stats("fishing").get("casts", 0) == 0
+    assert engine.get_feature_stats("fishing").get("catches", 0) == 0
+    assert engine.get_feature_stats("fishing").get("items_total", {}) == {}
     assert engine._total_swings == 900
     assert engine._hunt.kills == 4
     assert engine.get_feature_stats("auto_mine")["ores_mined"] == 19
@@ -243,30 +185,34 @@ def test_controller_persists_and_reloads_across_restart(tmp_path: Path, monkeypa
     # Simulate an active fishing session receiving status updates and stopping
     ctrl1._runtime_last_tick = time.monotonic() - 5.0
     ctrl1.started_at = ctrl1._runtime_last_tick
-    ctrl1._running_task_mode = TaskMode.FISHING
+    ctrl1._running_task_mode = "fishing"
 
     ctrl1._on_engine_status(
         EngineStatus(
             running=True,
             state_label="CAUGHT 3x Abyssal Coral",
-            task_mode=TaskMode.FISHING,
-            fishing_loops=6,
-            fishing_catches=5,
-            fishing_items={"Abyssal Coral": 9},
-            fishing_item_history=[("21:10:00", "Abyssal Coral", 3)],
-            fishing_last_item="3x Abyssal Coral",
+            task_mode="fishing",
+            feature_stats={
+                "casts": 6,
+                "catches": 5,
+                "items_total": {"Abyssal Coral": 9},
+                "history": [{"ts": "2026-12-24 21:10:00", "time": "21:10:00", "item": "Abyssal Coral", "qty": 3}],
+                "last_item": "3x Abyssal Coral",
+            },
         )
     )
     ctrl1._on_engine_status(
         EngineStatus(
             running=False,
             state_label="Stopped",
-            task_mode=TaskMode.FISHING,
-            fishing_loops=6,
-            fishing_catches=5,
-            fishing_items={"Abyssal Coral": 9},
-            fishing_item_history=[("21:10:00", "Abyssal Coral", 3)],
-            fishing_last_item="3x Abyssal Coral",
+            task_mode="fishing",
+            feature_stats={
+                "casts": 6,
+                "catches": 5,
+                "items_total": {"Abyssal Coral": 9},
+                "history": [{"ts": "2026-12-24 21:10:00", "time": "21:10:00", "item": "Abyssal Coral", "qty": 3}],
+                "last_item": "3x Abyssal Coral",
+            },
         )
     )
     ctrl1.shutdown()
@@ -281,21 +227,22 @@ def test_controller_persists_and_reloads_across_restart(tmp_path: Path, monkeypa
     )
     snap = ctrl2.get_saved_stats(reload_from_disk=True)
     assert snap is not None
-    assert snap.fishing.casts == 6
-    assert snap.fishing.catches == 5
-    assert snap.fishing.items_total == {"Abyssal Coral": 9}
-    assert snap.fishing.runtime_sec >= 5
+    fi_snap = snap.feature_section("fishing")
+    assert fi_snap["casts"] == 6
+    assert fi_snap["catches"] == 5
+    assert fi_snap["items_total"] == {"Abyssal Coral": 9}
+    assert fi_snap["runtime_sec"] >= 5
     assert ctrl2._engine is not None
-    assert ctrl2._engine._fishing_catches == 5
-    assert ctrl2._engine._fishing_items == {"Abyssal Coral": 9}
+    assert ctrl2._engine.get_feature_stats("fishing")["catches"] == 5
+    assert ctrl2._engine.get_feature_stats("fishing")["items_total"] == {"Abyssal Coral": 9}
 
     # Scoped reset clears only Fishing in JSON, leaving other tasks alone
     ctrl2._stats_store.add_runtime("auto_mine", 90.0, persist=True)
     ctrl2.reset_stats("fishing")
     snap_after = ctrl2.get_saved_stats(reload_from_disk=True)
     assert snap_after is not None
-    assert snap_after.fishing.catches == 0
-    assert snap_after.fishing.runtime_sec == 0
+    assert snap_after.feature_section("fishing").get("catches", 0) == 0
+    assert snap_after.feature_section("fishing").get("runtime_sec", 0) == 0
     assert snap_after.feature_section("auto_mine")["runtime_sec"] == 90
 
     ctrl2.shutdown()
@@ -374,29 +321,31 @@ def test_farm_view_reads_json_and_renders_recent_and_summary(tmp_path: Path, mon
         assert view._st_runtime_lbl.cget("text") == "01:01:01"
         assert view._st_reset_btn.cget("text") == "Reset Switch Hit"
 
-        # Switch to Fishing -> reads Fishing runtime, catches, and Recent/Summary
-        ctrl.active_task = TaskMode.FISHING
-        view._sync_task_panel()
-        root.update_idletasks()
-        assert view._st_runtime_lbl.cget("text") == "00:02:05"
-        assert view._st_casts_lbl.cget("text") == "70"
-        assert view._st_catches_lbl.cget("text") == "60  (86%)"
-        assert view._st_reset_btn.cget("text") == "Reset Fishing"
-        # Recent caps to 50 rows + 1 "Showing latest 50..." footer label = 51 children
-        assert len(view._st_fi_items_scroll.winfo_children()) == 51
+        # Switch to Fishing -> reads Fishing runtime, catches, and Recent/Summary (when registered)
+        if "fishing" in view._feature_status_groups:
+            ctrl.active_task = "fishing"
+            view._sync_task_panel()
+            root.update_idletasks()
+            fi_grp = view._feature_status_groups["fishing"]
+            assert view._st_runtime_lbl.cget("text") == "00:02:05"
+            assert fi_grp.casts_lbl.cget("text") == "70"
+            assert fi_grp.catches_lbl.cget("text") == "60  (86%)"
+            assert view._st_reset_btn.cget("text") == "Reset Fishing"
+            # Recent caps to 50 rows + 1 "Showing latest 50..." footer label = 51 children
+            assert len(fi_grp.items_scroll.winfo_children()) == 51
 
-        # Toggle to Summary -> renders 2 aggregated item rows sorted by qty desc
-        view._st_fi_view_var.set("Summary")
-        view._st_on_fi_view_changed("Summary")
-        root.update_idletasks()
-        assert view._st_fi_items_total_lbl.cget("text") == "2 items"
-        assert len(view._st_fi_items_scroll.winfo_children()) == 2
+            # Toggle to Summary -> renders 2 aggregated item rows sorted by qty desc
+            fi_grp.view_var.set("Summary")
+            fi_grp.on_view_changed("Summary")
+            root.update_idletasks()
+            assert fi_grp.items_total_lbl.cget("text") == "2 items"
+            assert len(fi_grp.items_scroll.winfo_children()) == 2
 
-        # Reset Fishing only -> Auto Mine & Switch Hit remain intact in JSON
-        view._on_reset_stats()
-        root.update_idletasks()
-        assert view._st_casts_lbl.cget("text") == "0"
-        assert view._st_runtime_lbl.cget("text") == "00:00:00"
+            # Reset Fishing only -> Auto Mine & Switch Hit remain intact in JSON
+            view._on_reset_stats()
+            root.update_idletasks()
+            assert fi_grp.casts_lbl.cget("text") == "0"
+            assert view._st_runtime_lbl.cget("text") == "00:00:00"
 
         # Switch to Auto Mine -> saved stats still intact (when registered)
         if "auto_mine" in view._feature_status_groups:
@@ -415,7 +364,7 @@ def test_farm_view_reads_json_and_renders_recent_and_summary(tmp_path: Path, mon
         assert view._st_swings_lbl.cget("text") == "0"
         persisted = json.loads(stats_file.read_text(encoding="utf-8"))
         assert persisted["switch_hit"]["swings"] == 0
-        assert persisted["fishing"]["catches"] == 0
+        assert persisted["features"].get("fishing", {}).get("catches", 0) == 0
         assert persisted["features"].get("auto_mine", {}).get("ores_mined", 0) == 0
     finally:
         ctrl.shutdown()

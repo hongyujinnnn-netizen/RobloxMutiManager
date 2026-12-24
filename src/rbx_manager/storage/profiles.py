@@ -11,7 +11,6 @@ from core.models import (
     ActionType,
     AppSettings,
     FarmRule,
-    FishingConfig,
     MatchMode,
     SwitchHitConfig,
     TaskMode,
@@ -29,7 +28,6 @@ _KNOWN_PROFILE_KEYS = frozenset(
         "task",
         "settings",
         "switch_hit",
-        "fishing",
         "screen_rule",
         "rules",
         "features",
@@ -74,12 +72,10 @@ def save_profile(
     switch_hit: SwitchHitConfig,
     screen_rule: FarmRule,
     settings: AppSettings,
-    fishing: FishingConfig | None = None,
     active_task: Any = TaskMode.SWITCH_HIT,
     feature_configs: dict[str, Any] | None = None,
 ) -> Path:
     path = get_profile_path(profile_name)
-    fish_cfg = fishing if fishing is not None else FishingConfig()
     active_task_val = str(getattr(active_task, "value", active_task) or feature_registry.DEFAULT_FEATURE_ID)
 
     existing: dict = {}
@@ -103,7 +99,6 @@ def save_profile(
             "active_task": active_task_val,
             "settings": settings.to_dict(),
             "switch_hit": switch_hit.to_dict(),
-            "fishing": fish_cfg.to_dict(),
             "screen_rule": screen_rule.to_dict(),
         }
     )
@@ -111,7 +106,6 @@ def save_profile(
     existing_features = existing.get("features")
     merged_features: dict = dict(existing_features) if isinstance(existing_features, dict) else {}
     merged_features["switch_hit"] = switch_hit.to_dict()
-    merged_features["fishing"] = fish_cfg.to_dict()
     if isinstance(feature_configs, dict):
         for fid, cfg in feature_configs.items():
             if hasattr(cfg, "to_dict"):
@@ -126,7 +120,7 @@ def save_profile(
 
 def load_profile(
     profile_name: str,
-) -> tuple[Any, SwitchHitConfig, FishingConfig, FarmRule, AppSettings, dict[str, Any]]:
+) -> tuple[Any, SwitchHitConfig, FarmRule, AppSettings, dict[str, Any]]:
     path = get_profile_path(profile_name)
     safe_name = sanitize_profile_name(profile_name)
     if not path.exists():
@@ -136,7 +130,6 @@ def load_profile(
         return (
             TaskMode.SWITCH_HIT,
             SwitchHitConfig(),
-            FishingConfig(),
             create_default_screen_rule(),
             AppSettings(last_profile_name=safe_name),
             default_feature_configs,
@@ -174,7 +167,6 @@ def load_profile(
         return None
 
     switch_hit = SwitchHitConfig.from_dict(_feature_cfg("switch_hit"))
-    fishing = FishingConfig.from_dict(_feature_cfg("fishing"))
 
     feature_configs: dict[str, Any] = {}
     for feat in feature_registry.get_features():
@@ -191,4 +183,4 @@ def load_profile(
     else:
         screen_rule = create_default_screen_rule()
 
-    return active_task, switch_hit, fishing, screen_rule, settings, feature_configs
+    return active_task, switch_hit, screen_rule, settings, feature_configs

@@ -21,7 +21,6 @@ if TYPE_CHECKING:
     from core.models import (
         AppSettings,
         FarmRule,
-        FishingConfig,
         SwitchHitConfig,
         TaskMode,
     )
@@ -48,7 +47,6 @@ class FarmController:
         self.import_error: str | None = None
         self.active_task: Any = None
         self.switch_hit: Any = None
-        self.fishing: Any = None
         self.feature_configs: dict[str, Any] = {}
         self.settings: Any = None
         self.screen_rule: Any = None
@@ -70,7 +68,6 @@ class FarmController:
         self._core_capture: Any = None
         self._core_storage: Any = None
         self._core_wm: Any = None
-        self._ClickFastDetector: Any = None
         self._GlobalHotkeyManager: Any = None
         self._ArmedBinding: Any = None
         self._TaskMode: Any = None
@@ -120,10 +117,8 @@ class FarmController:
             import rbx_manager.platform.window_manager as core_wm
             from core.engine import FarmEngine
             from core.farm_stats import FarmStatsStore
-            from core.fishing import ClickFastDetector
             from core.models import (
                 AppSettings,
-                FishingConfig,
                 SwitchHitConfig,
                 TaskMode,
             )
@@ -139,7 +134,6 @@ class FarmController:
         self._core_capture = core_capture
         self._core_storage = core_storage
         self._core_wm = core_wm
-        self._ClickFastDetector = ClickFastDetector
         self._TaskMode = TaskMode
         self._feature_registry = feature_registry
 
@@ -149,7 +143,6 @@ class FarmController:
         # Initialize safe defaults before attempting profile load
         self.active_task = TaskMode.SWITCH_HIT
         self.switch_hit = SwitchHitConfig()
-        self.fishing = FishingConfig()
         self.feature_configs = {
             f.id: f.config_cls() for f in feature_registry.get_features()
         }
@@ -310,7 +303,6 @@ class FarmController:
             self.switch_hit,
             self.screen_rule,
             self.settings,
-            fishing=self.fishing,
             active_task=self.active_task,
             feature_configs=self.feature_configs,
             estop_key_label=self.get_hotkey_display("farm_estop"),
@@ -372,7 +364,6 @@ class FarmController:
             self.switch_hit,
             self.screen_rule,
             self.settings,
-            fishing=self.fishing,
             active_task=self.active_task,
             feature_configs=self.feature_configs,
         )
@@ -521,35 +512,6 @@ class FarmController:
         return bool(self._core_wm.focus_window(win.hwnd))
 
     # ------------------------------------------------------------------
-    # Fishing detection test (async)
-    # ------------------------------------------------------------------
-
-    def test_click_fast(self) -> None:
-        if not self.available:
-            self._post("farm_test", False, "Farm engine unavailable.")
-            return
-
-        scan_target = self.settings.scan_target
-
-        def _worker() -> None:
-            try:
-                scan_rect, target_desc = self._core_capture.resolve_scan_rect(scan_target)
-                if scan_rect is None:
-                    self._post("farm_test", False, str(target_desc))
-                    return
-                bgr = self._core_capture.capture_region_bgr(scan_rect)
-                if bgr is None:
-                    self._post("farm_test", False, "Screen capture failed")
-                    return
-                img = self._core_capture.bgr_to_pil(bgr)
-                found, metrics, _ = self._ClickFastDetector.detect(img, annotate=False)
-                self._post("farm_test", bool(found), str(metrics))
-            except Exception as exc:
-                self._post("farm_test", False, f"Detection error: {exc}")
-
-        threading.Thread(target=_worker, name="FarmTestClickFast", daemon=True).start()
-
-    # ------------------------------------------------------------------
     # Persistence
     # ------------------------------------------------------------------
 
@@ -558,13 +520,12 @@ class FarmController:
             return
         self.profile_name = profile
         try:
-            active_task, switch_hit, fishing, screen_rule, settings, feature_configs = (
+            active_task, switch_hit, screen_rule, settings, feature_configs = (
                 self._core_storage.load_profile(profile)
             )
             screen_rule.enabled = False
             self.active_task = active_task
             self.switch_hit = switch_hit
-            self.fishing = fishing
             self.feature_configs = dict(feature_configs or {})
             self.screen_rule = screen_rule
             self.settings = settings
@@ -584,7 +545,6 @@ class FarmController:
                 self.switch_hit,
                 self.screen_rule,
                 self.settings,
-                fishing=self.fishing,
                 active_task=self.active_task,
                 feature_configs=self.feature_configs,
             )

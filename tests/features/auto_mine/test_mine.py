@@ -15,7 +15,6 @@ from PIL import Image
 
 from core.models import (
     AppSettings,
-    FishingConfig,
     Rect,
     SwitchHitConfig,
     TaskMode,
@@ -375,7 +374,7 @@ def test_storage_profile_roundtrip_and_v3_compat(tmp_path: Path, monkeypatch: py
         json.dumps({"version": 3, "profile_name": "legacy_v3", "active_task": "switch_hit"}),
         encoding="utf-8",
     )
-    task, sh, fi, rule, settings, feature_configs = st.load_profile("legacy_v3")
+    task, sh, rule, settings, feature_configs = st.load_profile("legacy_v3")
     mine = feature_configs["auto_mine"]
     assert task == TaskMode.SWITCH_HIT
     assert mine.mine_wait_sec == 2.5
@@ -388,11 +387,10 @@ def test_storage_profile_roundtrip_and_v3_compat(tmp_path: Path, monkeypatch: py
         SwitchHitConfig(),
         st.create_default_screen_rule(),
         AppSettings(),
-        fishing=FishingConfig(),
         active_task="auto_mine",
         feature_configs={"auto_mine": custom_mine},
     )
-    task2, _sh2, _fi2, _rule2, _set2, feature_configs2 = st.load_profile("mine_test")
+    task2, _sh2, _rule2, _set2, feature_configs2 = st.load_profile("mine_test")
     mine2 = feature_configs2["auto_mine"]
     assert task2 == "auto_mine"
     assert mine2.mine_wait_sec == 3.0

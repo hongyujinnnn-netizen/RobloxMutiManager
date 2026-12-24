@@ -244,11 +244,11 @@ Same for Christmas: delete `ui/themes/seasonal/xmas/` + its registry line (and `
 - [x] **Verify removal:** comment out the registry line → app runs, no Auto Mine anywhere, old profile loads
 
 ### Phase 4: Extract Fishing
-- [ ] `config.py` ← `FishingConfig`, `FISHING_PRESETS`
-- [ ] `detector.py` ← `core/fishing.py`
-- [ ] `task.py` ← `engine._run_fishing_loop`, `resolve_fishing_point`, `_wait_for_error_banner_clear`
-- [ ] `panel.py` ← `farm_view._fi_*`; fishing history rendering from status panel
-- [ ] Move `tests/test_fishing.py`
+- [x] `config.py` ← `FishingConfig`, `FISHING_PRESETS`
+- [x] `detector.py` ← `core/fishing.py`
+- [x] `task.py` ← `engine._run_fishing_loop`, `resolve_fishing_point`, `_wait_for_error_banner_clear`
+- [x] `panel.py` ← `farm_view._fi_*`; fishing history rendering from status panel
+- [x] Move `tests/test_fishing.py`
 
 ### Phase 5: Extract Switch-Hit / Hunt
 - [ ] `config.py` ← `SwitchHitConfig`, `MoveMode`, `HitMode`, `SwitchMethod`

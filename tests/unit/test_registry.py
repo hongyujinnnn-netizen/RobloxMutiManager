@@ -77,7 +77,8 @@ def test_profile_ignores_unknown_keys_and_preserves_unknown_features(
         encoding="utf-8",
     )
 
-    task, sh, fi, _rule, settings, feature_configs = profiles.load_profile("unknown_keys")
+    task, sh, _rule, settings, feature_configs = profiles.load_profile("unknown_keys")
+    fi = feature_configs["fishing"]
     am = feature_configs["auto_mine"]
     assert task == TaskMode.SWITCH_HIT
     assert fi.hold_seconds == pytest.approx(1.4)
@@ -90,7 +91,6 @@ def test_profile_ignores_unknown_keys_and_preserves_unknown_features(
         sh,
         profiles.create_default_screen_rule(),
         settings,
-        fi,
         task,
         feature_configs=feature_configs,
     )
@@ -113,7 +113,7 @@ def test_profile_with_auto_mine_falls_back_when_removed_from_registry(
         (tmp_path / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
         caplog.clear()
         with caplog.at_level(logging.WARNING):
-            task, _sh, _fi, _rule, _settings, _am = profiles.load_profile(name)
+            task, _sh, _rule, _settings, _fcfg = profiles.load_profile(name)
         assert task == TaskMode.SWITCH_HIT
         assert any("auto_mine" in rec.message for rec in caplog.records)
 
@@ -143,7 +143,7 @@ def test_stats_per_feature_sections_preserve_unknown_and_migrate_flat_keys(tmp_p
     loaded = store.load()
     assert loaded.switch_hit.swings == 120
     assert loaded.switch_hit.kills == 3
-    assert loaded.fishing.catches == 10
+    assert loaded.feature_section("fishing").get("catches") == 10
     assert loaded.feature_section("auto_mine").get("ores_mined") == 7
     assert loaded.feature_section("removed_event") == {"points": 42, "last_state": "Archived"}
 
@@ -172,6 +172,6 @@ def test_stats_per_feature_sections_preserve_unknown_and_migrate_flat_keys(tmp_p
     assert flat_data.switch_hit.swings == 33
     assert flat_data.switch_hit.loops == 4
     assert flat_data.switch_hit.kills == 2
-    assert flat_data.fishing.catches == 7
-    assert flat_data.fishing.casts == 9
+    assert flat_data.feature_section("fishing").get("catches") == 7
+    assert flat_data.feature_section("fishing").get("casts") == 9
     assert flat_data.feature_section("auto_mine").get("ores_mined") == 11

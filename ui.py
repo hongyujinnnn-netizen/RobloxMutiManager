@@ -6097,9 +6097,6 @@ class App:
             msg = args[0]
             self._append_log(f"[Farm] {msg}")
             self._views["farm"].on_log(msg)
-        elif kind == "farm_test":
-            found, metrics = args[0], args[1]
-            self._views["farm"].on_test_result(found, metrics)
         elif kind == "feature_event":
             feature_id, event, payload = args[0], args[1], args[2]
             self._views["farm"].on_feature_event(feature_id, event, payload)

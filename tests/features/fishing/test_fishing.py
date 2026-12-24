@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 import threading
 import time
 from typing import Any
@@ -10,13 +12,22 @@ from PIL import Image, ImageDraw
 import pytest
 
 from core.engine import EngineStatus, FarmEngine
-from core.fishing import (
+from core.farm_stats import FarmStatsStore
+from core.models import AppSettings, SwitchHitConfig
+from rbx_manager.features.fishing.config import FishingConfig
+from rbx_manager.features.fishing.detector import (
     CaughtItem,
     ClickFastDetector,
     FishingBannerDetector,
     FishingItemDetector,
 )
-from core.models import AppSettings, FishingConfig, SwitchHitConfig, TaskMode
+from rbx_manager.features.fishing.stats import (
+    CatchRecord,
+    FishingStats,
+    MAX_FISHING_HISTORY,
+    merge_history,
+)
+from rbx_manager.features.fishing.task import FishingTask
 
 
 # ---------------------------------------------------------------------------
@@ -205,12 +216,12 @@ def _run_scripted_fishing(
         on_status=statuses.append,
         ocr_fn=fake_ocr,
     )
-    engine.FISHING_POST_REEL_SCAN_SEC = 0.35
-    engine.FISHING_BANNER_CLEAR_MAX_SEC = 0.25
+    monkeypatch.setattr(FishingTask, "FISHING_POST_REEL_SCAN_SEC", 0.35)
+    monkeypatch.setattr(FishingTask, "FISHING_BANNER_CLEAR_MAX_SEC", 0.25)
 
     def fake_capture(_sct: Any, _settings: Any) -> Image.Image:
         i = idx["i"]
-        if stop_after_loops is not None and engine._fishing_loops > stop_after_loops:
+        if stop_after_loops is not None and engine.get_feature_stats("fishing").get("casts", 0) > stop_after_loops:
             engine._stop_event.set()
             return _make_blank_frame()
         if i >= len(script):
@@ -222,8 +233,8 @@ def _run_scripted_fishing(
         return frame
 
     monkeypatch.setattr(engine, "_capture_pil_frame", fake_capture)
-    monkeypatch.setattr("core.engine.resolve_scan_rect", lambda _t: (None, "test"))
-    monkeypatch.setattr("core.engine.is_roblox_focused", lambda: True)
+    monkeypatch.setattr("rbx_manager.features.fishing.task.resolve_scan_rect", lambda _t: (None, "test"))
+    monkeypatch.setattr("rbx_manager.features.fishing.task.is_roblox_focused", lambda: True)
 
     fish_cfg = FishingConfig(
         hold_seconds=0.05,
@@ -238,8 +249,8 @@ def _run_scripted_fishing(
         SwitchHitConfig(),
         None,
         settings,
-        fishing=fish_cfg,
-        active_task=TaskMode.FISHING,
+        active_task="fishing",
+        feature_configs={"fishing": fish_cfg},
     )
     assert engine._thread is not None
     engine._thread.join(timeout=6.0)
@@ -262,14 +273,14 @@ def test_fishing_stops_after_three_consecutive_cast_into_water(monkeypatch: pyte
     ]
     engine, ctrl, statuses, logs = _run_scripted_fishing(monkeypatch, script)
 
-    assert engine._fishing_loops == 3
-    assert engine._fishing_catches == 0
-    assert engine._fishing_water_misses == 3
-    assert "3x" in engine._fishing_stop_reason
+    fi_stats = engine.get_feature_stats("fishing")
+    assert fi_stats["casts"] == 3
+    assert fi_stats["catches"] == 0
+    assert "3x" in fi_stats["last_stop_reason"]
     assert ctrl.holds == 3
     assert ctrl.fast_clicks == 0
     assert statuses[-1].running is False
-    assert "Cast into the water" in statuses[-1].fishing_stop_reason
+    assert "Cast into the water" in statuses[-1].feature_stats["last_stop_reason"]
     assert any("Auto-stopped" in line for line in logs)
 
 
@@ -303,18 +314,18 @@ def test_fishing_restarts_on_got_away_and_cast_water_without_counting_catch(
     ]
     engine, ctrl, statuses, _logs = _run_scripted_fishing(monkeypatch, script, stop_after_loops=6)
 
-    assert engine._fishing_catches == 2
-    assert engine._fishing_water_misses == 0
-    assert engine._fishing_stop_reason == ""
-    assert engine._fishing_items == {"Void Pearl": 12}
-    assert engine._fishing_last_item == "4x Void Pearl"
-    assert len(engine._fishing_item_history) == 2
-    assert engine._fishing_item_history[0][1:] == ("Void Pearl", 8)
-    assert engine._fishing_item_history[1][1:] == ("Void Pearl", 4)
+    fi_stats = engine.get_feature_stats("fishing")
+    assert fi_stats["catches"] == 2
+    assert fi_stats["last_stop_reason"] == ""
+    assert fi_stats["items_total"] == {"Void Pearl": 12}
+    assert fi_stats["last_item"] == "4x Void Pearl"
+    assert len(fi_stats["history"]) == 2
+    assert (fi_stats["history"][0]["item"], fi_stats["history"][0]["qty"]) == ("Void Pearl", 8)
+    assert (fi_stats["history"][1]["item"], fi_stats["history"][1]["qty"]) == ("Void Pearl", 4)
     assert ctrl.fast_clicks == 2
-    assert statuses[-1].fishing_items == {"Void Pearl": 12}
-    assert len(statuses[-1].fishing_item_history) == 2
-    assert statuses[-1].fishing_last_item == "4x Void Pearl"
+    assert statuses[-1].feature_stats["items_total"] == {"Void Pearl": 12}
+    assert len(statuses[-1].feature_stats["history"]) == 2
+    assert statuses[-1].feature_stats["last_item"] == "4x Void Pearl"
 
 
 def test_fishing_got_away_after_click_fast_is_not_a_catch(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -330,6 +341,53 @@ def test_fishing_got_away_after_click_fast_is_not_a_catch(monkeypatch: pytest.Mo
     ]
     engine, ctrl, _statuses, _logs = _run_scripted_fishing(monkeypatch, script, stop_after_loops=1)
 
+    fi_stats = engine.get_feature_stats("fishing")
     assert ctrl.fast_clicks == 1
-    assert engine._fishing_catches == 0
-    assert engine._fishing_items == {}
+    assert fi_stats["catches"] == 0
+    assert fi_stats["items_total"] == {}
+
+
+def test_fishing_history_capped_with_exact_totals_and_preserved_ts(tmp_path: Path) -> None:
+    stats_file = tmp_path / "farm_stats.json"
+    store = FarmStatsStore(path=stats_file)
+
+    seed = FishingStats(
+        catches=1,
+        items_total={"Old Fish": 1},
+        history=[CatchRecord(ts="2026-12-20 10:00:00", time="10:00:00", item="Old Fish", qty=1)],
+    )
+    stats_file.write_text(
+        json.dumps({"version": 1, "features": {"fishing": seed.to_dict()}}),
+        encoding="utf-8",
+    )
+    loaded = store.load()
+    existing = FishingStats.from_dict(loaded.feature_section("fishing"))
+
+    hist_in = [("10:00:00", "Old Fish", 1)] + [
+        (f"11:{(i // 60) % 60:02d}:{i % 60:02d}", "Void Pearl", 2) for i in range(520)
+    ]
+    merged = merge_history(existing.history, hist_in)
+    updated = FishingStats(
+        casts=521,
+        catches=521,
+        items_total={"Old Fish": 1, "Void Pearl": 1040},
+        history=merged,
+        last_item="2x Void Pearl",
+    )
+    store.sync_from_engine_status(
+        EngineStatus(running=True, state_label="CAUGHT 2x Void Pearl", task_mode="fishing", feature_stats=updated.to_dict()),
+        persist=True,
+    )
+
+    reloaded = FishingStats.from_dict(FarmStatsStore(path=stats_file).load().feature_section("fishing"))
+    assert len(reloaded.history) == MAX_FISHING_HISTORY
+    assert reloaded.items_total == {"Old Fish": 1, "Void Pearl": 1040}
+    assert reloaded.catches == 521
+
+    # Original full timestamp preserved when entry stays within the 500 window
+    preserved = merge_history(
+        existing.history,
+        [("10:00:00", "Old Fish", 1), ("23:00:01", "Gem", 5)],
+    )
+    assert preserved[0].ts == "2026-12-20 10:00:00"
+    assert preserved[1].item == "Gem"
