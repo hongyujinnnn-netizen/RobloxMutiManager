@@ -57,7 +57,12 @@ from .widgets import *
 
 
 class App:
-    def __init__(self, root: ctk.CTk, storage: Storage):
+    def __init__(
+        self,
+        root: ctk.CTk,
+        storage: Storage,
+        initial_game_cache: dict[str, dict] | None = None,
+    ):
         self.root = root
         self.accounts_view = AccountsView(self)
         self.friends_view = FriendsView(self)
@@ -84,7 +89,7 @@ class App:
         self._avatar_bytes: dict[int, bytes] = {}
         self._avatar_fetching: set[int] = set()
         self._avatar_imgs: dict[str, ctk.CTkImage] = {}
-        self._game_cache: dict[str, dict] = {}
+        self._game_cache: dict[str, dict] = dict(initial_game_cache) if initial_game_cache else {}
         self._game_icon_img: ctk.CTkImage = theme.make_game_icon(None, size=48)
         self._preview_after_id: str | None = None
         self._last_preview_place: str = ""

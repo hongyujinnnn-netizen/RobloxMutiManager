@@ -110,6 +110,69 @@ class XmasTheme(theme.ThemeSpec):
             return self._build_settings_extra(widget, **kwargs)
         if role == "startup_seasonal_hint":
             return self._maybe_show_seasonal_hint(widget)
+        if role == "splash_bg":
+            return decorations.render_splash_bg_pil(
+                kwargs.get("width", 440),
+                kwargs.get("height", 280),
+                bg_color=kwargs.get("bg_color", theme.resolve(theme.BG)),
+                card_color=kwargs.get("card_color", theme.resolve(theme.CARD)),
+                border_color=kwargs.get("border_color", theme.resolve(theme.BORDER)),
+            )
+        if role == "splash_overlay":
+            return decorations.render_splash_overlay_pil(
+                kwargs.get("width", 440),
+                kwargs.get("height", 280),
+                border_color=kwargs.get("border_color", theme.resolve(theme.BORDER)),
+            )
+        if role == "splash_progress_bar":
+            return decorations.render_candy_cane_bar_pil(
+                kwargs.get("width", 376),
+                kwargs.get("height", 8),
+                kwargs.get("fraction", 0.0),
+                track_color=kwargs.get("track_color", theme.resolve(theme.CARD_2)),
+                bg_color=None,
+            )
+        if role == "splash_logo":
+            base_img = kwargs.get("base_img")
+            if base_img is not None:
+                return decorations.decorate_avatar(base_img, style="hat")
+            return None
+        if role == "splash_snow_create":
+            return decorations.create_snowflakes(
+                kwargs.get("width", 440),
+                kwargs.get("height", 280),
+                count=kwargs.get("count", 22),
+                seed=kwargs.get("seed", 20261225),
+            )
+        if role == "splash_snow_step":
+            decorations.step_snowflakes(
+                kwargs["flakes"],
+                kwargs["dt"],
+                kwargs["width"],
+                kwargs["height"],
+                wind_time=kwargs.get("wind_time", 0.0),
+                speed_mult=kwargs.get("speed_mult", 1.0),
+                rng=kwargs.get("rng"),
+            )
+            return True
+        if role == "splash_snow_sprite":
+            return decorations.render_snow_particle_pil(
+                kwargs.get("diameter", 6),
+                kind=kwargs.get("kind", "dot"),
+                alpha=kwargs.get("alpha", 200),
+                tint=kwargs.get("tint", "white"),
+            )
+        if role == "splash_prewarm":
+            decorations.render_garland_pil(920, 38, twinkle_phase=0, bg_color=theme.resolve(theme.BG))
+            decorations.render_frosted_table_header_pil(
+                880,
+                42,
+                header_bg=theme.token("table_hdr_bg", theme.resolve(theme.CARD_2)),
+                outer_bg=theme.resolve(theme.BG),
+                border_color=theme.resolve(theme.BORDER),
+                radius=12,
+            )
+            return True
         return None
 
     # ------------------------------------------------------------------

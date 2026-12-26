@@ -1,6 +1,6 @@
 [project]
 name = "rbx-manager"
-version = "2.0.0"
+version = "2.1.0"
 description = "Roblox Multi-Account Manager and Farm Automation Suite"
 requires-python = ">=3.10"
 

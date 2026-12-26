@@ -40,6 +40,25 @@ _CRED_TARGET = "RobloxMultiManager::VaultKey"
 _ERROR_NOT_FOUND = 1168
 
 
+def peek_saved_theme(path: Path = DATA_FILE) -> tuple[str, str]:
+    """Fast, read-only peek of (theme, skin) from accounts.json without touching DPAPI/vault."""
+    src = path
+    if not src.exists() and path == DATA_FILE and _LEGACY_DATA_FILE.exists():
+        src = _LEGACY_DATA_FILE
+    if not src.exists():
+        return ("light", "default")
+    try:
+        data = json.loads(src.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return ("light", "default")
+        t = data.get("theme", "light")
+        theme_val = t if t in ("dark", "light") else "light"
+        raw_skin = str(data.get("skin", "default") or "default").strip().lower()
+        return (theme_val, raw_skin or "default")
+    except Exception:
+        return ("light", "default")
+
+
 def _load_vault_entropy() -> bytes:
     """Return a per-user random 32-byte key stored in Windows Credential Manager."""
     try:

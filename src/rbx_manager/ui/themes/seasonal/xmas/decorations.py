@@ -2797,6 +2797,140 @@ class SnowfallEventCard(ctk.CTkFrame):
 
         self._schedule_next_frame()
 
+def render_splash_bg_pil(
+    width: int,
+    height: int = 280,
+    *,
+    bg_color: str = BG_DARK,
+    card_color: str = CARD_DARK,
+    border_color: str = "#2B4239",
+) -> Image.Image:
+    """Render a deep pine-green wintry background for the Christmas splash screen."""
+    w = max(120, int(width))
+    h = max(100, int(height))
+    key = ("splash_bg_xmas", w, h, bg_color, card_color, border_color)
+    cached = _PIL_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    scale = 2
+    sw, sh = w * scale, h * scale
+    br, bg_g, bb, _ = _hex_rgba(bg_color, 255)
+    cr, cg, cb, _ = _hex_rgba(card_color, 255)
+
+    canvas = Image.new("RGBA", (sw, sh), (br, bg_g, bb, 255))
+    draw = ImageDraw.Draw(canvas)
+
+    # Vertical deep-pine gradient from rich evergreen top to dark charcoal-pine bottom
+    for ry in range(sh):
+        t = ry / max(1.0, float(sh - 1))
+        # Subtle lift near upper third, deepening cleanly toward bottom
+        lift = max(0.0, 1.0 - abs(t - 0.24) * 2.2) * 0.55
+        r = max(0, min(255, int(round(br + (cr - br) * (1.0 - t * 0.65) + lift * 6))))
+        g = max(0, min(255, int(round(bg_g + (cg - bg_g) * (1.0 - t * 0.65) + lift * 12))))
+        b = max(0, min(255, int(round(bb + (cb - bb) * (1.0 - t * 0.65) + lift * 10))))
+        draw.line([(0, ry), (sw - 1, ry)], fill=(r, g, b, 255))
+
+    # Soft wintry frost mist near top corners & warm subtle festive glow behind logo area
+    mist = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+    mdraw = ImageDraw.Draw(mist)
+    mdraw.ellipse((-sw * 0.08, -sh * 0.14, sw * 0.44, sh * 0.28), fill=(176, 224, 240, 28))
+    mdraw.ellipse((sw * 0.56, -sh * 0.14, sw * 1.08, sh * 0.28), fill=(176, 224, 240, 26))
+    # Subtle pine-emerald + warm gold halo behind top-center logo
+    mdraw.ellipse((sw * 0.26, sh * 0.04, sw * 0.74, sh * 0.48), fill=(46, 125, 82, 30))
+    mdraw.ellipse((sw * 0.36, sh * 0.10, sw * 0.64, sh * 0.40), fill=(201, 150, 59, 18))
+    # Delicate settled frost sheen along bottom edge
+    mdraw.ellipse((sw * 0.05, sh * 0.88, sw * 0.95, sh * 1.08), fill=(206, 236, 248, 24))
+    mist = mist.filter(ImageFilter.GaussianBlur(radius=max(8.0, sh * 0.055)))
+    canvas.alpha_composite(mist)
+
+    # Crisp 1px pine border around the borderless window edge
+    if border_color:
+        ImageDraw.Draw(canvas).rectangle(
+            (0, 0, sw - 1, sh - 1),
+            outline=_hex_rgba(border_color, 255),
+            width=max(2, scale),
+        )
+
+    out = canvas.resize((w, h), Image.Resampling.LANCZOS)
+    _PIL_CACHE[key] = out
+    return out
+
+
+def render_splash_overlay_pil(
+    width: int,
+    height: int = 280,
+    *,
+    border_color: str = "#2B4239",
+) -> Image.Image:
+    """Render billowy top snowdrifts and crisp frame border over the Christmas splash canvas."""
+    w = max(120, int(width))
+    h = max(100, int(height))
+    key = ("splash_overlay_xmas", w, h, border_color)
+    cached = _PIL_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    scale = 2
+    sw, sh = w * scale, h * scale
+    canvas = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+    sdraw = ImageDraw.Draw(canvas)
+
+    # Delicate snow-dusted drifts hugging the top-left and top-right edges
+    cap_h = max(18 * scale, int(sh * 0.085))
+    cap_l_w = min(int(sw * 0.34), int(150 * scale))
+    cap_r_w = min(int(sw * 0.32), int(140 * scale))
+
+    snow_main = _hex_rgba(SNOW, 248)
+    snow_shade = (182, 208, 222, 220)
+    snow_hi = (255, 255, 255, 255)
+    drop_shadow = (8, 20, 16, 88)
+
+    def _draw_mounds(mounds: list[tuple[float, float, float, float]]) -> None:
+        sh_drop = max(2, int(2.6 * scale))
+        sh_off = max(1, int(1.4 * scale))
+        for cx, cy, rx, ry in mounds:
+            sdraw.ellipse((cx - rx, cy - ry + sh_drop, cx + rx, cy + ry + sh_drop), fill=drop_shadow)
+        for cx, cy, rx, ry in mounds:
+            sdraw.ellipse((cx - rx, cy - ry + sh_off, cx + rx, cy + ry + sh_off), fill=snow_shade)
+        for cx, cy, rx, ry in mounds:
+            sdraw.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=snow_main)
+        for cx, cy, rx, ry in mounds:
+            sdraw.ellipse((cx - rx * 0.72, cy - ry * 0.78, cx + rx * 0.72, cy + ry * 0.12), fill=snow_hi)
+
+    # Left snowbank
+    _draw_mounds([
+        (cap_l_w * 0.06, cap_h * 0.48, cap_l_w * 0.10, cap_h * 0.32),
+        (cap_l_w * 0.24, cap_h * 0.32, cap_l_w * 0.22, cap_h * 0.34),
+        (cap_l_w * 0.50, cap_h * 0.22, cap_l_w * 0.22, cap_h * 0.25),
+        (cap_l_w * 0.76, cap_h * 0.12, cap_l_w * 0.18, cap_h * 0.15),
+    ])
+
+    # Right snowbank
+    rx0 = sw - cap_r_w
+    _draw_mounds([
+        (rx0 + cap_r_w * 0.24, cap_h * 0.12, cap_r_w * 0.18, cap_h * 0.15),
+        (rx0 + cap_r_w * 0.50, cap_h * 0.22, cap_r_w * 0.22, cap_h * 0.25),
+        (rx0 + cap_r_w * 0.76, cap_h * 0.32, cap_r_w * 0.22, cap_h * 0.34),
+        (rx0 + cap_r_w * 0.94, cap_h * 0.48, cap_r_w * 0.10, cap_h * 0.32),
+    ])
+
+    # Subtle frosty top accent shimmer
+    sdraw.line([(scale, scale), (sw - 1 - scale, scale)], fill=(232, 246, 254, 90), width=scale)
+
+    # Crisp continuous outer border on top of snow edge
+    if border_color:
+        sdraw.rectangle(
+            (0, 0, sw - 1, sh - 1),
+            outline=_hex_rgba(border_color, 255),
+            width=max(2, scale),
+        )
+
+    out = canvas.resize((w, h), Image.Resampling.LANCZOS)
+    _PIL_CACHE[key] = out
+    return out
+
+
 # ------------------------------------------------------------------
 # Seasonal vector icons registered into themes.base
 # ------------------------------------------------------------------
