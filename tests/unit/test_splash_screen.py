@@ -205,3 +205,38 @@ def test_prefetch_game_info_bounded_handles_timeout_and_exception(monkeypatch):
 def test_patch_packager_includes_splash_screen():
     rels = [rel for _, rel in collect_patch_files(ROOT)]
     assert "rbx_manager/ui/splash_screen.py" in rels
+
+
+def test_fast_theme_peek_and_lazy_secondary_views(tmp_path: Path):
+    cfg = tmp_path / "accounts.json"
+    cfg.write_text(json.dumps({"theme": "dark", "skin": "christmas"}), encoding="utf-8")
+    assert app_main._peek_saved_theme_fast(cfg) == ("dark", "christmas")
+    assert app_main._peek_saved_theme_fast(tmp_path / "missing.json") == ("light", "default")
+
+    from rbx_manager.storage.app_storage import Storage
+    from rbx_manager.ui.app_shell import App
+
+    st = Storage(path=cfg)
+    st.load()
+    root = ctk.CTk()
+    root.withdraw()
+    try:
+        theme_registry.apply_saved_theme(root, st)
+        app = App(root, st)
+        # Heavy secondary tabs are deferred on initial open for fast startup
+        assert "accounts" in app._views
+        assert "activity" in app._views
+        assert "farm" not in app._views
+        assert "settings" not in app._views
+        assert "friends" not in app._views
+        assert "saved" not in app._views
+
+        # Opening each tab lazily constructs & grids it once
+        for tab in ("settings", "farm", "friends", "saved", "accounts"):
+            app._switch_nav(tab)
+            assert tab in app._views
+            assert app._views[tab].winfo_manager() == "grid"
+        theme.decorate(app, "twinkle_stop")
+        app.farm.shutdown()
+    finally:
+        root.destroy()

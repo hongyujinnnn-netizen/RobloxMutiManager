@@ -28,7 +28,14 @@ _SAVE_DEBOUNCE_MS = 600
 class FarmView(ctk.CTkFrame):
     """Main Farm page hosted inside `App.views_container`."""
 
-    def __init__(self, parent: tk.Misc, app: Any, controller: FarmController) -> None:
+    def __init__(
+        self,
+        parent: tk.Misc,
+        app: Any,
+        controller: FarmController,
+        *,
+        defer_panels: bool = False,
+    ) -> None:
         super().__init__(parent, fg_color="transparent")
         self.app = app
         self.controller = controller
@@ -47,15 +54,24 @@ class FarmView(ctk.CTkFrame):
         self.win_info_lbl: ctk.CTkLabel | None = None
         self.only_focused_var: tk.BooleanVar | None = None
         self.only_focused_cb: ctk.CTkCheckBox | None = None
+        self._feature_panels: dict[str, Any] = {}
+        self._feature_status_groups: dict[str, Any] = {}
+        self._shell_built: bool = False
 
+        if not defer_panels:
+            self.ensure_built()
+
+    def ensure_built(self) -> None:
+        """Build the Farm page shell, active feature panel, and Live Status panel once."""
+        if self._shell_built:
+            return
+        self._shell_built = True
         if not self.controller.available:
             self._build_unavailable_view()
             return
 
-        self._feature_panels: dict[str, Any] = {}
-        self._feature_status_groups: dict[str, Any] = {}
         self._build_shell()
-        self._build_registered_feature_panels()
+        self._ensure_feature_panel(self._active_task_value())
         self._build_status_panel()
         self.populate_from_config()
         self.refresh_targets()
@@ -555,12 +571,30 @@ class FarmView(ctk.CTkFrame):
             set_start_blocked=lambda reason, fid=feature_id: self.set_start_blocked(reason, feature_id=fid),
         )
 
+    def _ensure_feature_panel(self, feature_id: str) -> Any:
+        """Lazily build and sync a single feature panel on first display."""
+        fid = str(feature_id or "").strip().lower()
+        panel = self._feature_panels.get(fid)
+        if panel is not None:
+            return panel
+        feat, _fell_back = feature_registry.resolve_feature(fid)
+        if feat.id in self._feature_panels:
+            return self._feature_panels[feat.id]
+        pctx = self._make_panel_context(feat.id)
+        panel = feat.build_panel(self.config_area, pctx)
+        self._feature_panels[feat.id] = panel
+        prev_pop = self._populating
+        self._populating = True
+        try:
+            panel.sync_from_config()
+        finally:
+            self._populating = prev_pop
+        return panel
+
     def _build_registered_feature_panels(self) -> None:
         """Build panels for all features registered via the generic PanelContext contract."""
         for feat in feature_registry.get_features():
-            pctx = self._make_panel_context(feat.id)
-            panel = feat.build_panel(self.config_area, pctx)
-            self._feature_panels[feat.id] = panel
+            self._ensure_feature_panel(feat.id)
 
     def _build_status_panel(self) -> None:
         self._status_panel_ctl._build_status_panel()
@@ -590,10 +624,11 @@ class FarmView(ctk.CTkFrame):
         self._status_panel_ctl._sync_status_group()
 
     def _sync_task_panel(self) -> None:
-        if not self.controller.available:
+        if not self.controller.available or not self._shell_built:
             return
         self.task_seg_var.set(self._task_label())
         val = self._active_task_value()
+        self._ensure_feature_panel(val)
         theme.notify_ui_busy(200)
         scroll_area = getattr(self, "config_area", None)
         if scroll_area is not None:
@@ -697,14 +732,15 @@ class FarmView(ctk.CTkFrame):
 
     def refresh_hotkey_labels(self) -> None:
         """Refresh all UI labels referencing Farm Start/Stop and Emergency Stop hotkeys."""
-        self._refresh_start_button_state()
+        if self._shell_built:
+            self._refresh_start_button_state()
         if hasattr(self, "_target_desc_lbl"):
             theme.set_cfg(self._target_desc_lbl, text=self._format_target_desc())
         if hasattr(self, "_auto_focus_cb"):
             theme.set_cfg(self._auto_focus_cb, text=self._format_auto_focus_label())
 
     def _refresh_start_button_state(self) -> None:
-        if not self.controller.available:
+        if not self.controller.available or not self._shell_built:
             return
         if self._running:
             theme.set_cfg(
@@ -753,7 +789,8 @@ class FarmView(ctk.CTkFrame):
         self._refresh_start_button_state()
 
     def set_running_ui(self, running: bool, state_label: str = "") -> None:
-        if not self.controller.available:
+        if not self.controller.available or not self._shell_built:
+            self._running = bool(running)
             return
         was_running = self._running
         self._running = bool(running)
@@ -810,7 +847,8 @@ class FarmView(ctk.CTkFrame):
         self._refresh_start_button_state()
 
     def on_status(self, st: Any) -> None:
-        if not self.controller.available:
+        if not self.controller.available or not self._shell_built:
+            self._running = bool(getattr(st, "running", False))
             return
         running = bool(getattr(st, "running", False))
         state_label = str(getattr(st, "state_label", "") or "")

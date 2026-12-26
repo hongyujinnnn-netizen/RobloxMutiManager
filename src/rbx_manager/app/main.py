@@ -1,11 +1,13 @@
-"""Entry point: show theme-aware splash, run non-blocking startup tasks, then reveal UI."""
+"""Entry point: show theme-aware splash instantly, load heavy modules & startup tasks off-thread."""
 
 from __future__ import annotations
 
 import atexit
 import ctypes
 from dataclasses import dataclass, field
+import json
 import os
+from pathlib import Path
 import sys
 import threading
 import time
@@ -17,14 +19,42 @@ import customtkinter as ctk
 
 from rbx_manager.app.single_instance import SingletonMutex
 from rbx_manager.app.version import APP_VERSION
-from rbx_manager.roblox import api as roblox_api
-from rbx_manager.roblox import launcher
-from rbx_manager.storage.app_storage import Storage, peek_saved_theme
-from rbx_manager.ui.app_shell import App
 from rbx_manager.ui.splash_screen import SplashScreen
 from rbx_manager.ui.themes import base as theme, registry as theme_registry
 
 _T = TypeVar("_T")
+
+
+def _peek_saved_theme_fast(path: Path | None = None) -> tuple[str, str]:
+    """Pure-stdlib read of saved (theme, skin) from accounts.json (<1 ms, zero pywin32 import)."""
+    if path is None:
+        local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        src = local_app / "RobloxMultiManager" / "accounts.json"
+        if not src.exists():
+            # Legacy v1 location next to .exe or repo root
+            if getattr(sys, "frozen", False):
+                legacy = Path(sys.executable).resolve().parent / "accounts.json"
+            else:
+                pkg_parent = Path(__file__).resolve().parents[2]
+                root_dir = pkg_parent.parent if pkg_parent.name == "src" else pkg_parent
+                legacy = root_dir / "accounts.json"
+            if legacy.exists():
+                src = legacy
+    else:
+        src = path
+
+    if not src.exists():
+        return ("light", "default")
+    try:
+        data = json.loads(src.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return ("light", "default")
+        t = data.get("theme", "light")
+        theme_val = t if t in ("dark", "light") else "light"
+        raw_skin = str(data.get("skin", "default") or "default").strip().lower()
+        return (theme_val, raw_skin or "default")
+    except Exception:
+        return ("light", "default")
 
 
 def _enable_dpi_awareness() -> None:
@@ -67,6 +97,8 @@ def _acquire_mutex_with_retry(
 
 def _prefetch_game_info_bounded(place_id: str, timeout: float = 2.0) -> tuple[dict | None, str | None]:
     """Fetch initial game metadata with a strict time cap so slow/offline networks never hang startup."""
+    from rbx_manager.roblox import api as roblox_api
+
     box: dict[str, Any] = {"info": None, "error": None}
     done = threading.Event()
 
@@ -147,7 +179,8 @@ class _StartupState:
     roblox_installed: bool = True
     closed_count: int = 0
     mutex: SingletonMutex | None = None
-    storage: Storage | None = None
+    storage: Any = None
+    app_cls: Any = None
     initial_game_cache: dict[str, dict] = field(default_factory=dict)
     startup_warnings: list[str] = field(default_factory=list)
     deferred_dialogs: list[tuple[str, str, str]] = field(default_factory=list)  # (kind, title, msg)
@@ -165,18 +198,18 @@ def main() -> int:
     # Keep the main window hidden immediately so Windows never flashes an unstyled frame.
     root.withdraw()
 
-    # Fast read-only peek of saved theme/skin (< 1ms, no DPAPI/vault I/O) before showing splash.
-    peek_mode, peek_skin = peek_saved_theme()
+    # Pure-stdlib peek of saved theme/skin (< 1 ms, zero pywin32/cv2/App import) before showing splash.
+    peek_mode, peek_skin = _peek_saved_theme_fast()
     peek_spec = theme_registry.resolve_saved_theme(peek_mode, peek_skin)
     theme.apply_skin(peek_spec.id if peek_spec.is_seasonal else "default")
     theme.apply_theme(root, peek_spec.appearance_mode)
 
-    splash = SplashScreen(root, version=APP_VERSION, min_display_ms=700)
+    splash = SplashScreen(root, version=APP_VERSION, min_display_ms=650)
     splash.update()
 
     state = _StartupState()
     aborted = threading.Event()
-    app_ref: dict[str, App | None] = {"app": None}
+    app_ref: dict[str, Any] = {"app": None}
     closed = False
 
     def on_close() -> None:
@@ -258,6 +291,9 @@ def main() -> int:
             return
         storage = state.storage
         assert storage is not None
+        app_cls = state.app_cls
+        if app_cls is None:
+            from rbx_manager.ui.app_shell import App as app_cls
 
         # Reconcile theme in case accounts.json was migrated from legacy location
         actual_spec = theme_registry.resolve_saved_theme(storage.theme, storage.skin)
@@ -265,7 +301,7 @@ def main() -> int:
             theme_registry.apply_saved_theme(root, storage)
 
         splash.flush_now(0.92, "Preparing workspace...")
-        app = App(root, storage, initial_game_cache=state.initial_game_cache)
+        app = app_cls(root, storage, initial_game_cache=state.initial_game_cache)
         app_ref["app"] = app
 
         try:
@@ -311,8 +347,10 @@ def main() -> int:
 
     def _startup_worker() -> None:
         try:
-            # Stage 1: Configuration & environment checks
+            # Stage 1: Import launcher & check environment off the UI thread
             splash.update_progress(0.08, "Initializing configuration...")
+            from rbx_manager.roblox import launcher
+
             state.roblox_installed = launcher.is_roblox_installed()
             if not state.roblox_installed:
                 state.deferred_dialogs.append(
@@ -379,8 +417,10 @@ def main() -> int:
                 return
             splash.update_progress(0.50, "Roblox mutex acquired")
 
-            # Stage 3: Load account profiles & encrypted cookie vault
+            # Stage 3: Import storage/pywin32 & load account profiles + DPAPI cookie vault
             splash.update_progress(0.56, "Loading account profiles...")
+            from rbx_manager.storage.app_storage import Storage
+
             storage = Storage()
             try:
                 storage.load()
@@ -423,33 +463,52 @@ def main() -> int:
             state.storage = storage
             acc_count = len(storage.accounts)
             splash.update_progress(
-                0.74,
+                0.72,
                 f"Loaded {acc_count} account profile{'s' if acc_count != 1 else ''}",
             )
 
-            # Stage 4: Pre-fetch initial game metadata (strictly bounded, non-fatal)
+            # Stage 4: Pre-fetch initial game metadata + load heavy UI/vision modules in parallel
             active_pid = (
                 storage.active_place_id
                 or (storage.saved_games[0].place_id if storage.saved_games else "")
                 or (storage.recent_places[0] if storage.recent_places else "")
             )
-            if active_pid:
-                splash.update_progress(0.80, "Connecting to game data...")
-                info, warn = _prefetch_game_info_bounded(active_pid, timeout=2.0)
-                if info is not None:
-                    state.initial_game_cache[active_pid] = info
-                elif warn:
-                    state.startup_warnings.append(warn)
-            else:
-                splash.update_progress(0.84, "Connecting to game data...")
+            splash.update_progress(0.78, "Connecting to game data...")
 
-            splash.update_progress(0.88, "Preparing workspace...")
+            # Kick off game metadata fetch concurrently while importing App/FarmController/cv2!
+            meta_box: dict[str, Any] = {"info": None, "warn": None}
+            meta_done = threading.Event()
+            if active_pid:
+                def _fetch_meta() -> None:
+                    try:
+                        info, warn = _prefetch_game_info_bounded(active_pid, timeout=1.8)
+                        meta_box["info"] = info
+                        meta_box["warn"] = warn
+                    finally:
+                        meta_done.set()
+
+                threading.Thread(target=_fetch_meta, daemon=True, name="startup-meta-bg").start()
+            else:
+                meta_done.set()
+
+            # Load App shell + prewarm pure-Pillow seasonal caches off-thread while meta fetches
+            from rbx_manager.ui.app_shell import App
+
+            state.app_cls = App
             try:
                 theme.decorate(None, "splash_prewarm")
             except Exception:
                 pass
 
-            splash.update_progress(0.94, "Preparing workspace...")
+            # Wait briefly for game metadata if still in flight (already overlaps with imports above)
+            meta_done.wait(timeout=1.2)
+            if active_pid:
+                if meta_box["info"] is not None:
+                    state.initial_game_cache[active_pid] = meta_box["info"]
+                elif meta_box["warn"]:
+                    state.startup_warnings.append(meta_box["warn"])
+
+            splash.update_progress(0.92, "Preparing workspace...")
             if not aborted.is_set():
                 root.after(0, _finalize_on_main)
         except Exception as exc:

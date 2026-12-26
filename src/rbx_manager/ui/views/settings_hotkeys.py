@@ -277,10 +277,9 @@ class SettingsHotkeysSection:
             lock_lbl.grid(row=0, column=4, sticky="w", padx=(0, 4))
             _Tooltip(lock_lbl, "Emergency Stop is always enabled for safety.", self.app.font)
 
-        # Col 5: Optional expandable options button
+        # Col 5: Optional expandable options button (contents lazy-built on first expand)
         exp_btn: ctk.CTkButton | None = None
         opts_frame: ctk.CTkFrame | None = None
-        extra_widgets: dict[str, object] = {}
         if has_options:
             exp_btn = ctk.CTkButton(
                 row,
@@ -301,7 +300,6 @@ class SettingsHotkeysSection:
                 fg_color=theme.CARD_2,
                 corner_radius=8,
             )
-            extra_widgets = self._populate_hotkey_options_panel(opts_frame, aid, binding)
 
         self.app._hotkey_rows[aid] = {
             "def": adef,
@@ -312,7 +310,7 @@ class SettingsHotkeysSection:
             "switch": switch,
             "exp_btn": exp_btn,
             "opts_frame": opts_frame,
-            "extra": extra_widgets,
+            "extra": {},
         }
 
     def _populate_hotkey_options_panel(
@@ -429,6 +427,11 @@ class SettingsHotkeysSection:
             row_info["opts_frame"].pack_forget()
             row_info["exp_btn"].configure(text="▸")
         else:
+            if not row_info["extra"]:
+                binding = self.app.storage.hotkeys.get(action_id)
+                row_info["extra"] = self._populate_hotkey_options_panel(
+                    row_info["opts_frame"], action_id, binding
+                )
             self.app._hotkey_expanded.add(action_id)
             row_info["opts_frame"].pack(fill="x", padx=(16, 4), pady=(2, 6))
             row_info["exp_btn"].configure(text="▾")

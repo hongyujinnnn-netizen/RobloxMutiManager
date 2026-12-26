@@ -136,6 +136,7 @@ class App:
         self._dirty_summary: bool = False
         self._pending_logs: list[tuple[str, str, str]] = []
         self._pending_farm_status = None
+        self._last_farm_status = None
         self._in_drain: bool = False
 
         # Join friends state
@@ -183,6 +184,8 @@ class App:
         self._update_result: app_updater.UpdateCheckResult | None = None
         self._seasonal_nav_pills: dict[str, ctk.CTkLabel] = {}
         self._seasonal_event_card = None
+        self._prewarm_queue: list[str] = ["saved", "friends", "farm", "settings"]
+        self._prewarm_after_id: str | None = None
 
         self._build()
         self._refresh_dynamic_hotkey_labels()
@@ -200,6 +203,7 @@ class App:
         self.root.after(200, theme.prewarm_icons)
         self.root.after(250, self._check_hotkeys_on_startup)
         self.root.after(400, self._check_rollback_notice_on_startup)
+        self._prewarm_after_id = self.root.after(550, self._prewarm_next_view)
         self.root.after(3000, self._maybe_auto_check_updates)
         self.root.after(4500, lambda: theme.decorate(self, "startup_seasonal_hint"))
         threading.Thread(target=self._monitor_clients, daemon=True).start()
@@ -427,19 +431,139 @@ class App:
 
         self._views: dict[str, ctk.CTkFrame] = {}
         self._build_accounts_view()
-        self._views["farm"] = FarmView(self.views_container, self, self.farm)
-        self._build_friends_view()
-        self._build_saved_servers_view()
         self._build_activity_view()
-        self._build_settings_view()
+        # Secondary tabs ("farm", "friends", "saved", "settings") are built lazily on
+        # first visit so initial startup opens rapidly instead of laying out hidden tabs.
 
-        # Keep every view gridded once with opaque BG and switch via tkraise()
+        # Keep every built view gridded once with opaque BG and switch via tkraise()
         # so tab changes never trigger full layout reflow or ghosting.
         for frame in self._views.values():
             frame.configure(fg_color=theme.BG)
             frame.grid(row=0, column=0, sticky="nsew")
 
         self._switch_nav("accounts")
+
+    def _ensure_view(
+        self,
+        key: str,
+        *,
+        build_farm_panels: bool = True,
+        keep_hidden: bool = False,
+    ) -> ctk.CTkFrame | None:
+        """Lazily construct and grid secondary tabs on first visit (or silent pre-warm)."""
+        created_or_built = False
+        frame: ctk.CTkFrame | None = None
+
+        if key == "farm":
+            fv = self._views.get("farm")
+            if fv is None:
+                fv = FarmView(
+                    self.views_container,
+                    self,
+                    self.farm,
+                    defer_panels=not build_farm_panels,
+                )
+                fv.configure(fg_color=theme.BG)
+                fv.grid(row=0, column=0, sticky="nsew")
+                self._views["farm"] = fv
+                created_or_built = True
+            elif build_farm_panels and hasattr(fv, "ensure_built") and not getattr(fv, "_shell_built", True):
+                fv.ensure_built()
+                created_or_built = True
+            if build_farm_panels and self._last_farm_status is not None:
+                fv.on_status(self._last_farm_status)
+            frame = fv
+
+        elif key == "friends":
+            frv = self._views.get("friends")
+            if frv is None:
+                self._build_friends_view()
+                frv = self._views.get("friends")
+                if frv is not None:
+                    frv.configure(fg_color=theme.BG)
+                    frv.grid(row=0, column=0, sticky="nsew")
+                self._sync_friends_account_menu()
+                created_or_built = True
+            frame = frv
+
+        elif key == "saved":
+            ssv = self._views.get("saved")
+            if ssv is None:
+                self._build_saved_servers_view()
+                ssv = self._views.get("saved")
+                if ssv is not None:
+                    ssv.configure(fg_color=theme.BG)
+                    ssv.grid(row=0, column=0, sticky="nsew")
+                created_or_built = True
+            frame = ssv
+
+        elif key == "settings":
+            sv = self._views.get("settings")
+            if sv is None:
+                self._build_settings_view()
+                sv = self._views.get("settings")
+                if sv is not None:
+                    sv.configure(fg_color=theme.BG)
+                    sv.grid(row=0, column=0, sticky="nsew")
+                if self._update_result is not None:
+                    self._render_update_result(self._update_result, manual=False)
+                created_or_built = True
+            frame = sv
+
+        else:
+            frame = self._views.get(key)
+
+        if keep_hidden and created_or_built and frame is not None:
+            try:
+                frame.lower()
+                active = self._views.get(self._active_nav)
+                if active is not None and active is not frame:
+                    active.tkraise()
+            except Exception:
+                pass
+        return frame
+
+    def _prewarm_next_view(self) -> None:
+        """Silently pre-build secondary sidebar tabs one-by-one during idle time so clicks are instant."""
+        self._prewarm_after_id = None
+        if not self.root.winfo_exists() or not self._prewarm_queue:
+            return
+        # Wait until main window is visible and user is not actively scrolling/switching tabs
+        try:
+            if not self.root.winfo_ismapped() or theme.is_ui_busy():
+                self._prewarm_after_id = self.root.after(300, self._prewarm_next_view)
+                return
+        except Exception:
+            return
+
+        # Pop the next tab that isn't fully built yet
+        target: str | None = None
+        while self._prewarm_queue:
+            cand = self._prewarm_queue.pop(0)
+            if cand == "farm":
+                fv = self._views.get("farm")
+                if fv is None or not getattr(fv, "_shell_built", True):
+                    target = cand
+                    break
+            elif cand not in self._views:
+                target = cand
+                break
+
+        if target is None:
+            return
+
+        theme.notify_ui_busy(120)
+        active_frame = self._views.get(self._active_nav)
+        theme.freeze_redraw(self.views_container)
+        try:
+            self._ensure_view(target, build_farm_panels=True, keep_hidden=True)
+            if active_frame is not None and active_frame.winfo_exists():
+                active_frame.tkraise()
+        finally:
+            theme.thaw_redraw(self.views_container, target=active_frame, erase=False)
+
+        if self._prewarm_queue and self.root.winfo_exists():
+            self._prewarm_after_id = self.root.after(260, self._prewarm_next_view)
 
     def _add_frost_corners(self, card: ctk.CTkFrame, *, corners: tuple[str, ...] = ("tl", "tr", "bl", "br"), size: int = 24, outer_bg: str | None = None, radius: int = 12, below: tk.Widget | None = None) -> None:
         theme.decorate(card, "frost_corners", corners=corners, size=size, outer_bg=outer_bg, radius=radius, below=below)
@@ -605,18 +729,26 @@ class App:
         if self._hotkey_capture_action is not None:
             self._cancel_hotkey_capture()
         t0 = time.perf_counter() if _PROFILE_ENABLED else 0.0
-        theme.notify_ui_busy(250)
+        theme.notify_ui_busy(300)
         theme.stop_all_smooth_scroll()
         prev = self._active_nav
         self._active_nav = key
 
-        if prev:
-            self._style_nav_item(prev, False)
-        self._style_nav_item(key, True)
+        # Atomically update & flush sidebar first so the active pill never double-paints
+        theme.freeze_redraw(self.sidebar)
+        try:
+            if prev:
+                self._style_nav_item(prev, False)
+            self._style_nav_item(key, True)
+            self.sidebar.update_idletasks()
+        finally:
+            theme.thaw_redraw(self.sidebar, erase=True)
 
-        new_frame = self._views.get(key)
+        # Keep views_container frozen across any lazy construction, dirty refresh, and tkraise
+        new_frame: ctk.CTkFrame | None = None
         theme.freeze_redraw(self.views_container)
         try:
+            new_frame = self._ensure_view(key)
             # Flush lazy dirty lists for the newly revealed tab
             if key == "friends" and self._dirty_friends:
                 self._dirty_friends = False
@@ -633,7 +765,7 @@ class App:
                 new_frame.tkraise()
                 new_frame.update_idletasks()
         finally:
-            theme.thaw_redraw(self.views_container, target=new_frame)
+            theme.thaw_redraw(self.views_container, target=new_frame, erase=True)
 
         # Defer non-visual work past the transition so tab switching stays instant
         def _post_switch(target_key: str = key) -> None:
@@ -734,7 +866,8 @@ class App:
         theme.freeze_redraw(self.root)
         try:
             theme.apply_theme(self.root, self.storage.theme)
-            self.theme_seg_var.set("Dark" if self.storage.theme == "dark" else "Light")
+            if hasattr(self, "theme_seg_var"):
+                self.theme_seg_var.set("Dark" if self.storage.theme == "dark" else "Light")
             self.full_log_box.configure(
                 bg=theme.resolve(theme.CARD),
                 fg=theme.resolve(theme.TEXT_DIM),
@@ -1198,7 +1331,9 @@ class App:
         if self._pending_farm_status is not None:
             st = self._pending_farm_status
             self._pending_farm_status = None
-            self._views["farm"].on_status(st)
+            self._last_farm_status = st
+            if "farm" in self._views:
+                self._views["farm"].on_status(st)
             self.set_farm_running(st.running)
 
         if self._dirty_full_accounts:
@@ -1388,10 +1523,12 @@ class App:
         elif kind == "farm_log":
             msg = args[0]
             self._append_log(f"[Farm] {msg}")
-            self._views["farm"].on_log(msg)
+            if "farm" in self._views:
+                self._views["farm"].on_log(msg)
         elif kind == "feature_event":
             feature_id, event, payload = args[0], args[1], args[2]
-            self._views["farm"].on_feature_event(feature_id, event, payload)
+            if "farm" in self._views:
+                self._views["farm"].on_feature_event(feature_id, event, payload)
         elif kind == "hotkey":
             action_id = args[0] if args else ""
             phase = args[1] if len(args) > 1 else "fire"

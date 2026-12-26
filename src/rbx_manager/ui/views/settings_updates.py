@@ -85,10 +85,14 @@ class SettingsUpdatesSection:
         )
         self.app._update_status_pill_lbl.pack()
 
-        mode_tag = "EXE runtime" if getattr(sys, "frozen", False) else "Source mode"
+        version_subtitle = (
+            f"Version {APP_VERSION}"
+            if getattr(sys, "frozen", False)
+            else f"Version {APP_VERSION} (Dev)"
+        )
         ctk.CTkLabel(
             hdr_left,
-            text=f"App v{APP_VERSION}  ·  Runtime v{get_runtime_version()} ({mode_tag})",
+            text=version_subtitle,
             font=(self.app.font, 12),
             text_color=theme.TEXT_DIM,
         ).pack(anchor="w", pady=(2, 0))
@@ -124,7 +128,7 @@ class SettingsUpdatesSection:
         ).pack(anchor="w")
         ctk.CTkLabel(
             auto_left,
-            text="Fast Python patches (~150 KB) update in seconds without rebuilding the .exe.",
+            text="Lightweight updates install in seconds—no reinstall required.",
             font=(self.app.font, 11),
             text_color=theme.TEXT_DIM,
         ).pack(anchor="w")
@@ -303,29 +307,32 @@ class SettingsUpdatesSection:
     def _render_update_result(self, res: app_updater.UpdateCheckResult, manual: bool) -> None:
         self.app._update_checking = False
         self.app._update_result = res
+        has_card = hasattr(self.app, "_update_status_pill")
         if hasattr(self.app, "_update_check_btn"):
             theme.set_cfg(self.app._update_check_btn, state="normal", text="Check for updates")
 
         if res.status == "up_to_date":
             self._set_settings_update_dot(False)
-            theme.set_cfg(self.app._update_status_pill, fg_color=theme.CHIP_RUN_BG)
-            theme.set_cfg(
-                self.app._update_status_pill_lbl, text="● Up to date", text_color=theme.CHIP_RUN_FG
-            )
-            if self.app._update_detail_panel.winfo_manager():
-                self.app._update_detail_panel.pack_forget()
+            if has_card:
+                theme.set_cfg(self.app._update_status_pill, fg_color=theme.CHIP_RUN_BG)
+                theme.set_cfg(
+                    self.app._update_status_pill_lbl, text="● Up to date", text_color=theme.CHIP_RUN_FG
+                )
+                if self.app._update_detail_panel.winfo_manager():
+                    self.app._update_detail_panel.pack_forget()
             if manual:
                 self.app.show_toast(res.message or f"You're up to date (v{res.current_app_version})", kind="ok")
             return
 
         if res.status == "error":
             self._set_settings_update_dot(False)
-            theme.set_cfg(self.app._update_status_pill, fg_color=theme.CHIP_LCH_BG)
-            theme.set_cfg(
-                self.app._update_status_pill_lbl, text="Check failed", text_color=theme.CHIP_LCH_FG
-            )
-            if self.app._update_detail_panel.winfo_manager():
-                self.app._update_detail_panel.pack_forget()
+            if has_card:
+                theme.set_cfg(self.app._update_status_pill, fg_color=theme.CHIP_LCH_BG)
+                theme.set_cfg(
+                    self.app._update_status_pill_lbl, text="Check failed", text_color=theme.CHIP_LCH_FG
+                )
+                if self.app._update_detail_panel.winfo_manager():
+                    self.app._update_detail_panel.pack_forget()
             if manual:
                 self.app.show_toast(f"Update check failed: {res.message}", kind="warn", duration_ms=5000)
                 self.app._append_log(f"[Updater] Warning: {res.message}")
@@ -338,40 +345,41 @@ class SettingsUpdatesSection:
         self._set_settings_update_dot(True)
         is_frozen = bool(getattr(sys, "frozen", False))
 
-        if res.status == "patch_available":
-            kb = max(1, round(manifest.patch_size / 1024)) if manifest.patch_size else 0
-            size_txt = f"{kb} KB fast patch" if kb else "fast Python patch"
-            theme.set_cfg(self.app._update_status_pill, fg_color=theme.CHIP_BLUE_BG)
-            theme.set_cfg(
-                self.app._update_status_pill_lbl,
-                text=f"v{manifest.app_version} available",
-                text_color=theme.BLUE_FG,
-            )
-            self.app._update_detail_title.configure(
-                text=f"✨ v{manifest.app_version} available ({size_txt} — no .exe rebuild needed)"
-            )
-            btn_txt = "Update & Restart" if is_frozen else "Open Release Page"
-        else:
-            mb = f"{manifest.exe_size / (1024 * 1024):.1f} MB" if manifest.exe_size else "full .exe"
-            theme.set_cfg(self.app._update_status_pill, fg_color=theme.CHIP_LCH_BG)
-            theme.set_cfg(
-                self.app._update_status_pill_lbl,
-                text=f"Runtime v{manifest.min_runtime_version} needed",
-                text_color=theme.CHIP_LCH_FG,
-            )
-            self.app._update_detail_title.configure(
-                text=f"⬆ v{manifest.app_version} requires new .exe runtime ({mb})"
-            )
-            can_swap = is_frozen and bool(manifest.exe_url and manifest.exe_sha256)
-            btn_txt = "Download .exe & Restart" if can_swap else "Open Release Page"
+        if has_card:
+            if res.status == "patch_available":
+                kb = max(1, round(manifest.patch_size / 1024)) if manifest.patch_size else 0
+                size_txt = f" ({kb} KB)" if kb else ""
+                theme.set_cfg(self.app._update_status_pill, fg_color=theme.CHIP_BLUE_BG)
+                theme.set_cfg(
+                    self.app._update_status_pill_lbl,
+                    text=f"v{manifest.app_version} available",
+                    text_color=theme.BLUE_FG,
+                )
+                self.app._update_detail_title.configure(
+                    text=f"Version {manifest.app_version} is ready to install{size_txt}"
+                )
+                btn_txt = "Update & Restart" if is_frozen else "View Release"
+            else:
+                size_txt = f" ({manifest.exe_size / (1024 * 1024):.1f} MB)" if manifest.exe_size else ""
+                theme.set_cfg(self.app._update_status_pill, fg_color=theme.CHIP_LCH_BG)
+                theme.set_cfg(
+                    self.app._update_status_pill_lbl,
+                    text="Full update required",
+                    text_color=theme.CHIP_LCH_FG,
+                )
+                self.app._update_detail_title.configure(
+                    text=f"Version {manifest.app_version} requires a full app update{size_txt}"
+                )
+                can_swap = is_frozen and bool(manifest.exe_url and manifest.exe_sha256)
+                btn_txt = "Update & Restart" if can_swap else "View Release"
 
-        notes = manifest.changelog or "Bug fixes and improvements."
-        if not is_frozen:
-            notes = f"{notes}\n\n(Running from source — run 'git pull' or open the GitHub Release page.)"
-        self.app._update_changelog_lbl.configure(text=notes)
-        theme.set_cfg(self.app._update_install_btn, text=btn_txt, state="normal")
-        if not self.app._update_detail_panel.winfo_manager():
-            self.app._update_detail_panel.pack(fill="x", padx=16, pady=(0, 14))
+            notes = manifest.changelog or "Bug fixes and improvements."
+            if not is_frozen:
+                notes = f"{notes}\n\n(Dev build — pull the latest changes or open the release page to update.)"
+            self.app._update_changelog_lbl.configure(text=notes)
+            theme.set_cfg(self.app._update_install_btn, text=btn_txt, state="normal")
+            if not self.app._update_detail_panel.winfo_manager():
+                self.app._update_detail_panel.pack(fill="x", padx=16, pady=(0, 14))
 
         if not manual:
             self.app.show_toast(

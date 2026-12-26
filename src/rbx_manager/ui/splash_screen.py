@@ -287,6 +287,7 @@ class SplashScreen(tk.Toplevel):
         self._closed = False
         self._finishing = False
         self._finish_begun = False
+        self._fading = False
         self._finish_started_at: float = 0.0
         self._on_complete: Callable[[], None] | None = None
         self._pending_update: tuple[float, str] | None = None
@@ -677,6 +678,7 @@ class SplashScreen(tk.Toplevel):
             if self._finishing:
                 return
             self._finishing = True
+            self._finish_started_at = time.monotonic()
             self._pending_update = (1.0, self._status_text or "Ready")
         self._schedule_on_main(self._begin_finish)
 
@@ -776,12 +778,13 @@ class SplashScreen(tk.Toplevel):
 
     def _begin_finish(self) -> None:
         with self._lock:
-            if self._closed or self._finish_begun:
+            if self._closed or self._finish_begun or self._fading:
                 return
             self._finish_begun = True
+            if self._finish_started_at <= 0.0:
+                self._finish_started_at = time.monotonic()
         self._apply_pending_update()
         self._target_progress = 1.0
-        self._finish_started_at = time.monotonic()
         if not self._status_text or self._status_text.endswith("..."):
             self._status_text = "Ready"
         if self._status_item is not None and self.winfo_exists():
@@ -790,7 +793,7 @@ class SplashScreen(tk.Toplevel):
             except tk.TclError:
                 pass
         self._sync_stage_indicators(1.0)
-        if self._anim_after_id is None:
+        if not self._fading and self._anim_after_id is None:
             self._schedule_anim_tick()
 
     def _schedule_anim_tick(self) -> None:
@@ -812,7 +815,7 @@ class SplashScreen(tk.Toplevel):
         if fired is not None:
             with self._lock:
                 self._self_after_ids.discard(fired)
-        if self._closed:
+        if self._closed or self._fading:
             return
         try:
             if not self.winfo_exists():
@@ -1013,8 +1016,10 @@ class SplashScreen(tk.Toplevel):
         return photo
 
     def _start_fade_out(self) -> None:
-        if self._closed:
-            return
+        with self._lock:
+            if self._closed or self._fading:
+                return
+            self._fading = True
         self._cancel_all_afters()
 
         def _fade_step(alpha: float) -> None:

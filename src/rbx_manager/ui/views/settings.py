@@ -111,10 +111,11 @@ class SettingsView:
         self.app.games_list_frame = ctk.CTkFrame(games_card, fg_color="transparent")
         self.app.games_list_frame.pack(fill="x", padx=12, pady=(8, 12))
 
-        # Farm Target Window Card
+        # Farm Target Window Card (ensure lightweight FarmView stub without building feature panels)
         next_row = 2
-        if "farm" in self.app._views:
-            farm_target_card = self.app._views["farm"].build_target_card(scroll)
+        farm_view = self.app._ensure_view("farm", build_farm_panels=False)
+        if farm_view is not None:
+            farm_target_card = farm_view.build_target_card(scroll)
             if farm_target_card is not None:
                 farm_target_card.grid(row=next_row, column=0, sticky="ew", padx=6, pady=(0, 12))
                 next_row += 1

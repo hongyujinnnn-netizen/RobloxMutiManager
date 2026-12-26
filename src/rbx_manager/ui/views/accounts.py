@@ -684,32 +684,6 @@ class AccountsView:
             _Tooltip(b, tip, self.app.font)
             return b
 
-        acts_running = ctk.CTkFrame(acts, fg_color="transparent")
-        btn_hop = _make_icon_btn(
-            acts_running,
-            "hop",
-            "Server hop",
-            lambda aid=acc.id: self._row_action(aid, "hop"),
-            theme.PURPLE_FG,
-            theme.CHIP_PURPLE_BG,
-        )
-        btn_rejoin = _make_icon_btn(
-            acts_running,
-            "rejoin",
-            "Rejoin server",
-            lambda aid=acc.id: self._row_action(aid, "rejoin"),
-            theme.CYAN_FG,
-            theme.CHIP_CYAN_BG,
-        )
-        _make_icon_btn(
-            acts_running,
-            "close",
-            "Close client",
-            lambda aid=acc.id: self._row_action(aid, "close"),
-            theme.CHIP_ERR_FG,
-            theme.CHIP_ERR_BG,
-        )
-
         acts_idle = ctk.CTkFrame(acts, fg_color="transparent")
         btn_play = _make_icon_btn(
             acts_idle,
@@ -743,6 +717,7 @@ class AccountsView:
         sep = ctk.CTkFrame(wrapper, height=1, fg_color=theme.BORDER)
 
         refs = {
+            "acc_id": acc.id,
             "wrapper": wrapper,
             "row": row,
             "sel_var": sel_var,
@@ -753,12 +728,10 @@ class AccountsView:
             "sess_lbl": sess_lbl,
             "chip": chip,
             "chip_lbl": chip_lbl,
-            "acts_running": acts_running,
+            "acts": acts,
+            "acts_running": None,
             "acts_idle": acts_idle,
-            "busy_btns_running": (
-                (btn_hop, "hop", theme.PURPLE_FG),
-                (btn_rejoin, "rejoin", theme.CYAN_FG),
-            ),
+            "busy_btns_running": (),
             "busy_btns_idle": (
                 (btn_play, "play", theme.CHIP_RUN_FG),
                 (btn_edit, "edit", theme.CHIP_LCH_FG),
@@ -771,6 +744,62 @@ class AccountsView:
         }
         self.app._row_widgets[acc.id] = refs
         return refs
+
+    def _ensure_running_actions(self, refs: dict) -> None:
+        """Lazily create running-state action buttons only when an account transitions to RUNNING."""
+        if refs["acts_running"] is not None:
+            return
+        aid = refs["acc_id"]
+        acts = refs["acts"]
+
+        def _make_icon_btn(parent, icon_name: str, tip: str, cmd, icon_color, hov):
+            b = ctk.CTkButton(
+                parent,
+                text="",
+                image=theme.make_icon(icon_name, icon_color, size=15),
+                width=32,
+                height=30,
+                corner_radius=8,
+                fg_color=theme.CARD_2 if theme.is_seasonal() else "transparent",
+                hover_color=hov,
+                border_width=1,
+                border_color=theme.BORDER,
+                command=cmd,
+            )
+            b.pack(side="left", padx=2)
+            _Tooltip(b, tip, self.app.font)
+            return b
+
+        acts_running = ctk.CTkFrame(acts, fg_color="transparent")
+        btn_hop = _make_icon_btn(
+            acts_running,
+            "hop",
+            "Server hop",
+            lambda a=aid: self._row_action(a, "hop"),
+            theme.PURPLE_FG,
+            theme.CHIP_PURPLE_BG,
+        )
+        btn_rejoin = _make_icon_btn(
+            acts_running,
+            "rejoin",
+            "Rejoin server",
+            lambda a=aid: self._row_action(a, "rejoin"),
+            theme.CYAN_FG,
+            theme.CHIP_CYAN_BG,
+        )
+        _make_icon_btn(
+            acts_running,
+            "close",
+            "Close client",
+            lambda a=aid: self._row_action(a, "close"),
+            theme.CHIP_ERR_FG,
+            theme.CHIP_ERR_BG,
+        )
+        refs["acts_running"] = acts_running
+        refs["busy_btns_running"] = (
+            (btn_hop, "hop", theme.PURPLE_FG),
+            (btn_rejoin, "rejoin", theme.CYAN_FG),
+        )
 
     def _update_account_row(self, acc: Account) -> None:
         refs = self.app._row_widgets.get(acc.id)
@@ -827,10 +856,12 @@ class AccountsView:
 
         if refs["is_running"] != is_running:
             if is_running:
+                self._ensure_running_actions(refs)
                 refs["acts_idle"].pack_forget()
                 refs["acts_running"].pack(side="left")
             else:
-                refs["acts_running"].pack_forget()
+                if refs["acts_running"] is not None:
+                    refs["acts_running"].pack_forget()
                 refs["acts_idle"].pack(side="left")
             refs["is_running"] = is_running
             refs["busy"] = None  # ensure active button group syncs busy state
