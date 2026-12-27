@@ -49,9 +49,15 @@ def test_unknown_feature_id_falls_back_in_registry_and_engine() -> None:
         AppSettings(auto_focus_roblox_on_start=False),
         active_task="does_not_exist",
     )
-    assert started is False
-    assert engine._active_task == default_feat.id
-    assert any("does_not_exist" in msg and "falling back" in msg.lower() for msg in logs)
+    try:
+        if default_feat.id == "switch_hit":
+            assert started is False
+        else:
+            assert started is True
+        assert engine._active_task == default_feat.id
+        assert any("does_not_exist" in msg and "falling back" in msg.lower() for msg in logs)
+    finally:
+        engine.stop()
 
 
 def test_profile_ignores_unknown_keys_and_preserves_unknown_features(

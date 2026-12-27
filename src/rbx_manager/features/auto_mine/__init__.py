@@ -17,6 +17,8 @@ class AutoMineFeature:
     stats_keys: tuple[str, ...] = (
         "runtime_sec",
         "ores_mined",
+        "elevators_ridden",
+        "ladders_climbed",
         "last_state",
     )
     thread_name: str = "AutoMineWorker"

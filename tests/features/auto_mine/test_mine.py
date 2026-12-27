@@ -176,6 +176,73 @@ def test_ore_detector_zero_false_positives_on_snow_biome() -> None:
         assert not cands, f"Unexpected ore FP in {path.name}: {[(round(c.cx,3), round(c.cy,3)) for c in cands]}"
 
 
+@pytest.mark.parametrize(
+    ("expected_color", "vein_rgb"),
+    [
+        ("gold", (255, 198, 84)),
+        ("red", (255, 78, 72)),
+        ("green", (172, 255, 186)),
+        ("cyan", (179, 252, 255)),
+        ("purple", (205, 110, 255)),
+    ],
+)
+def test_ore_detector_detects_all_ore_colors_with_cream_outline(
+    expected_color: str,
+    vein_rgb: tuple[int, int, int],
+) -> None:
+    from PIL import ImageDraw
+
+    frame = _make_blank_frame(960, 540, color=(55, 96, 168))
+    draw = ImageDraw.Draw(frame)
+    cx, cy, rx, ry = 480, 270, 32, 26
+    # Pale cream/yellow highlight outline matching in-game Roblox Highlight
+    draw.ellipse([cx - rx - 3, cy - ry - 3, cx + rx + 3, cy + ry + 3], fill=(235, 227, 182))
+    # Dark blue-slate rock dome
+    draw.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=(24, 54, 110))
+    # Glowing mineral veins inside the rock
+    draw.line([cx - 18, cy - 8, cx, cy - 2, cx + 16, cy - 10], fill=vein_rgb, width=3)
+    draw.line([cx - 10, cy + 12, cx + 4, cy + 2, cx + 18, cy + 9], fill=vein_rgb, width=3)
+    draw.ellipse([cx - 5, cy - 16, cx + 3, cy - 10], fill=vein_rgb)
+
+    cands = OreDetector.detect(frame)
+    assert len(cands) == 1, f"Expected 1 {expected_color} ore, got {cands}"
+    assert cands[0].ore_color == expected_color
+    assert math.hypot(cands[0].cx - 0.50, cands[0].cy - 0.50) <= 0.02
+
+
+def test_ore_detector_depths_multi_color_and_rejects_prompts_and_ladder() -> None:
+    elv_dir = Path(__file__).resolve().parent / "fixtures" / "elevator"
+
+    # Depth 2 has cyan, green, and gold ores plus an [E] Talk prompt at (0.472, 0.415)
+    d2 = Image.open(elv_dir / "depth2_prompt_flint.jpg").convert("RGB")
+    d2_ores = OreDetector.detect(d2)
+    d2_colors = {c.ore_color for c in d2_ores}
+    assert {"cyan", "green", "gold"}.issubset(d2_colors), f"Missing ore colors in depth2: {d2_ores}"
+    assert not any(math.hypot(c.cx - 0.472, c.cy - 0.415) <= 0.03 for c in d2_ores), (
+        f"[E] prompt false positive in depth2: {d2_ores}"
+    )
+
+    # Elevator prompt frame has red ore at (0.883, 0.381), cyan ores, and [E] prompt at (0.480, 0.485)
+    ep = Image.open(elv_dir / "elevator_prompt_ride.jpg").convert("RGB")
+    ep_ores = OreDetector.detect(ep)
+    assert any(c.ore_color == "red" and math.hypot(c.cx - 0.883, c.cy - 0.381) <= 0.03 for c in ep_ores), (
+        f"Red ore missed in elevator_prompt_ride: {ep_ores}"
+    )
+    assert not any(math.hypot(c.cx - 0.480, c.cy - 0.485) <= 0.03 for c in ep_ores), (
+        f"[E] prompt false positive in elevator_prompt_ride: {ep_ores}"
+    )
+
+    # Depth 1 ladder frame must reject the ladder well at (0.528, 0.227) and player at (0.512, 0.439)
+    d1 = Image.open(elv_dir / "depth1_ladder_visible.jpg").convert("RGB")
+    d1_ores = OreDetector.detect(d1)
+    assert not any(math.hypot(c.cx - 0.528, c.cy - 0.227) <= 0.03 for c in d1_ores), (
+        f"Ladder well false positive in depth1: {d1_ores}"
+    )
+    assert not any(math.hypot(c.cx - 0.512, c.cy - 0.439) <= 0.03 for c in d1_ores), (
+        f"Player false positive in depth1: {d1_ores}"
+    )
+
+
 # ------------------------------------------------------------------
 # MineStateMachine tests
 # ------------------------------------------------------------------

@@ -8,10 +8,11 @@ from rbx_manager.farm.base import FarmFeature
 from .auto_mine import FEATURE as AUTO_MINE
 from .fishing import FEATURE as FISHING
 from .switch_hit import FEATURE as SWITCH_HIT
+from .treadmill import FEATURE as TREADMILL
 
-FEATURES: list[FarmFeature] = [SWITCH_HIT, FISHING, AUTO_MINE]
+FEATURES: list[FarmFeature] = [TREADMILL, SWITCH_HIT, FISHING, AUTO_MINE]
 FEATURES_BY_ID: dict[str, FarmFeature] = {f.id: f for f in FEATURES}
-DEFAULT_FEATURE_ID: str = SWITCH_HIT.id
+DEFAULT_FEATURE_ID: str = TREADMILL.id
 
 
 def _normalize_id(feature_id: Any) -> str:
