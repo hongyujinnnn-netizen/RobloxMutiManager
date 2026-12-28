@@ -28,6 +28,8 @@ from rbx_manager.features.auto_mine.elevator_detector import (
 from rbx_manager.features.auto_mine.state_machine import (
     ELEVATOR_BOARD_TIMEOUT_SEC,
     ELEVATOR_EXIT_DELAY_SEC,
+    ELEVATOR_EXIT_WALK_MS,
+    ELEVATOR_RIDE_WAIT_SEC,
     MineStateMachine,
 )
 from rbx_manager.models import AppSettings, Rect
@@ -255,7 +257,7 @@ def test_full_auto_elevator_and_ladder_lifecycle() -> None:
     assert sm.state == "ELEVATOR_RIDING"
     assert any(a.kind == "press_key" and a.key == "e" for a in acts)
 
-    # 7. Screen fades dark, then DEPTH 1 loads -> waits for gates -> exits & resets Smart Camera!
+    # 7. Screen fades dark, waits full 5s in ELEVATOR_RIDING -> walks "W" 3s & resets Smart Camera!
     sm.step(frame, [], False, now=6.5, screen_dark=True)
     assert sm.state == "ELEVATOR_RIDING"
 
@@ -264,12 +266,12 @@ def test_full_auto_elevator_and_ladder_lifecycle() -> None:
     assert sm.state == "ELEVATOR_RIDING"
     assert acts_wait[0].kind == "hold"
 
-    acts_exit = sm.step(frame, [], False, now=8.0 + ELEVATOR_EXIT_DELAY_SEC + 0.1, hud_state=hud_d1)
+    acts_exit = sm.step(frame, [], False, now=5.5 + ELEVATOR_RIDE_WAIT_SEC + 0.1, hud_state=hud_d1)
     assert sm.state == "SEARCH"
     assert sm.elevators_ridden == 1
     assert sm.last_elevator_ride_event is True
     assert sm.current_depth == 1
-    assert any(a.kind == "move" and "S" in a.keys for a in acts_exit)
+    assert any(a.kind == "move" and a.keys == ("W",) and a.ms == ELEVATOR_EXIT_WALK_MS for a in acts_exit)
     assert any(a.kind == "camera_overview" for a in acts_exit)
 
     # 8. In Depth 1 (after cooldown), spots hidden Ladder over 2 frames -> LADDER_APPROACH
@@ -448,7 +450,7 @@ def test_run_elevator_detection_test_reports_found_and_not_found() -> None:
     assert "HUD: In 14:35" in detail2
 
 
-def test_skip_surface_mining_finds_and_waits_even_over_5_min() -> None:
+def test_skip_surface_mining_idles_over_lead_time_and_activates_under_lead_time() -> None:
     frame = _blank()
     sm = MineStateMachine(
         mine_wait_sec=2.0,
@@ -459,23 +461,32 @@ def test_skip_surface_mining_finds_and_waits_even_over_5_min() -> None:
         auto_ladder=True,
     )
     ore = _ore(0.02, -0.20)
-    hud_far = ElevatorHudState(mode="elevator_in", remaining_sec=14 * 60 + 35, raw_timer="14:35")
+    hud_far = ElevatorHudState(mode="elevator_in", remaining_sec=24 * 60 + 35, raw_timer="24:35")
 
-    # Even with 14:35 left (> 5:00) and an ore nearby -> immediately enters ELEVATOR_FIND after 2 frames
-    sm.step(frame, [ore], False, now=0.0, hud_state=hud_far)
-    acts = sm.step(frame, [ore], False, now=0.2, hud_state=hud_far)
+    # Above lead time (24:35 > 5:00): stays completely still in ELEVATOR_IDLE (no mining, no camera move!)
+    acts_idle1 = sm.step(frame, [ore], False, now=0.0, hud_state=hud_far)
+    acts_idle2 = sm.step(frame, [ore], False, now=0.5, hud_state=hud_far)
+    assert sm.state == "ELEVATOR_IDLE"
+    assert sm.is_stationary_state is True
+    assert acts_idle1[0].kind == "hold"
+    assert acts_idle2[0].kind == "hold"
+
+    # Still holds still at 10:00 (> 5:00)
+    hud_mid = ElevatorHudState(mode="elevator_in", remaining_sec=10 * 60, raw_timer="10:00")
+    acts_idle3 = sm.step(frame, [ore], False, now=2.0, hud_state=hud_mid)
+    assert sm.state == "ELEVATOR_IDLE"
+    assert acts_idle3[0].kind == "hold"
+
+    # Countdown drops under 5:00 (4:50 <= 5:00) -> enters ELEVATOR_FIND!
+    hud_lead = ElevatorHudState(mode="elevator_in", remaining_sec=4 * 60 + 50, raw_timer="4:50")
+    sm.step(frame, [ore], False, now=3.0, hud_state=hud_lead)
+    sm.step(frame, [ore], False, now=3.2, hud_state=hud_lead)
     assert sm.state == "ELEVATOR_FIND"
-    assert acts[0].kind == "rotate"
 
-    # Spots Elevator and parks in ELEVATOR_WAIT — stays parked even though > 5:00 remains!
-    acts_wait = sm.step(frame, [ore], False, now=1.0, hud_state=hud_far, elevator=_elv(0.0, -0.18))
+    # Spots Elevator and parks in ELEVATOR_WAIT
+    acts_wait = sm.step(frame, [ore], False, now=4.0, hud_state=hud_lead, elevator=_elv(0.0, -0.18))
     assert sm.state == "ELEVATOR_WAIT"
     assert acts_wait[0].kind == "hold"
-
-    hud_mid = ElevatorHudState(mode="elevator_in", remaining_sec=10 * 60, raw_timer="10:00")
-    acts_wait2 = sm.step(frame, [ore], False, now=5.0, hud_state=hud_mid, elevator=_elv(0.0, -0.18))
-    assert sm.state == "ELEVATOR_WAIT"
-    assert acts_wait2[0].kind == "hold"
 
     # Elevator opens -> boards -> rides down -> mines normally in DEPTH 1!
     hud_open = ElevatorHudState(mode="elevator_open", remaining_sec=300, raw_timer="5:00")
@@ -488,7 +499,7 @@ def test_skip_surface_mining_finds_and_waits_even_over_5_min() -> None:
 
     hud_d1 = ElevatorHudState(mode="depth", remaining_sec=290, depth=1, raw_timer="4:50")
     sm.step(frame, [], False, now=8.0, hud_state=hud_d1)
-    sm.step(frame, [], False, now=8.0 + ELEVATOR_EXIT_DELAY_SEC + 0.1, hud_state=hud_d1)
+    sm.step(frame, [], False, now=6.5 + ELEVATOR_RIDE_WAIT_SEC + 0.1, hud_state=hud_d1)
     assert sm.state == "SEARCH"
     assert sm.current_depth == 1
 
@@ -497,14 +508,30 @@ def test_skip_surface_mining_finds_and_waits_even_over_5_min() -> None:
     assert sm.state == "APPROACH"
     assert acts_mine[0].kind == "move"
 
-    # When pulled back to Surface (ELEVATOR IN 24:55), immediately goes straight back to ELEVATOR_FIND!
+    # When pulled back to Surface (ELEVATOR IN 24:55 > 5:00), returns to ELEVATOR_IDLE (no camera move)!
     hud_surf = ElevatorHudState(mode="elevator_in", remaining_sec=24 * 60 + 55, raw_timer="24:55")
     sm.step(frame, [ore], False, now=20.0, hud_state=hud_surf)
     sm.step(frame, [ore], False, now=20.2, hud_state=hud_surf)
     assert sm.current_depth == 0
     assert sm.last_surface_return_event is True
-    sm.step(frame, [ore], False, now=20.4, hud_state=hud_surf)
-    assert sm.state == "ELEVATOR_FIND"
+    acts_back = sm.step(frame, [ore], False, now=20.4, hud_state=hud_surf)
+    assert sm.state == "ELEVATOR_IDLE"
+    assert acts_back[0].kind == "hold"
+
+    # Respects custom user lead_min input (e.g. 8.0 min: idle at 9:00, seeks at 7:50)
+    sm_custom = MineStateMachine(
+        auto_elevator=True,
+        elevator_lead_min=8.0,
+        elevator_skip_surface_mining=True,
+    )
+    hud_9m = ElevatorHudState(mode="elevator_in", remaining_sec=9 * 60, raw_timer="9:00")
+    hud_750 = ElevatorHudState(mode="elevator_in", remaining_sec=7 * 60 + 50, raw_timer="7:50")
+    acts_9m = sm_custom.step(frame, [ore], False, now=0.0, hud_state=hud_9m)
+    assert sm_custom.state == "ELEVATOR_IDLE"
+    assert acts_9m[0].kind == "hold"
+    sm_custom.step(frame, [ore], False, now=1.0, hud_state=hud_750)
+    sm_custom.step(frame, [ore], False, now=1.2, hud_state=hud_750)
+    assert sm_custom.state == "ELEVATOR_FIND"
 
 
 def test_flint_billboard_detector_and_approach_near_flint() -> None:
@@ -515,10 +542,11 @@ def test_flint_billboard_detector_and_approach_near_flint() -> None:
         assert flint is not None, f"Expected FLINT billboard in {fname}"
         assert flint.source == "flint_landmark"
 
-    # State machine uses FLINT beacon to walk near the Elevator and wait when sign is hidden
+    # 1. FLINT is ignored when countdown > user's lead_min (e.g. 22:56 > 5:00),
+    # and with skip_surface_mining=True it holds still in ELEVATOR_IDLE (no move, no camera spin!)
     frame = _blank()
-    sm = MineStateMachine(auto_elevator=True, elevator_skip_surface_mining=True)
-    hud_far = ElevatorHudState(mode="elevator_in", remaining_sec=12 * 60 + 31, raw_timer="12:31")
+    sm = MineStateMachine(auto_elevator=True, elevator_lead_min=5.0, elevator_skip_surface_mining=True)
+    hud_far = ElevatorHudState(mode="elevator_in", remaining_sec=22 * 60 + 56, raw_timer="22:56")
     flint_far = ElevatorTarget(
         cx=0.51, cy=0.83, entry_cx=0.51, entry_cy=0.86,
         bbox=(0.45, 0.80, 0.57, 0.88),
@@ -526,20 +554,301 @@ def test_flint_billboard_detector_and_approach_near_flint() -> None:
         confidence=0.80, source="flint_landmark",
     )
     sm.step(frame, [], False, now=0.0, hud_state=hud_far, elevator=flint_far)
-    acts = sm.step(frame, [], False, now=0.2, hud_state=hud_far, elevator=flint_far)
+    acts_far = sm.step(frame, [], False, now=0.2, hud_state=hud_far, elevator=flint_far)
+    assert sm.state == "ELEVATOR_IDLE"
+    assert acts_far[0].kind == "hold"
+
+    # 2. When countdown <= user's lead_min (4:30 <= 5:00) -> enters ELEVATOR_FIND & walks toward FLINT
+    hud_lead = ElevatorHudState(mode="elevator_in", remaining_sec=4 * 60 + 30, raw_timer="4:30")
+    sm.step(frame, [], False, now=0.5, hud_state=hud_lead, elevator=flint_far)
+    sm.step(frame, [], False, now=0.7, hud_state=hud_lead, elevator=flint_far)
+    acts = sm.step(frame, [], False, now=0.9, hud_state=hud_lead, elevator=flint_far)
     assert sm.state == "ELEVATOR_FIND"
     assert acts[0].kind == "move" and "S" in acts[0].keys
 
-    # Arrives near FLINT -> waits at FLINT/Elevator until ELEVATOR OPEN
+    # 3. Already near FLINT -> NEVER gets stuck in ELEVATOR_WAIT on FLINT;
+    # instead moves down a bit ("S") to uncover the actual ELEVATOR sign!
     flint_near = ElevatorTarget(
         cx=0.51, cy=0.36, entry_cx=0.51, entry_cy=0.39,
         bbox=(0.45, 0.33, 0.57, 0.40),
         dist_norm=0.11, dx_norm=0.02, dy_norm=-0.11,
         confidence=0.80, source="flint_landmark",
     )
-    acts_wait = sm.step(frame, [], False, now=1.0, hud_state=hud_far, elevator=flint_near)
+    acts_near = sm.step(frame, [], False, now=1.0, hud_state=hud_lead, elevator=flint_near)
+    assert sm.state == "ELEVATOR_FIND"
+    assert acts_near[0].kind == "move" and "S" in acts_near[0].keys
+    assert acts_near[0].reason == "step_down_from_flint"
+
+    # 4. Once real ELEVATOR sign comes into view nearby -> parks in ELEVATOR_WAIT!
+    acts_wait = sm.step(frame, [], False, now=1.5, hud_state=hud_lead, elevator=_elv(0.0, -0.18))
     assert sm.state == "ELEVATOR_WAIT"
     assert acts_wait[0].kind == "hold"
+
+    # 5. Respects custom user lead_min input (e.g. 8.0 min -> works at 7:00, blocked at 9:00)
+    sm_custom = MineStateMachine(auto_elevator=True, elevator_lead_min=8.0, elevator_skip_surface_mining=False)
+    hud_9m = ElevatorHudState(mode="elevator_in", remaining_sec=9 * 60, raw_timer="9:00")
+    hud_7m = ElevatorHudState(mode="elevator_in", remaining_sec=7 * 60, raw_timer="7:00")
+    sm_custom.step(frame, [], False, now=0.0, hud_state=hud_9m, elevator=flint_far)
+    sm_custom.step(frame, [], False, now=0.2, hud_state=hud_9m, elevator=flint_far)
+    assert sm_custom.state == "SEARCH"  # 9:00 > 8:00 user input
+
+    sm_custom.step(frame, [], False, now=1.0, hud_state=hud_7m, elevator=flint_far)
+    acts_7m = sm_custom.step(frame, [], False, now=1.2, hud_state=hud_7m, elevator=flint_far)
+    assert sm_custom.state == "ELEVATOR_FIND"  # 7:00 <= 8:00 user input
+    assert acts_7m[0].kind == "move" and "S" in acts_7m[0].keys
+
+
+# ------------------------------------------------------------------
+# Regression tests for Elevator & Ladder flow fixes (1-7)
+# ------------------------------------------------------------------
+
+
+def test_board_keeps_dead_reckoning_when_sign_scrolls_off_top() -> None:
+    """Fix 1: Losing overhead ELEVATOR sign near gate keeps dead-reckoning & zooms out."""
+    frame = _blank()
+    sm = MineStateMachine(auto_elevator=True, smart_camera=True)
+    hud_open = ElevatorHudState(mode="elevator_open", remaining_sec=250, raw_timer="4:10")
+
+    # Confirm open and start boarding with sign slightly right-forward
+    sm.step(frame, [], False, now=0.0, hud_state=hud_open, elevator=_elv(0.18, -0.18))
+    sm.step(frame, [], False, now=0.2, hud_state=hud_open, elevator=_elv(0.18, -0.18))
+    assert sm.state == "ELEVATOR_BOARD"
+
+    # Sign scrolls off top of screen -> stays in ELEVATOR_BOARD well past old 2.5s cutoff
+    acts1 = sm.step(frame, [], False, now=1.0, hud_state=hud_open, elevator=None)
+    assert sm.state == "ELEVATOR_BOARD"
+    assert acts1[0].kind == "move" and "D" in acts1[0].keys and "W" in acts1[0].keys
+
+    # Second blind step zooms out to re-frame gate without spinning away
+    acts2 = sm.step(frame, [], False, now=2.0, hud_state=hud_open, elevator=None)
+    assert sm.state == "ELEVATOR_BOARD"
+    assert acts2[0].kind == "zoom" and acts2[0].dir == "out"
+
+    # Still stays in ELEVATOR_BOARD at 4.0s (> old 2.5s limit, <= 6.0s grace)
+    acts3 = sm.step(frame, [], False, now=4.0, hud_state=hud_open, elevator=None)
+    assert sm.state == "ELEVATOR_BOARD"
+    assert acts3[0].kind in ("move", "hold", "zoom")
+
+    # After 6.0s grace expires, cleanly returns to ELEVATOR_FIND
+    sm.step(frame, [], False, now=6.5, hud_state=hud_open, elevator=None)
+    assert sm.state == "ELEVATOR_FIND"
+
+
+def test_board_via_flint_scans_360_and_orbits_orientation_independently() -> None:
+    """Fix 2: Near FLINT without ELEVATOR sign zooms out, scans 360°, then orbits FLINT."""
+    frame = _blank()
+    sm = MineStateMachine(auto_elevator=True, smart_camera=True)
+    hud_open = ElevatorHudState(mode="elevator_open", remaining_sec=240, raw_timer="4:00")
+    flint_near = ElevatorTarget(
+        cx=0.50, cy=0.65, entry_cx=0.50, entry_cy=0.68,
+        bbox=(0.45, 0.62, 0.55, 0.70),
+        dist_norm=0.18, dx_norm=0.0, dy_norm=0.18,
+        confidence=0.80, source="flint_landmark",
+    )
+
+    sm.step(frame, [], False, now=0.0, hud_state=hud_open, elevator=flint_near)
+    acts0 = sm.step(frame, [], False, now=0.2, hud_state=hud_open, elevator=flint_near)
+    assert sm.state == "ELEVATOR_BOARD"
+    # Step 1 near FLINT: move down a bit first to step away from FLINT's table
+    assert acts0[0].kind == "move" and "S" in acts0[0].keys
+    assert acts0[0].reason == "step_down_from_flint"
+
+    # Step 2 near FLINT: zoom out
+    acts1 = sm.step(frame, [], False, now=0.4, hud_state=hud_open, elevator=flint_near)
+    assert acts1[0].kind == "zoom" and acts1[0].dir == "out"
+
+    # Steps 3..8: 6 camera rotation steps covering 360°
+    for i in range(6):
+        acts_r = sm.step(frame, [], False, now=0.7 + i * 0.3, hud_state=hud_open, elevator=flint_near)
+        assert acts_r[0].kind == "rotate"
+
+    # Step 9: tethered tangential orbit around FLINT (flint is at dy=+0.18 -> tangent is (-1, 0) = A, not hardcoded W+A)
+    acts_orb = sm.step(frame, [], False, now=3.0, hud_state=hud_open, elevator=flint_near)
+    assert acts_orb[0].kind == "move"
+    assert acts_orb[0].reason == "orbit_flint_to_gate"
+    assert acts_orb[0].keys == ("A",)
+
+
+def test_never_presses_e_on_return_to_surface_during_elevator_board() -> None:
+    """Standing right at Elevator with [E] Return to Surface must NEVER press E."""
+    frame = _blank()
+    sm = MineStateMachine(auto_elevator=True, smart_camera=True)
+    hud_open = ElevatorHudState(mode="elevator_open", remaining_sec=210, raw_timer="3:30")
+    elv_close = _elv(0.05, -0.04)  # dist_norm ~ 0.064 <= ELEVATOR_BOARD_RADIUS (0.14)
+    ret_prompt = PromptDetection(kind="return_surface", cx=0.43, cy=0.49, score=0.75, text_span=5.5)
+
+    # Confirm ELEVATOR OPEN and enter ELEVATOR_BOARD
+    sm.step(frame, [], False, now=0.0, hud_state=hud_open, elevator=elv_close, prompt=ret_prompt)
+    acts = sm.step(frame, [], False, now=0.2, hud_state=hud_open, elevator=elv_close, prompt=ret_prompt)
+    assert sm.state == "ELEVATOR_BOARD"
+    assert not any(a.kind == "press_key" for a in acts), f"Pressed E on Return to Surface! {acts}"
+    assert acts[0].kind == "move" and "D" in acts[0].keys
+    assert acts[0].reason == "avoid_return_surface"
+
+
+def test_elevator_cab_entry_waits_5s_then_walks_w_3s_without_jitter() -> None:
+    """Reproduces ggg.mp4: at gate threshold (d=0.02, prompt=None), step inside once,
+    press E, wait 5s, then walk W for 3s and resume normal mining (no back-and-forth jitter)."""
+    frame = _blank()
+    sm = MineStateMachine(auto_elevator=True, smart_camera=True)
+    hud_open = ElevatorHudState(mode="elevator_open", remaining_sec=276, raw_timer="4:36")
+    elv_at_gate = _elv(0.01, -0.02)  # exact ggg.mp4 distance (d ~ 0.022)
+
+    # Confirm ELEVATOR OPEN -> enters ELEVATOR_BOARD and steps cleanly inside cab once ("W")
+    sm.step(frame, [], False, now=0.0, hud_state=hud_open, elevator=elv_at_gate)
+    acts_in = sm.step(frame, [], False, now=0.2, hud_state=hud_open, elevator=elv_at_gate)
+    assert sm.state == "ELEVATOR_BOARD"
+    assert acts_in[0].kind == "move" and acts_in[0].keys == ("W",)
+    assert acts_in[0].reason == "enter_elevator_cab"
+
+    # Next tick inside cab (even if translucent [E] prompt wasn't detected yet) -> holds and presses E!
+    acts_e = sm.step(frame, [], False, now=0.6, hud_state=hud_open, elevator=_elv(-0.02, 0.02))
+    assert sm.state == "ELEVATOR_RIDING"
+    assert any(a.kind == "press_key" and a.key == "e" for a in acts_e)
+
+    # Holds completely still for the full 5.0s wait (e.g. at 2.5s and 4.9s)
+    hud_d1 = ElevatorHudState(mode="depth", remaining_sec=290, depth=1, raw_timer="4:50")
+    acts_w1 = sm.step(frame, [], False, now=3.1, hud_state=hud_d1)
+    assert sm.state == "ELEVATOR_RIDING"
+    assert acts_w1[0].kind == "hold"
+
+    acts_w2 = sm.step(frame, [], False, now=5.5, hud_state=hud_d1)
+    assert sm.state == "ELEVATOR_RIDING"
+    assert acts_w2[0].kind == "hold"
+
+    # After 5.0s wait (at 0.6 + 5.0 = 5.6s) -> walks "W" for 3s (3000ms), then SEARCH (mine normally)!
+    acts_exit = sm.step(frame, [], False, now=5.65, hud_state=hud_d1)
+    assert sm.state == "SEARCH"
+    assert sm.elevators_ridden == 1
+    assert acts_exit[0].kind == "move"
+    assert acts_exit[0].keys == ("W",)
+    assert acts_exit[0].ms == 3000
+    assert acts_exit[1].kind == "camera_overview"
+
+
+def test_surface_return_resets_depth_on_short_countdown_and_open() -> None:
+    """Fix 4: Returning to surface when timer <= lead_min or ELEVATOR OPEN resets current_depth to 0."""
+    frame = _blank()
+    sm = MineStateMachine(auto_elevator=True, elevator_lead_min=5.0)
+    sm.current_depth = 2
+
+    # Returned to surface with only 2:00 left (< 5:00 lead_min)
+    hud_short = ElevatorHudState(mode="elevator_in", remaining_sec=120, raw_timer="2:00")
+    sm.step(frame, [], False, now=0.0, hud_state=hud_short)
+    sm.step(frame, [], False, now=0.2, hud_state=hud_short)
+    assert sm.current_depth == 0
+    assert sm.last_surface_return_event is True
+    assert sm.state == "ELEVATOR_FIND"
+
+    # Returned to surface directly into ELEVATOR OPEN
+    sm2 = MineStateMachine(auto_elevator=True, elevator_lead_min=5.0)
+    sm2.current_depth = 3
+    hud_open = ElevatorHudState(mode="elevator_open", remaining_sec=200, raw_timer="3:20")
+    sm2.step(frame, [], False, now=0.0, hud_state=hud_open)
+    sm2.step(frame, [], False, now=0.2, hud_state=hud_open)
+    assert sm2.current_depth == 0
+    assert sm2.last_surface_return_event is True
+    assert sm2.state == "ELEVATOR_FIND"
+
+
+def test_ladder_climb_timeout_without_confirmation_does_not_false_count() -> None:
+    """Fix 5: Unconfirmed ladder timeout must NOT increment ladders_climbed or current_depth."""
+    frame = _blank()
+    sm = MineStateMachine(auto_ladder=True)
+    sm.current_depth = 1
+    hud_d1 = ElevatorHudState(mode="depth", remaining_sec=200, depth=1, raw_timer="3:20")
+    climb_prompt = PromptDetection(kind="interact_down", cx=0.50, cy=0.50, score=0.90, text_span=2.3)
+
+    # Trigger ladder climb
+    acts = sm.step(frame, [], False, now=0.0, hud_state=hud_d1, prompt=climb_prompt)
+    assert sm.state == "LADDER_CLIMB"
+    assert any(a.kind == "press_key" and a.key == "e" for a in acts)
+
+    # Prompt disappears, NO dark fade, depth stays 1 -> after timeout, fail cleanly without incrementing!
+    acts_done = sm.step(frame, [], False, now=3.0, hud_state=hud_d1, prompt=None, screen_dark=False)
+    assert sm.state == "SEARCH"
+    assert sm.ladders_climbed == 0
+    assert sm.current_depth == 1
+    assert sm.last_ladder_event is False
+    assert acts_done[0].reason == "ladder_climb_failed"
+
+
+def test_elevator_find_uses_spatial_memory_and_times_out() -> None:
+    """Fix 6: ELEVATOR_FIND uses remembered elevator direction and respects search timeout."""
+    from rbx_manager.features.auto_mine.state_machine import ELEVATOR_FIND_TIMEOUT_SEC
+
+    frame = _blank()
+    sm = MineStateMachine(auto_elevator=True, smart_camera=True, elevator_lead_min=5.0)
+    hud_far = ElevatorHudState(mode="elevator_in", remaining_sec=600, raw_timer="10:00")
+    hud_lead = ElevatorHudState(mode="elevator_in", remaining_sec=180, raw_timer="3:00")
+
+    # Passively spot Elevator to the LEFT while mining on surface
+    sm.step(frame, [_ore(0.3, 0.0)], False, now=0.0, hud_state=hud_far, elevator=_elv(-0.60, -0.35))
+
+    # Timer drops under lead_min -> enters ELEVATOR_FIND; first sweep must bias LEFT toward memory
+    sm.step(frame, [], False, now=1.0, hud_state=hud_lead)
+    acts_sweep1 = sm.step(frame, [], False, now=1.2, hud_state=hud_lead)
+    assert sm.state == "ELEVATOR_FIND"
+    assert acts_sweep1[0].kind == "rotate" and acts_sweep1[0].dir == "left"
+
+    # After 3 failed sweep scans, walks back toward remembered elevator via find_elevator_memory
+    for i in range(2):
+        sm.step(frame, [], False, now=1.5 + i * 0.2, hud_state=hud_lead)
+    acts_mem = sm.step(frame, [], False, now=3.0, hud_state=hud_lead)
+    assert acts_mem[0].kind == "move"
+    assert acts_mem[0].reason == "find_elevator_memory"
+
+    # If countdown goes back above lead_min (e.g. 25:00 > 5:00) with skip_surface=False -> normal mining!
+    hud_over = ElevatorHudState(mode="elevator_in", remaining_sec=25 * 60, raw_timer="25:00")
+    sm_norm = MineStateMachine(auto_elevator=True, smart_camera=True, elevator_lead_min=5.0, elevator_skip_surface_mining=False)
+    ore = _ore(0.0, -0.25)
+    for t_i in range(4):
+        acts_n = sm_norm.step(frame, [ore], False, now=float(t_i), hud_state=hud_over)
+        assert sm_norm.state == "APPROACH"
+        assert acts_n[0].kind == "move"
+
+    # Timeout after ELEVATOR_FIND_TIMEOUT_SEC cleanly returns to SEARCH
+    acts_to = sm.step(frame, [], False, now=1.2 + ELEVATOR_FIND_TIMEOUT_SEC + 1.0, hud_state=hud_lead)
+    assert sm.state == "SEARCH"
+    assert acts_to[0].reason == "elevator_find_timeout"
+
+
+def test_prompt_detector_rejects_bright_background_inflation() -> None:
+    """Fix 7: Bright background blob next to [E] Ride Down / Talk must not inflate text_span."""
+    from PIL import ImageDraw
+
+    # Paint a bright solid white background object to the right of "[E] Ride Down"
+    ride_img = Image.open(ELV_DIR / "elevator_prompt_ride.jpg").convert("RGB")
+    base_ride = PromptDetector.detect(ride_img)
+    assert base_ride is not None and base_ride.kind == "interact_down"
+
+    ow, oh = ride_img.size
+    noisy_ride = ride_img.copy()
+    draw = ImageDraw.Draw(noisy_ride)
+    # Paint a bright snowy patch starting slightly right of "Ride Down"
+    px = int(base_ride.cx * ow)
+    py = int(base_ride.cy * oh)
+    draw.rectangle([px + 135, py - 25, px + 280, py + 35], fill=(242, 245, 250))
+
+    res_ride = PromptDetector.detect(noisy_ride)
+    assert res_ride is not None
+    assert res_ride.kind == "interact_down", f"Bright background inflated ride prompt: {res_ride}"
+
+    # Same test on "[E] Talk": bright snow patch to the right must NOT inflate Talk into interact_down!
+    talk_img = Image.open(ELV_DIR / "depth2_prompt_flint.jpg").convert("RGB")
+    base_talk = PromptDetector.detect(talk_img)
+    assert base_talk is not None and base_talk.kind == "talk"
+
+    noisy_talk = talk_img.copy()
+    draw_t = ImageDraw.Draw(noisy_talk)
+    tx = int(base_talk.cx * ow)
+    ty = int(base_talk.cy * oh)
+    draw_t.rectangle([tx + 95, ty - 20, tx + 210, ty + 30], fill=(240, 244, 248))
+
+    res_talk = PromptDetector.detect(noisy_talk)
+    assert res_talk is not None
+    assert res_talk.kind == "talk", f"Bright background inflated talk prompt: {res_talk}"
+
 
 
 

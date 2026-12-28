@@ -194,7 +194,7 @@ class AutoMinePanel:
         self._am_skip_surf_var = tk.BooleanVar(value=False)
         self._am_skip_surf_cb = ctk.CTkCheckBox(
             c_elv,
-            text="Skip surface mining (go straight to Elevator)",
+            text="Skip surface mining (wait until under lead time)",
             variable=self._am_skip_surf_var,
             command=self._am_on_skip_surface_changed,
             checkbox_width=18,

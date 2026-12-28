@@ -330,6 +330,44 @@ def is_screen_dark(img: Image.Image, *, lum_threshold: float = 28.0) -> bool:
     return float(np.percentile(gray, 80)) <= lum_threshold
 
 
+def pick_open_exit_direction(
+    img: Image.Image,
+    elevator: ElevatorTarget | None = None,
+) -> tuple[float, float]:
+    """Pick an orientation-aware exit vector (dx, dy) when leaving the Elevator cab.
+
+    Prefers moving directly away from a visible Elevator sign; otherwise compares
+    open cave-floor visibility across the four cardinal quadrants and falls back
+    to South (0.0, 1.0) when open space is uniform or South is clear.
+    """
+    if elevator is not None and elevator.source == "elevator_sign" and elevator.dist_norm > 0.04:
+        return -elevator.dx_norm, -elevator.dy_norm
+
+    ow, oh = img.size
+    if ow < 120 or oh < 80:
+        return 0.0, 1.0
+
+    raw = _pil_to_rgb(img)
+    gw, gh = (320, max(120, int(round(oh * 320 / float(ow))))) if ow > 320 else (ow, oh)
+    small = cv2.resize(raw, (gw, gh), interpolation=cv2.INTER_AREA) if (gw, gh) != (ow, oh) else raw
+    gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
+    r = small[:, :, 0].astype(np.int16)
+    b = small[:, :, 2].astype(np.int16)
+    open_floor = (gray >= 55) & ((b - r) >= 8)
+
+    quads: dict[str, tuple[tuple[float, float], np.ndarray]] = {
+        "N": ((0.0, -1.0), open_floor[int(gh * 0.22) : int(gh * 0.42), int(gw * 0.35) : int(gw * 0.65)]),
+        "S": ((0.0, 1.0), open_floor[int(gh * 0.58) : int(gh * 0.78), int(gw * 0.35) : int(gw * 0.65)]),
+        "W": ((-1.0, 0.0), open_floor[int(gh * 0.35) : int(gh * 0.65), int(gw * 0.18) : int(gw * 0.38)]),
+        "E": ((1.0, 0.0), open_floor[int(gh * 0.35) : int(gh * 0.65), int(gw * 0.62) : int(gw * 0.82)]),
+    }
+    scores = {k: (float(mask.mean()) if mask.size else 0.0) for k, (_vec, mask) in quads.items()}
+    best_dir = max(scores, key=lambda k: scores[k])
+    if best_dir != "S" and scores[best_dir] >= 0.20 and scores[best_dir] >= scores["S"] + 0.15:
+        return quads[best_dir][0]
+    return 0.0, 1.0
+
+
 def _match_digit_mask(mask: np.ndarray) -> tuple[str, float]:
     """Match a single binary digit glyph mask against the 10x14 HUD digit templates."""
     norm = (cv2.resize(mask * 255, (10, 14), interpolation=cv2.INTER_AREA) >= 115).astype(np.float32)
@@ -1099,37 +1137,63 @@ class PromptDetector:
         span = 0.0
         if tx2 > tx1 + 4 and ty2 > ty1 + 4:
             roi = raw[ty1:ty2, tx1:tx2]
+            roi_gray = cv2.cvtColor(roi, cv2.COLOR_RGB2GRAY)
+            rh, rw = roi_gray.shape[:2]
             rr = roi[:, :, 0].astype(np.int16)
             rg = roi[:, :, 1].astype(np.int16)
             rb = roi[:, :, 2].astype(np.int16)
             cmax = np.maximum(np.maximum(rr, rg), rb)
             cmin = np.minimum(np.minimum(rr, rg), rb)
-            white = ((cmin >= 195) & ((cmax - cmin) <= 38)).astype(np.uint8) * 255
+            white = ((cmin >= 180) & ((cmax - cmin) <= 42)).astype(np.uint8) * 255
             tn, _, tstats, _ = cv2.connectedComponentsWithStats(white, connectivity=8)
-            t_xs: list[tuple[int, int]] = []
-            min_a = max(4, int(round((fth * 0.14) ** 2)))
+            # Filter candidate glyphs: require text-like shape and dark prompt backdrop
+            # around each glyph so bright background objects (snow, beams, ore rims)
+            # cannot inflate text_span and misclassify the prompt.
+            glyphs: list[tuple[int, int, float, int]] = []
+            min_a = max(3, int(round((fth * 0.10) ** 2)))
             for j in range(1, tn):
-                jx, _jy, jw, jh, ja = tstats[j]
-                if jh >= fth * 0.20 and jh <= fth * 0.72 and jw <= ftw * 1.8 and ja >= min_a:
-                    t_xs.append((jx, jx + jw))
-            t_xs.sort()
-            kept: list[tuple[int, int]] = []
-            for a, bx in t_xs:
+                jx, jy, jw, jh, ja = tstats[j]
+                if not (fth * 0.16 <= jh <= fth * 0.72 and jw <= ftw * 1.25 and ja >= min_a):
+                    continue
+                # Reject solid white non-letter blocks (e.g. snow chunks / bright panels)
+                fill_ratio = float(ja) / float(max(1, jw * jh))
+                if jw >= ftw * 0.45 and fill_ratio > 0.84:
+                    continue
+                # Verify dark prompt pill / drop-shadow backdrop immediately around glyph
+                pad = max(2, int(round(jh * 0.25)))
+                px1, py1 = max(0, jx - pad), max(0, jy - pad)
+                px2, py2 = min(rw, jx + jw + pad), min(rh, jy + jh + pad)
+                if float(np.percentile(roi_gray[py1:py2, px1:px2], 20)) > 95.0:
+                    continue
+                glyphs.append((jx, jx + jw, jy + jh * 0.5, jh))
+            glyphs.sort(key=lambda item: item[0])
+            kept: list[tuple[int, int, float, int]] = []
+            for a, bx, yc, gh_i in glyphs:
                 if not kept:
-                    if a <= ftw * 1.35:
-                        kept.append((a, bx))
-                elif a - kept[-1][1] <= ftw * 0.90:
-                    kept.append((a, bx))
+                    if a <= ftw * 1.25:
+                        kept.append((a, bx, yc, gh_i))
                 else:
-                    break
+                    ref_yc = float(np.median([k[2] for k in kept]))
+                    ref_h = float(np.median([k[3] for k in kept]))
+                    # Require horizontal continuity (bridges normal word spaces even if a
+                    # narrow glyph drops at low res, while rejecting distant background noise)
+                    # and single-line vertical alignment.
+                    if (
+                        (a - kept[-1][1]) <= ftw * 0.70
+                        and abs(yc - ref_yc) <= max(3.5, ref_h * 0.65)
+                        and (ref_h * 0.40 <= gh_i <= ref_h * 2.00)
+                    ):
+                        kept.append((a, bx, yc, gh_i))
+                    elif (a - kept[-1][1]) > ftw * 0.70:
+                        break
             if kept:
-                span = float(max(bx for _, bx in kept) - kept[0][0]) / float(ftw)
+                span = float(max(k[1] for k in kept) - kept[0][0]) / float(ftw)
 
         if span <= 0.0:
             return None
         if span < 1.30:
             kind = "talk"
-        elif span <= 4.10:
+        elif span <= 3.95:
             kind = "interact_down"
         else:
             kind = "return_surface"

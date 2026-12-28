@@ -132,6 +132,7 @@ class AutoMineTask:
         self._ores_detected = 0
         self._last_mine_debug_save = 0.0
         self._last_mine_approach_log = 0.0
+        self._last_passive_elv_scan = 0.0
         self._last_anti_afk = time.monotonic()
 
         raw_cfg = ctx.get_config() if ctx.get_config is not None else None
@@ -377,6 +378,7 @@ class AutoMineTask:
         pre_walk_frame: Image.Image | None = None
         self._last_mine_debug_save = 0.0
         self._last_mine_approach_log = 0.0
+        self._last_passive_elv_scan = 0.0
         self._last_anti_afk = time.monotonic()
         self._ores_detected = 0
         self._mine.reset_session(now=time.monotonic())
@@ -524,12 +526,8 @@ class AutoMineTask:
                         in_depths = self._mine.current_depth > 0 or hud_state.mode == "depth"
                         need_elevator_world = (
                             self._mine.state in ("ELEVATOR_FIND", "ELEVATOR_WAIT", "ELEVATOR_BOARD")
+                            or (self._mine.state == "ELEVATOR_RIDING" and hud_state.mode == "depth")
                             or (cfg.auto_elevator and hud_state.mode == "elevator_open")
-                            or (
-                                cfg.auto_elevator
-                                and cfg.elevator_skip_surface_mining
-                                and hud_state.mode == "elevator_in"
-                            )
                             or (
                                 cfg.auto_elevator
                                 and hud_state.mode == "elevator_in"
@@ -539,8 +537,29 @@ class AutoMineTask:
                             or (cfg.auto_ladder and in_depths)
                         )
                         if need_elevator_world:
-                            elevator_det = ElevatorWorldDetector.detect_any(img, include_flint=not in_depths)
+                            allow_flint = (
+                                not in_depths
+                                and (
+                                    hud_state.mode == "elevator_open"
+                                    or (
+                                        hud_state.mode == "elevator_in"
+                                        and hud_state.remaining_sec is not None
+                                        and hud_state.remaining_sec <= self._mine.elevator_lead_sec
+                                    )
+                                )
+                            )
+                            elevator_det = ElevatorWorldDetector.detect_any(img, include_flint=allow_flint)
+                        elif (
+                            cfg.auto_elevator
+                            and not in_depths
+                            and self._mine.state != "ELEVATOR_IDLE"
+                            and (t0 - self._last_passive_elv_scan) >= 1.5
+                        ):
+                            # Passively remember Elevator location if seen while surface mining
+                            self._last_passive_elv_scan = t0
+                            elevator_det = ElevatorWorldDetector.detect(img)
                         if cfg.auto_ladder and in_depths and self._mine.state not in (
+                            "ELEVATOR_IDLE",
                             "ELEVATOR_FIND",
                             "ELEVATOR_WAIT",
                             "ELEVATOR_BOARD",
@@ -555,7 +574,14 @@ class AutoMineTask:
                             prompt_det = PromptDetector.detect(img)
 
                     # Skip ore detection during pure elevator/ladder transition states
-                    if self._mine.state in ("ELEVATOR_FIND", "ELEVATOR_WAIT", "ELEVATOR_BOARD", "ELEVATOR_RIDING", "LADDER_CLIMB"):
+                    if self._mine.state in (
+                        "ELEVATOR_IDLE",
+                        "ELEVATOR_FIND",
+                        "ELEVATOR_WAIT",
+                        "ELEVATOR_BOARD",
+                        "ELEVATOR_RIDING",
+                        "LADDER_CLIMB",
+                    ):
                         cands = []
                     else:
                         cands = OreDetector.detect(img)
@@ -708,7 +734,7 @@ class AutoMineTask:
                     pause_sec = max(0.0, min(5.0, cfg.move_pause_ms / 1000.0))
                     if self._mine.state in ("ELEVATOR_BOARD", "LADDER_APPROACH", "LADDER_CLIMB"):
                         sleep_s = 0.05 if did_move_or_rot else max(0.05, 0.12 - elapsed_tick)
-                    elif self._mine.state in ("MINE_WAIT", "ELEVATOR_WAIT", "ELEVATOR_RIDING"):
+                    elif self._mine.state in ("MINE_WAIT", "ELEVATOR_IDLE", "ELEVATOR_WAIT", "ELEVATOR_RIDING"):
                         sleep_s = max(0.05, 0.18 - elapsed_tick)
                     elif self._mine.state == "APPROACH":
                         sleep_s = 0.06 if did_move_or_rot else max(0.05, 0.12 - elapsed_tick)
