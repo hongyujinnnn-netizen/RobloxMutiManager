@@ -55,12 +55,32 @@ def run_click_fast_test(
 
 
 def resolve_fishing_point(cfg: FishingConfig, settings: Any) -> tuple[int, int]:
-    """Map Fishing tap coordinates onto the active Roblox window or screen."""
+    """Map Fishing tap coordinates onto the active Roblox window or screen.
+
+    Prefers normalized relative coordinates (`cast_rx`, `cast_ry`) so cast positions scale
+    automatically across different PCs, monitors, and resized Roblox windows. For legacy
+    pixel-only profiles, falls back to window center if the stored pixel lies on or beyond
+    the edge of a smaller window.
+    """
     scan_rect, _ = resolve_scan_rect(settings.scan_target)
     if scan_rect is None:
         return int(cfg.cast_x), int(cfg.cast_y)
-    px = scan_rect.x + min(max(0, int(cfg.cast_x)), max(0, scan_rect.width - 1))
-    py = scan_rect.y + min(max(0, int(cfg.cast_y)), max(0, scan_rect.height - 1))
+
+    max_x = max(0, scan_rect.width - 1)
+    max_y = max(0, scan_rect.height - 1)
+    if cfg.cast_rx is not None and cfg.cast_ry is not None:
+        rx = max(0.0, min(1.0, float(cfg.cast_rx)))
+        ry = max(0.0, min(1.0, float(cfg.cast_ry)))
+        return scan_rect.x + int(round(rx * max_x)), scan_rect.y + int(round(ry * max_y))
+
+    raw_x, raw_y = int(cfg.cast_x), int(cfg.cast_y)
+    if (scan_rect.width > 20 and raw_x >= scan_rect.width - 4) or (
+        scan_rect.height > 20 and raw_y >= scan_rect.height - 4
+    ):
+        return scan_rect.x + scan_rect.width // 2, scan_rect.y + scan_rect.height // 2
+
+    px = scan_rect.x + min(max(0, raw_x), max_x)
+    py = scan_rect.y + min(max(0, raw_y), max_y)
     return px, py
 
 
@@ -161,6 +181,7 @@ class FishingTask:
         self._emit_fishing_status(True, "Starting Fishing...")
 
         ocr_worker: WinOcrWorker | None = None
+        ocr_unavail_logged = False
         if self._ctx.ocr_fn is not None:
             ocr_fn: OcrFn = self._ctx.ocr_fn
         else:
@@ -170,8 +191,9 @@ class FishingTask:
             ).start()
             ocr_fn = ocr_worker.recognize
 
+        mss_cls = getattr(mss, "MSS", mss.mss)
         try:
-            with mss.mss() as sct:
+            with mss_cls() as sct:
                 while not stop_event.is_set():
                     with self._ctx.lock:
                         cfg = self._cfg
@@ -244,6 +266,30 @@ class FishingTask:
                     detected_click_fast = False
                     early_banner_kind: str | None = None
                     early_banner_text = ""
+                    none_frames = 0
+                    black_frames = 0
+                    capture_warned = False
+
+                    # Non-blocking single-slot background OCR for real WinOcrWorker so Step 2
+                    # never stalls scanning for 'Click Fast!' on slower or AV-scanned PCs.
+                    banner_ocr_busy = threading.Event()
+                    banner_ocr_lock = threading.Lock()
+                    banner_ocr_result: dict[str, Any] = {"kind": None, "text": ""}
+
+                    def _dispatch_async_banner_ocr(frame_copy: Image.Image) -> None:
+                        try:
+                            k, txt = FishingBannerDetector.detect_error_banner(
+                                frame_copy, ocr_fn=ocr_fn
+                            )
+                            if k is not None:
+                                with banner_ocr_lock:
+                                    if banner_ocr_result["kind"] is None:
+                                        banner_ocr_result["kind"] = k
+                                        banner_ocr_result["text"] = txt
+                        except Exception:
+                            pass
+                        finally:
+                            banner_ocr_busy.clear()
 
                     while (time.monotonic() - wait_start) < cfg.wait_timeout_seconds:
                         if stop_event.is_set():
@@ -252,6 +298,14 @@ class FishingTask:
                             self._emit_fishing_status(True, "Waiting for Roblox focus")
                             interruptible_sleep(0.2, stop_event)
                             continue
+
+                        if ocr_worker is not None and not ocr_unavail_logged and ocr_worker.is_unavailable:
+                            ocr_unavail_logged = True
+                            err_detail = f" ({ocr_worker.last_error})" if ocr_worker.last_error else ""
+                            self._ctx.log(
+                                f"[FISHING] Windows OCR unavailable on this PC{err_detail} — "
+                                "'Click Fast!' detection continues normally, but caught item names may show as Unknown."
+                            )
 
                         now = time.monotonic()
                         if (now - last_emit) >= 0.25:
@@ -264,6 +318,7 @@ class FishingTask:
 
                         img = self._capture_frame(sct, settings)
                         if img is not None:
+                            none_frames = 0
                             is_cf, metrics, _ = ClickFastDetector.detect(img, annotate=False)
                             if is_cf:
                                 detected_click_fast = True
@@ -271,17 +326,61 @@ class FishingTask:
                                 self._ctx.log(f"[FISHING][Loop #{loop_num}] 'Click Fast!' DETECTED! {metrics}")
                                 break
 
+                            if "Black capture" in metrics:
+                                black_frames += 1
+                                if black_frames >= 20 and not capture_warned:
+                                    capture_warned = True
+                                    self._ctx.log(
+                                        f"[FISHING][Loop #{loop_num}] Warning: screen capture is all black ({metrics}) — "
+                                        "try Borderless/Windowed Roblox mode or check GPU/overlay settings."
+                                    )
+                            else:
+                                black_frames = 0
+
+                            # Check if an async background banner OCR already completed
+                            with banner_ocr_lock:
+                                if banner_ocr_result["kind"] is not None:
+                                    early_banner_kind = banner_ocr_result["kind"]
+                                    early_banner_text = banner_ocr_result["text"]
+                                    break
+
                             has_err, _ = FishingBannerDetector.has_error_banner(img)
                             if has_err and (now - last_err_ocr) >= 0.20:
                                 last_err_ocr = now
-                                kind, raw_txt = FishingBannerDetector.detect_error_banner(
-                                    img, ocr_fn=ocr_fn
-                                )
-                                if kind is not None:
-                                    early_banner_kind = kind
-                                    early_banner_text = raw_txt
-                                    break
+                                if ocr_worker is None:
+                                    # Injected/test synchronous OCR
+                                    kind, raw_txt = FishingBannerDetector.detect_error_banner(
+                                        img, ocr_fn=ocr_fn
+                                    )
+                                    if kind is not None:
+                                        early_banner_kind = kind
+                                        early_banner_text = raw_txt
+                                        break
+                                elif ocr_worker.is_ready:
+                                    if not banner_ocr_busy.is_set():
+                                        banner_ocr_busy.set()
+                                        threading.Thread(
+                                            target=_dispatch_async_banner_ocr,
+                                            args=(img.copy(),),
+                                            name="FishingBannerOcr",
+                                            daemon=True,
+                                        ).start()
+                                elif ocr_worker.is_unavailable:
+                                    kind, raw_txt = FishingBannerDetector.detect_error_banner(
+                                        img, ocr_fn=None
+                                    )
+                                    if kind is not None:
+                                        early_banner_kind = kind
+                                        early_banner_text = raw_txt
+                                        break
                         else:
+                            none_frames += 1
+                            if none_frames >= 12 and not capture_warned:
+                                capture_warned = True
+                                self._ctx.log(
+                                    f"[FISHING][Loop #{loop_num}] Warning: screen capture failed repeatedly — "
+                                    "check that Roblox window is visible and not minimized."
+                                )
                             if not interruptible_sleep(0.15, stop_event):
                                 break
                             continue
@@ -381,26 +480,32 @@ class FishingTask:
                                 if img_post is not None:
                                     now_p = time.monotonic()
                                     if (now_p - last_post_ocr) >= 0.12:
+                                        post_ocr: OcrFn | None = (
+                                            ocr_fn
+                                            if (ocr_worker is None or ocr_worker.is_ready)
+                                            else None
+                                        )
                                         has_err, _ = FishingBannerDetector.has_error_banner(img_post)
                                         if has_err:
                                             last_post_ocr = now_p
                                             kind, raw_txt = FishingBannerDetector.detect_error_banner(
-                                                img_post, ocr_fn=ocr_fn
+                                                img_post, ocr_fn=post_ocr
                                             )
                                             if kind is not None:
                                                 reel_failed_kind = kind
                                                 reel_failed_text = raw_txt
                                                 break
 
-                                        has_rew, _ = FishingItemDetector.has_reward_banner(img_post)
-                                        if has_rew:
-                                            last_post_ocr = now_p
-                                            item = FishingItemDetector.detect_caught_item(
-                                                img_post, ocr_fn=ocr_fn
-                                            )
-                                            if item is not None:
-                                                caught_item = item
-                                                break
+                                        if post_ocr is not None:
+                                            has_rew, _ = FishingItemDetector.has_reward_banner(img_post)
+                                            if has_rew:
+                                                last_post_ocr = now_p
+                                                item = FishingItemDetector.detect_caught_item(
+                                                    img_post, ocr_fn=post_ocr
+                                                )
+                                                if item is not None:
+                                                    caught_item = item
+                                                    break
 
                                 if not interruptible_sleep(0.06, stop_event):
                                     break

@@ -31,28 +31,153 @@ OcrFn = Callable[[Image.Image], str]
 
 
 class ClickFastDetector:
-    """Detects the 'Click Fast!' / 'Tap Fast!' fishing minigame bar on both PC and landscape layouts.
+    """Detects the 'Click Fast!' / 'Tap Fast!' fishing minigame bar across aspect ratios & displays.
 
-    Regions (normalized 0..1):
-      1. Lime-Green Progress Bar Fill: x in [0.200, 0.560], y in [0.790, 0.930]
-      2. Red 'STOP' Octagon Badge:     x in [0.690, 0.800], y in [0.800, 0.940]
-      3. White 'Tap/Click Fast!' Text: x in [0.360, 0.590], y in [0.745, 0.870]
+    Uses a wide bottom-screen search band with HSV+RGB color segmentation, connected-component
+    geometry checks, spatial alignment between the lime-green progress bar and red STOP badge,
+    and stroke-outlined white text detection so it adapts to 4:3, 16:10, 16:9, 21:9, resized
+    multi-instance windows, HDR/color-profile shifts, and dark or bright backgrounds.
     """
 
+    # Legacy normalized reference boxes kept for compatibility / fallback visualization
     BAR_BOX = (0.200, 0.790, 0.560, 0.930)
     FULL_BAR_BOX = (0.200, 0.785, 0.800, 0.940)
     STOP_BOX = (0.690, 0.800, 0.800, 0.940)
     TEXT_BOX = (0.360, 0.745, 0.590, 0.870)
+
+    # Wide bottom-HUD search region covering any aspect ratio or window layout
+    SEARCH_BOX = (0.050, 0.680, 0.950, 0.975)
 
     @staticmethod
     def _crop_rgb_array(rgb_arr: np.ndarray, box: tuple[float, float, float, float]) -> np.ndarray:
         h, w = rgb_arr.shape[:2]
         x1, y1 = max(0, int(w * box[0])), max(0, int(h * box[1]))
         x2, y2 = min(w, int(w * box[2])), min(h, int(h * box[3]))
-        sub = rgb_arr[y1:y2, x1:x2]
-        if sub.shape[0] > 4 and sub.shape[1] > 4:
-            sub = sub[::2, ::2]
-        return sub
+        return rgb_arr[y1:y2, x1:x2]
+
+    @staticmethod
+    def _green_mask(rgb: np.ndarray, hsv: np.ndarray) -> np.ndarray:
+        """Lime-green progress bar mask tolerant to HDR wash-out and bright yellow-green flashes."""
+        r = rgb[:, :, 0].astype(np.int16)
+        g = rgb[:, :, 1].astype(np.int16)
+        b = rgb[:, :, 2].astype(np.int16)
+        h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+
+        hsv_lime = (
+            (h_ch >= 33)
+            & (h_ch <= 72)
+            & (s_ch >= 80)
+            & (v_ch >= 125)
+            & ((g - r) >= 15)
+            & ((g - b) >= 45)
+        )
+        rgb_lime = (
+            (g >= 160)
+            & (r >= 40)
+            & (r <= 215)
+            & (b <= 125)
+            & ((g - b) >= 70)
+            & ((g - r) >= 20)
+        )
+        return hsv_lime | rgb_lime
+
+    @staticmethod
+    def _red_mask(rgb: np.ndarray, hsv: np.ndarray) -> np.ndarray:
+        """Red 'STOP' badge mask tolerant to HDR tone-mapping and slight hue shifts."""
+        r = rgb[:, :, 0].astype(np.int16)
+        g = rgb[:, :, 1].astype(np.int16)
+        b = rgb[:, :, 2].astype(np.int16)
+        h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+
+        hsv_red = (
+            ((h_ch <= 10) | (h_ch >= 170))
+            & (s_ch >= 90)
+            & (v_ch >= 115)
+            & ((r - g) >= 45)
+            & ((r - b) >= 40)
+        )
+        rgb_red = (
+            (r >= 160)
+            & (g <= 115)
+            & (b <= 115)
+            & ((r - g) >= 75)
+            & ((r - b) >= 70)
+        )
+        return hsv_red | rgb_red
+
+    @staticmethod
+    def _outlined_white_mask(rgb: np.ndarray) -> np.ndarray:
+        """White text pixels adjacent to a dark UIStroke outline (ignores plain bright snow/sky)."""
+        max_c = rgb.max(axis=2).astype(np.int16)
+        min_c = rgb.min(axis=2).astype(np.int16)
+        white = (min_c >= 180) & ((max_c - min_c) <= 55)
+        # Luminance <= 95 catches black UIStroke even under HDR/gamma lift while rejecting bright sky
+        luma = (
+            (rgb[:, :, 0].astype(np.int16) * 77)
+            + (rgb[:, :, 1].astype(np.int16) * 150)
+            + (rgb[:, :, 2].astype(np.int16) * 29)
+        ) >> 8
+        dark = luma <= 95
+        k = max(5, min(11, int(round(min(rgb.shape[0], rgb.shape[1]) * 0.05)) | 1))
+        kernel = np.ones((k, k), np.uint8)
+        dark_near = cv2.dilate(dark.astype(np.uint8), kernel) > 0
+        return white & dark_near
+
+    @staticmethod
+    def _find_components(
+        mask: np.ndarray,
+        *,
+        min_area: float,
+        min_w: float,
+        max_w: float,
+        min_h: float,
+        max_h: float,
+        min_solidity: float,
+        min_aspect: float = 0.0,
+        max_aspect: float = 999.0,
+        x_range: tuple[float, float] | None = None,
+    ) -> list[tuple[int, int, int, int, int]]:
+        """Return qualifying (x, y, w, h, area) connected components sorted by area desc."""
+        if not np.any(mask):
+            return []
+        # Close tiny gaps (e.g. white 'STOP' text inside red octagon or thin bar dividers)
+        closed = cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        n_labels, _labels, stats, _centroids = cv2.connectedComponentsWithStats(closed, connectivity=8)
+        out: list[tuple[int, int, int, int, int]] = []
+        for lbl in range(1, n_labels):
+            x = int(stats[lbl, cv2.CC_STAT_LEFT])
+            y = int(stats[lbl, cv2.CC_STAT_TOP])
+            bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+            bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+            area = int(stats[lbl, cv2.CC_STAT_AREA])
+            if area < min_area or bw < min_w or bw > max_w or bh < min_h or bh > max_h:
+                continue
+            aspect = bw / max(1.0, float(bh))
+            if aspect < min_aspect or aspect > max_aspect:
+                continue
+            # Use raw un-closed pixel count inside bbox for solidity so noise doesn't inflate it
+            raw_area = int(np.count_nonzero(mask[y : y + bh, x : x + bw]))
+            solidity = raw_area / max(1.0, float(bw * bh))
+            if solidity < min_solidity:
+                continue
+            if x_range is not None:
+                cx = x + bw * 0.5
+                if cx < x_range[0] or cx > x_range[1]:
+                    continue
+            out.append((x, y, bw, bh, raw_area))
+        out.sort(key=lambda item: item[4], reverse=True)
+        return out
+
+    @classmethod
+    def is_frame_black(cls, img: Image.Image) -> bool:
+        """Return True if a captured frame is nearly all-black (e.g. blocked fullscreen/GPU)."""
+        w, h = img.size
+        if w < 16 or h < 16:
+            return True
+        rgb_img = img.convert("RGB") if img.mode != "RGB" else img
+        arr = np.asarray(rgb_img, dtype=np.uint8)
+        sample = arr[:: max(1, h // 48), :: max(1, w // 48)]
+        return bool(int(sample.max()) <= 6)
 
     @classmethod
     def detect(
@@ -68,35 +193,161 @@ class ClickFastDetector:
         rgb_img = img.convert("RGB") if img.mode != "RGB" else img
         arr = np.asarray(rgb_img, dtype=np.uint8)
 
-        # 1. Lime-Green Progress Bar region
-        bar = cls._crop_rgb_array(arr, cls.BAR_BOX)
-        bar_total = max(1, bar.shape[0] * bar.shape[1])
-        br, bg, bb = bar[:, :, 0].astype(np.int16), bar[:, :, 1].astype(np.int16), bar[:, :, 2].astype(np.int16)
-        green_count = int(np.count_nonzero((bg >= 175) & (br >= 50) & (br <= 195) & (bb <= 95) & ((bg - bb) >= 95)))
-        green_ratio = green_count / bar_total
+        # Quick black-frame guard (exclusive fullscreen / hybrid GPU capture failure)
+        sample = arr[:: max(1, h // 32), :: max(1, w // 32)]
+        if int(sample.max()) <= 6:
+            return False, f"ClickFast=NO (Black capture {w}x{h})", img
 
-        # 2. Red 'STOP' badge region
-        stop = cls._crop_rgb_array(arr, cls.STOP_BOX)
-        stop_total = max(1, stop.shape[0] * stop.shape[1])
-        sr, sg, sb = stop[:, :, 0].astype(np.int16), stop[:, :, 1].astype(np.int16), stop[:, :, 2].astype(np.int16)
-        red_count = int(np.count_nonzero((sr >= 170) & (sg <= 90) & (sb <= 90) & ((sr - sg) >= 90)))
-        red_ratio = red_count / stop_total
+        sx1 = max(0, int(w * cls.SEARCH_BOX[0]))
+        sy1 = max(0, int(h * cls.SEARCH_BOX[1]))
+        sx2 = min(w, int(w * cls.SEARCH_BOX[2]))
+        sy2 = min(h, int(h * cls.SEARCH_BOX[3]))
+        roi_full = arr[sy1:sy2, sx1:sx2]
+        if roi_full.size == 0:
+            return False, "Invalid search ROI", img
 
-        # 3. White 'Tap Fast!' / 'Click Fast!' text region
-        text = cls._crop_rgb_array(arr, cls.TEXT_BOX)
-        text_total = max(1, text.shape[0] * text.shape[1])
-        white_count = int(np.count_nonzero((text[:, :, 0] >= 220) & (text[:, :, 1] >= 220) & (text[:, :, 2] >= 220)))
-        white_ratio = white_count / text_total
+        # Normalize search ROI width to <= 640px via INTER_AREA (fast + preserves thin text strokes)
+        roi_h0, roi_w0 = roi_full.shape[:2]
+        scale = 1.0
+        if roi_w0 > 640:
+            scale = 640.0 / float(roi_w0)
+            roi = cv2.resize(
+                roi_full,
+                (640, max(16, int(round(roi_h0 * scale)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            roi = roi_full
 
-        detected = (
-            (green_ratio >= 0.018 and red_ratio >= 0.025)
-            or (green_ratio >= 0.018 and white_ratio >= 0.030)
-            or (red_ratio >= 0.025 and white_ratio >= 0.030)
+        rh, rw = roi.shape[:2]
+        full_w_s = w * scale
+        full_h_s = h * scale
+        hsv = cv2.cvtColor(roi, cv2.COLOR_RGB2HSV)
+
+        green_mask = cls._green_mask(roi, hsv)
+        red_mask = cls._red_mask(roi, hsv)
+
+        # 1. Candidate lime-green progress bars (left-to-center of bottom HUD)
+        bars = cls._find_components(
+            green_mask,
+            min_area=max(12.0, full_w_s * full_h_s * 0.00035),
+            min_w=max(6.0, full_w_s * 0.015),
+            max_w=full_w_s * 0.72,
+            min_h=max(4.0, full_h_s * 0.012),
+            max_h=full_h_s * 0.16,
+            min_solidity=0.35,
+            x_range=(0.0, rw * 0.85),
         )
+
+        # 2. Candidate red STOP badges (right half of bottom HUD, roughly square in physical pixels)
+        stops = cls._find_components(
+            red_mask,
+            min_area=max(16.0, full_w_s * full_h_s * 0.00045),
+            min_w=max(8.0, full_w_s * 0.018),
+            max_w=full_w_s * 0.22,
+            min_h=max(8.0, full_h_s * 0.022),
+            max_h=full_h_s * 0.20,
+            min_solidity=0.28,
+            min_aspect=0.40,
+            max_aspect=2.40,
+            x_range=(rw * 0.45, float(rw)),
+        )
+
+        # Check for a spatially aligned (GreenBar + RedSTOP) pair on the same horizontal row
+        aligned_pair: tuple[tuple[int, int, int, int, int], tuple[int, int, int, int, int]] | None = None
+        for b in bars[:6]:
+            bx, by, bw, bh, _ba = b
+            bcx = bx + bw * 0.5
+            bcy = by + bh * 0.5
+            for s in stops[:6]:
+                sx, sy, sw, sh, _sa = s
+                scx = sx + sw * 0.5
+                scy = sy + sh * 0.5
+                if scx <= bcx:
+                    continue
+                if sx < bx:
+                    continue
+                gap_x = sx - (bx + bw)
+                if gap_x > full_w_s * 0.55:
+                    continue
+                dy = abs(scy - bcy)
+                if dy <= max(bh, sh) * 1.15 and dy <= full_h_s * 0.10:
+                    aligned_pair = (b, s)
+                    break
+            if aligned_pair is not None:
+                break
+
+        best_bar = aligned_pair[0] if aligned_pair is not None else (bars[0] if bars else None)
+        best_stop = aligned_pair[1] if aligned_pair is not None else (stops[0] if stops else None)
+
+        # 3. Dynamic outlined white 'Click Fast!' text check anchored to detected bar / STOP
+        if aligned_pair is not None:
+            bx, by, bw, bh, _ = aligned_pair[0]
+            sx, sy, sw, sh, _ = aligned_pair[1]
+            tx1 = max(0, bx)
+            tx2 = min(rw, sx)
+            ty1 = max(0, min(by, sy) - int(full_h_s * 0.10))
+            ty2 = min(rh, max(by + bh, sy + sh))
+        elif best_stop is not None:
+            sx, sy, sw, sh, _ = best_stop
+            tx1 = max(0, sx - int(full_w_s * 0.52))
+            tx2 = max(tx1 + 1, sx)
+            ty1 = max(0, sy - int(full_h_s * 0.10))
+            ty2 = min(rh, sy + sh + int(full_h_s * 0.02))
+        elif best_bar is not None:
+            bx, by, bw, bh, _ = best_bar
+            tx1 = max(0, bx)
+            tx2 = min(rw, bx + bw + int(full_w_s * 0.18))
+            ty1 = max(0, by - int(full_h_s * 0.10))
+            ty2 = min(rh, by + bh + int(full_h_s * 0.02))
+        else:
+            tx1, ty1 = int(rw * 0.30), int(rh * 0.18)
+            tx2, ty2 = int(rw * 0.68), int(rh * 0.72)
+
+        text_ratio = 0.0
+        text_found = False
+        if tx2 > tx1 + 4 and ty2 > ty1 + 4:
+            text_crop = roi[ty1:ty2, tx1:tx2]
+            text_mask = cls._outlined_white_mask(text_crop)
+            t_count = int(np.count_nonzero(text_mask))
+            text_ratio = t_count / max(1, text_mask.size)
+            if text_ratio >= 0.012:
+                xs = np.where(text_mask)[1]
+                span_w = int(xs.max() - xs.min()) if xs.size > 0 else 0
+                if span_w >= max(10, int(full_w_s * 0.04)):
+                    text_found = True
+
+        # Wide horizontal bar criterion (used when STOP badge is missing/occluded)
+        wide_bar = (
+            best_bar is not None
+            and best_bar[2] >= full_w_s * 0.075
+            and (best_bar[2] / max(1.0, float(best_bar[3]))) >= 1.5
+        )
+
+        # Normalized ratios for readable diagnostics (comparable across resolutions)
+        bar_ref_area = max(1.0, full_w_s * full_h_s * 0.050)
+        stop_ref_area = max(1.0, full_w_s * full_h_s * 0.015)
+        green_ratio = (best_bar[4] / bar_ref_area) if best_bar is not None else 0.0
+        red_ratio = (best_stop[4] / stop_ref_area) if best_stop is not None else 0.0
+
+        mode = "none"
+        if aligned_pair is not None:
+            detected = True
+            mode = "bar+stop"
+        elif best_stop is not None and text_found:
+            detected = True
+            mode = "stop+text"
+        elif wide_bar and text_found:
+            detected = True
+            mode = "bar+text"
+        else:
+            detected = False
 
         metrics = (
             f"ClickFast={'YES' if detected else 'NO'} "
-            f"(GreenBar:{green_ratio * 100:.1f}%, RedSTOP:{red_ratio * 100:.1f}%, Text:{white_ratio * 100:.1f}%)"
+            f"(GreenBar:{min(100.0, green_ratio * 100):.1f}%, "
+            f"RedSTOP:{min(100.0, red_ratio * 100):.1f}%, "
+            f"Text:{text_ratio * 100:.1f}%, {mode}, {w}x{h})"
         )
 
         if not annotate:
@@ -104,28 +355,43 @@ class ClickFastDetector:
 
         annotated = rgb_img.copy()
         draw = ImageDraw.Draw(annotated)
-        fx1, fy1, fx2, fy2 = (
-            int(w * cls.FULL_BAR_BOX[0]),
-            int(h * cls.FULL_BAR_BOX[1]),
-            int(w * cls.FULL_BAR_BOX[2]),
-            int(h * cls.FULL_BAR_BOX[3]),
-        )
-        sx1, sy1, sx2, sy2 = (
-            int(w * cls.STOP_BOX[0]),
-            int(h * cls.STOP_BOX[1]),
-            int(w * cls.STOP_BOX[2]),
-            int(h * cls.STOP_BOX[3]),
-        )
-        tx1, ty1, tx2, ty2 = (
-            int(w * cls.TEXT_BOX[0]),
-            int(h * cls.TEXT_BOX[1]),
-            int(w * cls.TEXT_BOX[2]),
-            int(h * cls.TEXT_BOX[3]),
-        )
+        inv = 1.0 / scale
         main_color = "#00FF66" if detected else "#88C0D0"
-        draw.rectangle([fx1, fy1, fx2, fy2], outline=main_color, width=4)
-        draw.rectangle([sx1, sy1, sx2, sy2], outline="#FF4444", width=3)
-        draw.rectangle([tx1, ty1, tx2, ty2], outline="#FFEB3B", width=2)
+        draw.rectangle([sx1, sy1, sx2, sy2], outline=main_color, width=2)
+        if best_bar is not None:
+            bx, by, bw, bh, _ = best_bar
+            draw.rectangle(
+                [
+                    sx1 + int(bx * inv),
+                    sy1 + int(by * inv),
+                    sx1 + int((bx + bw) * inv),
+                    sy1 + int((by + bh) * inv),
+                ],
+                outline="#00FF66",
+                width=4,
+            )
+        if best_stop is not None:
+            rx, ry, rw_b, rh_b, _ = best_stop
+            draw.rectangle(
+                [
+                    sx1 + int(rx * inv),
+                    sy1 + int(ry * inv),
+                    sx1 + int((rx + rw_b) * inv),
+                    sy1 + int((ry + rh_b) * inv),
+                ],
+                outline="#FF4444",
+                width=3,
+            )
+        draw.rectangle(
+            [
+                sx1 + int(tx1 * inv),
+                sy1 + int(ty1 * inv),
+                sx1 + int(tx2 * inv),
+                sy1 + int(ty2 * inv),
+            ],
+            outline="#FFEB3B",
+            width=2,
+        )
         return detected, metrics, annotated
 
 
@@ -219,6 +485,25 @@ class WinOcrWorker:
         self._reader_thread: threading.Thread | None = None
         self._available: bool | None = None  # None = not started yet
         self._closed: bool = False
+        self._consecutive_failures: int = 0
+        self._last_error: str = ""
+
+    @property
+    def is_ready(self) -> bool:
+        """Non-blocking check: True only when the WinRT OCR worker is started and alive."""
+        if self._closed or self._available is not True:
+            return False
+        proc = self._proc
+        return proc is not None and proc.poll() is None
+
+    @property
+    def is_unavailable(self) -> bool:
+        """Non-blocking check: True if OCR permanently failed to initialize on this PC."""
+        return self._available is False
+
+    @property
+    def last_error(self) -> str:
+        return self._last_error
 
     def _stdout_reader(self, pipe, out_q: queue.Queue[str | None]) -> None:
         try:
@@ -283,24 +568,29 @@ class WinOcrWorker:
             try:
                 ready_line = out_q.get(timeout=self._startup_timeout)
             except queue.Empty:
+                self._last_error = f"WinRT OCR startup timed out after {self._startup_timeout:.0f}s"
                 self._terminate_locked()
                 self._available = False
                 return False
 
             if not ready_line:
+                self._last_error = "WinRT OCR worker exited before ready"
                 self._terminate_locked()
                 self._available = False
                 return False
 
             info = json.loads(ready_line.strip())
             if not info.get("ready"):
+                self._last_error = str(info.get("error") or "WinRT OCR unavailable")
                 self._terminate_locked()
                 self._available = False
                 return False
 
             self._available = True
+            self._consecutive_failures = 0
             return True
-        except Exception:
+        except Exception as exc:
+            self._last_error = f"{exc.__class__.__name__}: {exc}"
             self._terminate_locked()
             self._available = False
             return False
@@ -332,19 +622,31 @@ class WinOcrWorker:
                 try:
                     raw = self._stdout_q.get(timeout=self._call_timeout)
                 except queue.Empty:
+                    self._consecutive_failures += 1
+                    self._last_error = f"WinRT OCR call timed out after {self._call_timeout:.1f}s"
                     self._terminate_locked()
+                    if self._consecutive_failures >= 2:
+                        self._available = False
                     return ""
 
                 if not raw:
+                    self._consecutive_failures += 1
                     self._terminate_locked()
+                    if self._consecutive_failures >= 2:
+                        self._available = False
                     return ""
 
                 data = json.loads(raw.strip())
                 if data.get("ok"):
+                    self._consecutive_failures = 0
                     return str(data.get("text") or "").strip()
                 return ""
-            except Exception:
+            except Exception as exc:
+                self._consecutive_failures += 1
+                self._last_error = f"{exc.__class__.__name__}: {exc}"
                 self._terminate_locked()
+                if self._consecutive_failures >= 2:
+                    self._available = False
                 return ""
             finally:
                 if tmp_img is not None:
@@ -405,13 +707,13 @@ def _mask_to_ocr_image(mask: np.ndarray, *, scale: float = 2.0, pad: int = 24) -
 class FishingBannerDetector:
     """Detects bottom-center fishing failure banners ('It got away...' / 'Cast into the water!').
 
-    Both banners appear in the exact same bottom-center HUD slot:
-      - Normalized ROI: x in [0.34, 0.66], y in [0.835, 0.892]
+    Both banners appear in the bottom-center HUD slot:
+      - Widened normalized ROI: x in [0.26, 0.72], y in [0.790, 0.935] (handles 4:3, 16:10, 16:9, 21:9)
       - Signature fill: bright coral-red (~RGB 245, 89, 89) surrounded by dark black outline.
     """
 
-    ERROR_BOX = (0.34, 0.835, 0.66, 0.892)
-    MIN_ERROR_RATIO = 0.015
+    ERROR_BOX = (0.26, 0.790, 0.72, 0.935)
+    MIN_ERROR_RATIO = 0.005
 
     # Normalized event keys
     KIND_CAST_WATER = "cast_into_water"
@@ -431,15 +733,15 @@ class FishingBannerDetector:
             return np.zeros((1, 1), dtype=bool), 0.0
 
         coral = (
-            (crop[:, :, 0] >= 185)
-            & (crop[:, :, 1] >= 45)
-            & (crop[:, :, 1] <= 150)
+            (crop[:, :, 0] >= 175)
+            & (crop[:, :, 1] >= 40)
+            & (crop[:, :, 1] <= 160)
             & (crop[:, :, 2] >= 35)
-            & (crop[:, :, 2] <= 140)
-            & ((crop[:, :, 0] - crop[:, :, 1]) >= 75)
-            & ((crop[:, :, 0] - crop[:, :, 2]) >= 80)
+            & (crop[:, :, 2] <= 155)
+            & ((crop[:, :, 0] - crop[:, :, 1]) >= 60)
+            & ((crop[:, :, 0] - crop[:, :, 2]) >= 65)
         )
-        dark = (crop[:, :, 0] <= 75) & (crop[:, :, 1] <= 75) & (crop[:, :, 2] <= 75)
+        dark = (crop[:, :, 0] <= 85) & (crop[:, :, 1] <= 85) & (crop[:, :, 2] <= 85)
         kernel = np.ones((9, 9), np.uint8)
         dark_near = cv2.dilate(dark.astype(np.uint8), kernel) > 0
         outlined = coral & dark_near
@@ -509,9 +811,11 @@ class FishingBannerDetector:
         if kind is not None:
             return kind, raw_text
 
-        # If OCR is unavailable or returned nothing on an unmistakable coral banner,
+        # If OCR is unavailable or returned nothing on an unmistakable horizontal coral text banner,
         # treat as got_away (recast without incrementing 3x water-stop counter).
-        if not raw_text and ratio >= 0.040:
+        bh, bw = mask.shape[:2]
+        is_banner_shape = bw >= max(30, bh * 2.2)
+        if not raw_text and ratio >= 0.025 and is_banner_shape:
             return cls.KIND_GOT_AWAY, ""
         return None, raw_text
 

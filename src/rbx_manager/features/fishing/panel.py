@@ -594,6 +594,20 @@ class FishingPanel:
             var.set(str(val))
             if val != prev:
                 setattr(cfg, attr, val)
+                if attr in ("cast_x", "cast_y"):
+                    win = self.controller.detect_window()
+                    rect = getattr(win, "client_rect", None) if win is not None else None
+                    if (
+                        rect is not None
+                        and rect.is_valid()
+                        and int(cfg.cast_x) < int(rect.width)
+                        and int(cfg.cast_y) < int(rect.height)
+                    ):
+                        cfg.cast_rx = round(int(cfg.cast_x) / max(1, int(rect.width) - 1), 4)
+                        cfg.cast_ry = round(int(cfg.cast_y) / max(1, int(rect.height) - 1), 4)
+                    else:
+                        cfg.cast_rx = None
+                        cfg.cast_ry = None
                 if affects_preset:
                     self._fi_sync_preset_seg()
                 self._fi_notify_change()
@@ -709,6 +723,8 @@ class FishingPanel:
         cfg = self._cfg()
         cfg.cast_x = cx
         cfg.cast_y = cy
+        cfg.cast_rx = 0.5
+        cfg.cast_ry = 0.5
         self._fi_cast_x_var.set(str(cx))
         self._fi_cast_y_var.set(str(cy))
         self._fi_notify_change()
@@ -784,6 +800,8 @@ class FishingPanel:
         cfg = self._cfg()
         cfg.cast_x = rx
         cfg.cast_y = ry
+        cfg.cast_rx = round(rx / max(1, int(rect.width) - 1), 4)
+        cfg.cast_ry = round(ry / max(1, int(rect.height) - 1), 4)
         self._fi_cast_x_var.set(str(rx))
         self._fi_cast_y_var.set(str(ry))
         self._fi_notify_change()

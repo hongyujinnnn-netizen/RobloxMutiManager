@@ -391,3 +391,188 @@ def test_fishing_history_capped_with_exact_totals_and_preserved_ts(tmp_path: Pat
     )
     assert preserved[0].ts == "2026-12-20 10:00:00"
     assert preserved[1].item == "Gem"
+
+
+# ---------------------------------------------------------------------------
+# Cross-PC resilience tests: aspect ratios, HDR colors, negatives, relative cast
+# ---------------------------------------------------------------------------
+
+
+def test_click_fast_detects_across_aspect_ratios_and_window_sizes() -> None:
+    # 1. Standard 16:9
+    ok, metrics, _ = ClickFastDetector.detect(_make_click_fast_frame(1920, 1080))
+    assert ok, metrics
+
+    # 2. Ultrawide 21:9 (STOP shifts inward to x=0.61..0.66, outside old 0.69..0.80 box)
+    uw = Image.new("RGB", (2560, 1080), (18, 42, 74))
+    d = ImageDraw.Draw(uw)
+    d.rectangle([int(2560 * 0.32), int(1080 * 0.83), int(2560 * 0.54), int(1080 * 0.89)], fill=(120, 235, 40))
+    d.rectangle([int(2560 * 0.61), int(1080 * 0.82), int(2560 * 0.66), int(1080 * 0.90)], fill=(230, 35, 35))
+    ok_uw, metrics_uw, _ = ClickFastDetector.detect(uw)
+    assert ok_uw, metrics_uw
+
+    # 3. Small 4:3 / tiled multi-instance window 800x600 (STOP shifts outward to x=0.82..0.92)
+    narrow = Image.new("RGB", (800, 600), (20, 30, 55))
+    d = ImageDraw.Draw(narrow)
+    d.rectangle([int(800 * 0.10), int(600 * 0.84), int(800 * 0.58), int(600 * 0.91)], fill=(120, 235, 40))
+    d.rectangle([int(800 * 0.82), int(600 * 0.83), int(800 * 0.92), int(600 * 0.92)], fill=(230, 35, 35))
+    ok_n, metrics_n, _ = ClickFastDetector.detect(narrow)
+    assert ok_n, metrics_n
+
+    # 4. 16:10 laptop 1920x1200 with vertical shift
+    laptop = Image.new("RGB", (1920, 1200), (25, 40, 65))
+    d = ImageDraw.Draw(laptop)
+    d.rectangle([int(1920 * 0.18), int(1200 * 0.76), int(1920 * 0.54), int(1200 * 0.82)], fill=(130, 238, 45))
+    d.rectangle([int(1920 * 0.74), int(1200 * 0.75), int(1920 * 0.82), int(1200 * 0.83)], fill=(230, 40, 40))
+    ok_l, metrics_l, _ = ClickFastDetector.detect(laptop)
+    assert ok_l, metrics_l
+
+
+def test_click_fast_detects_hdr_colors_and_empty_green_bar() -> None:
+    # 1. Washed-out HDR lime-green + HDR red STOP (failed old strict RGB bounds)
+    hdr = Image.new("RGB", (1920, 1080), (45, 55, 70))
+    d = ImageDraw.Draw(hdr)
+    d.rectangle([int(1920 * 0.24), int(1080 * 0.83), int(1920 * 0.48), int(1080 * 0.89)], fill=(155, 215, 110))
+    d.rectangle([int(1920 * 0.70), int(1080 * 0.82), int(1920 * 0.77), int(1080 * 0.90)], fill=(215, 105, 105))
+    ok_hdr, metrics_hdr, _ = ClickFastDetector.detect(hdr)
+    assert ok_hdr, metrics_hdr
+
+    # 2. Bright yellow-green pulse (R=205 > old R<=195 cap)
+    pulse = Image.new("RGB", (1280, 720), (30, 35, 50))
+    d = ImageDraw.Draw(pulse)
+    d.rectangle([int(1280 * 0.24), int(720 * 0.83), int(1280 * 0.50), int(720 * 0.89)], fill=(205, 248, 60))
+    d.rectangle([int(1280 * 0.71), int(720 * 0.82), int(1280 * 0.78), int(720 * 0.91)], fill=(235, 40, 40))
+    ok_p, metrics_p, _ = ClickFastDetector.detect(pulse)
+    assert ok_p, metrics_p
+
+    # 3. Nearly empty green bar (0% fill): only Red STOP + outlined white 'Click Fast!' text
+    empty_bar = Image.new("RGB", (1280, 720), (22, 34, 58))
+    d = ImageDraw.Draw(empty_bar)
+    d.rectangle([int(1280 * 0.71), int(720 * 0.82), int(1280 * 0.78), int(720 * 0.91)], fill=(230, 35, 35))
+    # Outlined white text strokes above/left of STOP
+    x1, y1 = int(1280 * 0.40), int(720 * 0.77)
+    x2, y2 = int(1280 * 0.58), int(720 * 0.82)
+    d.rectangle([x1 - 4, y1 - 4, x2 + 4, y2 + 4], fill=(10, 10, 10))
+    for sx in range(x1, x2, 12):
+        d.rectangle([sx, y1, sx + 7, y2], fill=(215, 215, 215))
+    ok_e, metrics_e, _ = ClickFastDetector.detect(empty_bar)
+    assert ok_e, metrics_e
+
+
+def test_click_fast_rejects_false_positives_and_black_frames() -> None:
+    # 1. Plain bright snow / bright water background (no dark outline, no bar/STOP)
+    snow = Image.new("RGB", (1280, 720), (242, 245, 250))
+    ok_snow, metrics_snow, _ = ClickFastDetector.detect(snow)
+    assert not ok_snow, metrics_snow
+
+    # 2. All-black GPU / exclusive fullscreen capture
+    black = Image.new("RGB", (1280, 720), (0, 0, 0))
+    ok_blk, metrics_blk, _ = ClickFastDetector.detect(black)
+    assert not ok_blk
+    assert "Black capture" in metrics_blk
+
+    # 3. Single red badge alone (no bar, no outlined text)
+    only_red = Image.new("RGB", (1280, 720), (30, 40, 60))
+    ImageDraw.Draw(only_red).rectangle([int(1280 * 0.71), int(720 * 0.82), int(1280 * 0.78), int(720 * 0.91)], fill=(230, 35, 35))
+    ok_r, metrics_r, _ = ClickFastDetector.detect(only_red)
+    assert not ok_r, metrics_r
+
+    # 4. Single green bar alone (no STOP, no outlined text)
+    only_green = Image.new("RGB", (1280, 720), (30, 40, 60))
+    ImageDraw.Draw(only_green).rectangle([int(1280 * 0.24), int(720 * 0.83), int(1280 * 0.50), int(720 * 0.89)], fill=(120, 235, 40))
+    ok_g, metrics_g, _ = ClickFastDetector.detect(only_green)
+    assert not ok_g, metrics_g
+
+
+def test_resolve_fishing_point_scales_across_window_sizes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from rbx_manager.models import Rect
+    from rbx_manager.features.fishing.task import resolve_fishing_point
+
+    settings = AppSettings()
+
+    # Default config uses relative center (0.5, 0.5) on any window size
+    default_cfg = FishingConfig()
+    monkeypatch.setattr("rbx_manager.features.fishing.task.resolve_scan_rect", lambda _t: (Rect(100, 50, 800, 600), "800x600"))
+    assert resolve_fishing_point(default_cfg, settings) == (500, 350)
+
+    monkeypatch.setattr("rbx_manager.features.fishing.task.resolve_scan_rect", lambda _t: (Rect(0, 0, 2560, 1440), "2560x1440"))
+    assert resolve_fishing_point(default_cfg, settings) == (1280, 720)
+
+    # Legacy pixel-only profile (cast_x=911, cast_y=295) keeps exact pixels on 1920x1080
+    legacy_cfg = FishingConfig.from_dict({"cast_x": 911, "cast_y": 295})
+    assert legacy_cfg.cast_rx is None and legacy_cfg.cast_ry is None
+    monkeypatch.setattr("rbx_manager.features.fishing.task.resolve_scan_rect", lambda _t: (Rect(10, 20, 1920, 1080), "1920x1080"))
+    assert resolve_fishing_point(legacy_cfg, settings) == (921, 315)
+
+    # Legacy pixel-only profile falls back safely to window center when window is smaller than cast_x
+    monkeypatch.setattr("rbx_manager.features.fishing.task.resolve_scan_rect", lambda _t: (Rect(10, 20, 800, 600), "800x600"))
+    assert resolve_fishing_point(legacy_cfg, settings) == (410, 320)
+
+
+def test_slow_ocr_worker_does_not_block_click_fast_detection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A slow/hanging WinOcrWorker must never stall Step 2 from catching 'Click Fast!'."""
+    ctrl = _FakeController()
+    logs: list[str] = []
+
+    class _SlowFakeOcrWorker:
+        def __init__(self) -> None:
+            self.is_ready = True
+            self.is_unavailable = False
+            self.last_error = ""
+
+        def warmup(self) -> bool:
+            return True
+
+        def recognize(self, _img: Image.Image) -> str:
+            time.sleep(1.5)  # Simulate slow PowerShell/AV stall
+            return ""
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("rbx_manager.features.fishing.task.WinOcrWorker", _SlowFakeOcrWorker)
+    monkeypatch.setattr("rbx_manager.features.fishing.task.resolve_scan_rect", lambda _t: (None, "test"))
+    monkeypatch.setattr("rbx_manager.features.fishing.task.is_roblox_focused", lambda: True)
+    monkeypatch.setattr(FishingTask, "FISHING_POST_REEL_SCAN_SEC", 0.08)
+
+    err = _make_error_banner_frame()
+    cf = _make_click_fast_frame()
+    frames = [err, cf]
+    idx = {"i": 0}
+
+    engine = FarmEngine(controller=ctrl, on_log=logs.append)  # type: ignore[arg-type]
+
+    def fake_capture(_sct: Any, _settings: Any) -> Image.Image:
+        i = idx["i"]
+        if i >= len(frames):
+            engine._stop_event.set()
+            return _make_blank_frame()
+        idx["i"] = i + 1
+        return frames[i]
+
+    monkeypatch.setattr(engine, "_capture_pil_frame", fake_capture)
+
+    t0 = time.monotonic()
+    engine.start(
+        {
+            "fishing": FishingConfig(
+                hold_seconds=0.05,
+                wait_timeout_seconds=1.0,
+                click_count=3,
+                click_interval_ms=10,
+                cooldown_seconds=0.0,
+                keep_clicking_while_visible=False,
+            )
+        },
+        None,
+        AppSettings(only_when_roblox_focused=False, anti_afk_enabled=False),
+        active_task="fishing",
+    )
+    assert engine._thread is not None
+    engine._thread.join(timeout=4.0)
+    elapsed = time.monotonic() - t0
+
+    assert not engine._thread.is_alive()
+    assert ctrl.fast_clicks == 1
+    # Must finish well below the 1.5s OCR stall!
+    assert elapsed < 0.8, f"Slow OCR blocked fishing loop ({elapsed:.2f}s)"
