@@ -168,6 +168,11 @@ class SettingsView:
 
         theme.decorate(card, "settings_appearance_extra", app=self.app)
 
+        # Windows Notifications Card
+        notif_card = self.app._build_notifications_card(scroll)
+        notif_card.grid(row=next_row, column=0, sticky="ew", padx=6, pady=(0, 12))
+        next_row += 1
+
         # App Update Card (Hybrid in-app version updater)
         update_card = self.app._build_app_update_card(scroll)
         update_card.grid(row=next_row, column=0, sticky="ew", padx=6, pady=(0, 12))

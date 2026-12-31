@@ -21,6 +21,7 @@ import win32crypt
 import win32timezone  # noqa: F401  # needed by CredRead (LastWritten) in PyInstaller builds
 
 from rbx_manager.platform.hotkey_registry import HotkeyConfig
+from rbx_manager.platform.notifications import NotificationConfig
 from rbx_manager.storage.paths import get_app_dir
 from rbx_manager.models import RespawnHotkeyConfig
 
@@ -182,6 +183,7 @@ class Storage:
         self.theme_options: dict[str, object] = {}
         self.auto_check_updates: bool = True
         self.hotkeys: HotkeyConfig = HotkeyConfig.defaults()
+        self.notifications: NotificationConfig = NotificationConfig.defaults()
         # Event countdown timer (e.g. Steal An Egg 5-minute event cycle).
         self.event_anchor: float = 0.0  # epoch time at which a cycle ended
         self.event_period: int = 300  # seconds
@@ -352,6 +354,7 @@ class Storage:
             "theme_options",
             "auto_check_updates",
             "hotkeys",
+            "notifications",
             "respawn_hotkey",
             "event_anchor",
             "event_period",
@@ -369,6 +372,7 @@ class Storage:
             data.get("hotkeys"),
             legacy_respawn=data.get("respawn_hotkey"),
         )
+        notifications_cfg = NotificationConfig.from_dict(data.get("notifications"))
 
         try:
             event_anchor = float(data.get("event_anchor", 0.0) or 0.0)
@@ -392,6 +396,7 @@ class Storage:
         self.theme_options = theme_options
         self.auto_check_updates = auto_check_updates
         self.hotkeys = hotkeys_cfg
+        self.notifications = notifications_cfg
         self.event_anchor = event_anchor
         self.event_period = event_period
         self.load_warnings = load_warnings
@@ -425,6 +430,7 @@ class Storage:
             "skin": self.skin,
             "auto_check_updates": self.auto_check_updates,
             "hotkeys": self.hotkeys.to_dict(),
+            "notifications": self.notifications.to_dict(),
             "event_anchor": self.event_anchor,
             "event_period": self.event_period,
         }

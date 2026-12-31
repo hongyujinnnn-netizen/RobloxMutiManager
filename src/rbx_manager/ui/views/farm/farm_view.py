@@ -665,6 +665,8 @@ class FarmView(ctk.CTkFrame):
         if not self.controller.available:
             return
         if self._running or self.controller.is_running():
+            if hasattr(self.app, "set_farm_stop_reason"):
+                self.app.set_farm_stop_reason("Stopped manually from the Farm panel.", kind="info")
             self.controller.stop()
         else:
             self.controller.start()

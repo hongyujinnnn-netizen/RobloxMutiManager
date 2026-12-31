@@ -1152,6 +1152,13 @@ class AccountsView:
                 self.app.post("status", acc.id, EXPIRED)
                 self.app.log(f"'{acc.label}': {e}", acc_id=acc.id)
                 self.app.post("toast", f"'{acc.label}': cookie expired (401)", "err")
+                self.app.post(
+                    "win_notify",
+                    "alerts_and_updates",
+                    "Cookie Expired",
+                    f"'{acc.label}': cookie expired (401).",
+                    "err",
+                )
             except roblox_api.RobloxApiError as e:
                 self.app.post("status", acc.id, ERROR)
                 self.app.log(f"'{acc.label}': {e}", acc_id=acc.id)

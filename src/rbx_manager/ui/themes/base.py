@@ -598,6 +598,15 @@ def _render_vector_icon(name: str, color: str, size: int) -> Image.Image:
         poly([(0.50, 0.13), (0.50, 0.24)], stroke=max(2, int(w * 0.90)))
         poly([(0.50, 0.40), (0.50, 0.55), (0.62, 0.63)], stroke=max(2, int(w * 0.90)))
 
+    elif name == "bell":
+        sw = max(2, int(w * 0.88))
+        dome = _arc_points(s * 0.50, s * 0.40, s * 0.22, 180, 360, steps=36)
+        _draw_round_polyline(draw, dome, color, sw)
+        poly([(0.28, 0.40), (0.26, 0.64), (0.18, 0.72), (0.82, 0.72), (0.74, 0.64), (0.72, 0.40)], stroke=sw)
+        clapper = _arc_points(s * 0.50, s * 0.74, s * 0.10, 0, 180, steps=20)
+        _draw_round_polyline(draw, clapper, color, sw)
+        poly([(0.50, 0.12), (0.50, 0.18)], stroke=sw)
+
     elif name in ("settings", "nav_settings"):
         sw = max(2, int(w * 0.88))
         poly([(0.16, 0.33), (0.84, 0.33)], stroke=sw)

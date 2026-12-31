@@ -386,6 +386,17 @@ class FarmController:
         raw = str(getattr(task, "value", task) or "").strip().lower()
         return raw or None
 
+    def get_task_label(self, task: Any = None) -> str:
+        """Return human-readable label for a task ID (or the active task)."""
+        if not self.available or not hasattr(self, "_feature_registry"):
+            return "Farm"
+        target = self.active_task if task is None or not str(task).strip() else task
+        try:
+            feat, _fell_back = self._feature_registry.resolve_feature(target)
+            return str(feat.label)
+        except Exception:
+            return "Farm"
+
     def get_feature_config(self, feature_id: str) -> Any:
         key = str(getattr(feature_id, "value", feature_id) or "").strip().lower()
         cfg = self.feature_configs.get(key)

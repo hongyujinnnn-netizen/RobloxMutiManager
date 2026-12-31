@@ -225,6 +225,10 @@ def main() -> int:
         app_inst = app_ref.get("app")
         if app_inst is not None:
             try:
+                app_inst.shutdown_notifier()
+            except Exception:
+                pass
+            try:
                 app_inst.farm.shutdown()
             except Exception:
                 pass

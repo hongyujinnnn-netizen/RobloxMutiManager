@@ -478,15 +478,35 @@ class LaunchController:
             self.app.post("status", acc.id, EXPIRED)
             self.app.log(f"'{acc.label}': {e}", acc_id=acc.id)
             self.app.post("toast", f"{acc.label}: cookie expired (401)", "err")
+            self.app.post(
+                "win_notify",
+                "alerts_and_updates",
+                "Cookie Expired",
+                f"'{acc.label}': cookie expired (401).",
+                "err",
+            )
         except (roblox_api.RobloxApiError, launcher.RobloxNotInstalledError) as e:
             self.app.post("status", acc.id, ERROR)
             self.app.log(f"'{acc.label}': {e}", acc_id=acc.id)
             self.app.post("toast", f"{acc.label}: {e}", "err")
+            self.app.post(
+                "win_notify",
+                "alerts_and_updates",
+                "Launch Error",
+                f"'{acc.label}': {e}",
+                "err",
+            )
         except Exception as e:
             self.app.post("status", acc.id, ERROR)
             self.app.log(f"'{acc.label}': unexpected error: {e.__class__.__name__}: {e}", acc_id=acc.id)
 
     def _close_single_account(self, acc: Account):
+        with self.app._pids_lock:
+            pid = self.app.pids.get(acc.id)
+        if pid is None:
+            return
+        if not messagebox.askyesno("Close client", "Close client", parent=self.app.root):
+            return
         with self.app._pids_lock:
             pid = self.app.pids.get(acc.id)
         if pid is None:
@@ -506,6 +526,8 @@ class LaunchController:
     def close_all(self):
         if not messagebox.askyesno("Close all", "Force-close all running Roblox clients?", parent=self.app.root):
             return
+        if self.app.farm.is_running() and hasattr(self.app, "set_farm_stop_reason"):
+            self.app.set_farm_stop_reason("All Roblox clients were closed.", kind="warn")
         self.app.farm.stop()
         if self.app.farm.get_target_pid() is not None:
             self.app.farm.set_target_pid(None)
@@ -537,6 +559,8 @@ class LaunchController:
 
     def _handle_client_closed(self, closed_pid: int | None) -> None:
         if closed_pid is not None and self.app.farm.get_target_pid() == closed_pid:
+            if self.app.farm.is_running() and hasattr(self.app, "set_farm_stop_reason"):
+                self.app.set_farm_stop_reason("Target Roblox client closed.", kind="warn")
             self.app.farm.stop()
             self.app.farm.set_target_pid(None)
             if "farm" in self.app._views:
@@ -548,6 +572,7 @@ class LaunchController:
     def _update_alive(self, alive: set[int]):
         changed_ids: list[str] = []
         exited_pids: list[int] = []
+        exited_entries: list[tuple[int, str]] = []
         with self.app._pids_lock:
             items = list(self.app.pids.items())
         for acc_id, pid in items:
@@ -566,7 +591,10 @@ class LaunchController:
                     self.app.status[acc_id] = IDLE
                     changed_ids.append(acc_id)
                 acc = self.app._find(acc_id)
-                self.app._append_log(f"'{acc.label if acc else acc_id}': client exited.", acc_id=acc_id)
+                label = acc.label if acc else acc_id
+                if removed_pid is not None:
+                    exited_entries.append((removed_pid, label))
+                self.app._append_log(f"'{label}': client exited.", acc_id=acc_id)
         if changed_ids:
             if self.app._in_drain:
                 self.app._dirty_accounts.update(changed_ids)
@@ -578,11 +606,38 @@ class LaunchController:
         if exited_pids:
             target_closed = False
             target_pid = self.app.farm.get_target_pid()
+            farm_was_running = self.app.farm.is_running()
             if target_pid is not None and target_pid in exited_pids:
                 target_closed = True
                 self._handle_client_closed(target_pid)
             if not target_closed and self.app._active_nav in ("farm", "settings") and "farm" in self.app._views:
                 self.app._views["farm"].refresh_targets()
+            if hasattr(self.app, "notify_windows") and exited_entries:
+                # Avoid duplicate banner if farm_stopped already announces the same target client closing
+                farm_notifies = (
+                    target_closed
+                    and farm_was_running
+                    and self.app.storage.notifications.is_event_enabled("farm_stopped")
+                )
+                remaining_names = [
+                    lbl for pid_val, lbl in exited_entries if not (farm_notifies and pid_val == target_pid)
+                ]
+                if len(remaining_names) == 1:
+                    self.app.notify_windows(
+                        "client_exited",
+                        "Roblox Client Closed",
+                        f"'{remaining_names[0]}' exited unexpectedly.",
+                        kind="warn",
+                    )
+                elif len(remaining_names) > 1:
+                    preview = ", ".join(remaining_names[:3])
+                    extra = f" (+{len(remaining_names) - 3} more)" if len(remaining_names) > 3 else ""
+                    self.app.notify_windows(
+                        "client_exited",
+                        "Roblox Clients Closed",
+                        f"{len(remaining_names)} clients exited unexpectedly: {preview}{extra}.",
+                        kind="warn",
+                    )
 
     def show_ingame_hud(
         self,

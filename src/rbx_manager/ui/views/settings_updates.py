@@ -387,6 +387,13 @@ class SettingsUpdatesSection:
                 kind="info",
                 duration_ms=5500,
             )
+            if hasattr(self.app, "notify_windows"):
+                self.app.notify_windows(
+                    "alerts_and_updates",
+                    "App Update Available",
+                    f"Version {manifest.app_version} is ready to install in Settings.",
+                    kind="info",
+                )
         else:
             self.app.show_toast(f"Update available: v{manifest.app_version}", kind="ok")
 
@@ -468,6 +475,8 @@ class SettingsUpdatesSection:
             if self.app._close_handler is not None:
                 self.app._close_handler()
             else:
+                if hasattr(self.app, "shutdown_notifier"):
+                    self.app.shutdown_notifier()
                 self.app.farm.shutdown()
                 self.app.root.destroy()
 

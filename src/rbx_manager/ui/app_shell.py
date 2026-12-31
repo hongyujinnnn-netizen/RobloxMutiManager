@@ -28,6 +28,7 @@ from rbx_manager.app.version import APP_VERSION, RELEASES_PAGE_URL, get_runtime_
 from rbx_manager.farm.controller import FarmController
 from rbx_manager.farm.respawn import RespawnService
 from rbx_manager.platform.hotkey_registry import HOTKEY_ACTION_MAP, HOTKEY_ACTIONS, HotkeyConfig
+from rbx_manager.platform.notifications import WindowsNotifier
 from rbx_manager.platform.keybinds import (
     KeyConflict,
     MODIFIER_KEYS,
@@ -41,6 +42,7 @@ from rbx_manager.platform.window_manager import get_client_rect_screen, get_fore
 from rbx_manager.roblox import api as roblox_api
 from rbx_manager.roblox import launcher
 from rbx_manager.storage.app_storage import Account, SavedGame, SavedServer, Storage
+from rbx_manager.storage.paths import get_asset_path
 from rbx_manager.updater import updater as app_updater
 from rbx_manager.ui.themes import base as theme, registry as theme_registry
 from rbx_manager.ui.views.farm import FarmView
@@ -52,6 +54,7 @@ from .views.friends import FriendsView
 from .views.saved_servers import SavedServersView
 from .views.settings import SettingsView
 from .views.settings_hotkeys import SettingsHotkeysSection
+from .views.settings_notifications import SettingsNotificationsSection
 from .views.settings_updates import SettingsUpdatesSection
 from .widgets import *
 
@@ -70,6 +73,7 @@ class App:
         self.activity_view = ActivityView(self)
         self.settings_updates = SettingsUpdatesSection(self)
         self.settings_hotkeys = SettingsHotkeysSection(self)
+        self.settings_notifications = SettingsNotificationsSection(self)
         self.settings_view = SettingsView(self)
         self.launch_ctl = LaunchController(self)
         self.storage = storage
@@ -159,6 +163,15 @@ class App:
         root.report_callback_exception = self._report_callback_exception
 
         self.farm = FarmController(self.post, hotkeys_config=self.storage.hotkeys)
+        self.notifier = WindowsNotifier(
+            self.storage.notifications,
+            icon_path=get_asset_path("icon.ico"),
+            on_click=lambda: self.post("bring_to_front"),
+        )
+        self._farm_was_running: bool = False
+        self._farm_stop_reason: str | None = None
+        self._farm_stop_kind: str = "info"
+        self._farm_last_task_mode: str = ""
         self.respawn_service = RespawnService(
             controller=self.farm.get_input_controller(),
             pause_farm_fn=self.farm.pause_farm_input,
@@ -589,6 +602,70 @@ class App:
     def _build_app_update_card(self, *args: Any, **kwargs: Any) -> Any:
         return self.settings_updates._build_app_update_card(*args, **kwargs)
 
+    def _build_notifications_card(self, *args: Any, **kwargs: Any) -> Any:
+        return self.settings_notifications._build_notifications_card(*args, **kwargs)
+
+    def notify_windows(
+        self,
+        event_id: str,
+        title: str,
+        message: str,
+        *,
+        kind: str = "info",
+        force: bool = False,
+    ) -> bool:
+        return self.notifier.notify(event_id, title, message, kind=kind, force=force)
+
+    def set_farm_stop_reason(self, reason: str, *, kind: str = "info") -> None:
+        self._farm_stop_reason = str(reason)
+        self._farm_stop_kind = str(kind)
+
+    def shutdown_notifier(self) -> None:
+        self.notifier.shutdown()
+
+    def _bring_to_front(self) -> None:
+        try:
+            if not self.root.winfo_exists():
+                return
+            if self.root.state() == "iconic":
+                self.root.deiconify()
+            self.root.state("normal")
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:
+            pass
+
+    def _handle_farm_status_notifications(self, st: Any) -> None:
+        if getattr(st, "running", False):
+            self._farm_was_running = True
+            tmode = getattr(st, "task_mode", "") or ""
+            if tmode:
+                self._farm_last_task_mode = tmode
+            self._farm_stop_reason = None
+            self._farm_stop_kind = "info"
+            return
+
+        if self._farm_was_running:
+            self._farm_was_running = False
+            task_mode = getattr(st, "task_mode", "") or self._farm_last_task_mode
+            task_label = self.farm.get_task_label(task_mode) if self.farm else "Farm"
+            reason = self._farm_stop_reason
+            kind = self._farm_stop_kind
+            self._farm_stop_reason = None
+            self._farm_stop_kind = "info"
+            if not reason:
+                state_lbl = str(getattr(st, "state_label", "") or "").strip()
+                if state_lbl and state_lbl.lower() != "stopped":
+                    reason = state_lbl
+                else:
+                    reason = "Farm automation has stopped."
+            self.notify_windows(
+                "farm_stopped",
+                f"{task_label} Stopped",
+                reason,
+                kind=kind,
+            )
+
     def _open_app_update_settings(self, *args: Any, **kwargs: Any) -> Any:
         return self.settings_updates._open_app_update_settings(*args, **kwargs)
 
@@ -816,6 +893,7 @@ class App:
             if self._close_handler is not None:
                 self._close_handler()
             else:
+                self.shutdown_notifier()
                 self.farm.shutdown()
                 self.root.destroy()
 
@@ -1229,6 +1307,17 @@ class App:
         except Exception:
             pass
         last = self._event_last_remaining
+        # 30-second heads-up warning before egg reset
+        if last is not None and last > 30 and remaining <= 30:
+            try:
+                self.notify_windows(
+                    "eggs_reset_soon",
+                    "All Eggs Reset Soon",
+                    f"All eggs reset in {_format_countdown(remaining)}.",
+                    kind="warn",
+                )
+            except Exception:
+                pass
         # Countdown wrapped around -> a new cycle started.
         if last is not None and remaining > last and last <= 5:
             self._append_log("Event timer: new event cycle started.")
@@ -1238,6 +1327,15 @@ class App:
                 pass
             try:
                 self.show_toast("Event is happening now!", kind="info")
+            except Exception:
+                pass
+            try:
+                self.notify_windows(
+                    "eggs_reset",
+                    "All Eggs Reset!",
+                    "All eggs have reset — a new event cycle has started.",
+                    kind="info",
+                )
             except Exception:
                 pass
         self._event_last_remaining = remaining
@@ -1391,6 +1489,14 @@ class App:
             self._append_log(msg, acc_id=acc_id)
         elif kind == "toast":
             self.show_toast(args[0], kind=args[1] if len(args) > 1 else "ok")
+        elif kind == "win_notify":
+            ev_id = str(args[0])
+            title = str(args[1])
+            msg = str(args[2])
+            nkind = str(args[3]) if len(args) > 3 else "info"
+            self.notify_windows(ev_id, title, msg, kind=nkind)
+        elif kind == "bring_to_front":
+            self._bring_to_front()
         elif kind == "status":
             acc_id, st = args
             if not self._find(acc_id):
@@ -1519,6 +1625,7 @@ class App:
                 self._avatar_bytes.update(avatar_map)
                 self._dirty_friends_avatars.update(avatar_map.keys())
         elif kind == "farm_status":
+            self._handle_farm_status_notifications(args[0])
             self._pending_farm_status = args[0]
         elif kind == "farm_log":
             msg = args[0]
@@ -1537,6 +1644,8 @@ class App:
                 if not self.farm.available:
                     return
                 was_running = self.farm.is_running()
+                if was_running:
+                    self.set_farm_stop_reason(f"Stopped via hotkey ({key_lbl}).", kind="info")
                 now_running = self.farm.toggle()
                 if now_running and not was_running:
                     self.show_toast(f"Farm started ({key_lbl})", kind="ok")
@@ -1545,6 +1654,8 @@ class App:
             elif action_id == "farm_estop" and phase == "fire":
                 if not self.farm.available:
                     return
+                if self.farm.is_running():
+                    self.set_farm_stop_reason(f"Emergency stop triggered ({key_lbl}).", kind="warn")
                 self.farm.stop(emergency=True)
                 self.show_toast(f"Emergency stop ({key_lbl})", kind="warn")
             elif action_id == "respawn" and phase == "fire":
